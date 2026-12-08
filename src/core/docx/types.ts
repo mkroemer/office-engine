@@ -140,6 +140,8 @@ export type Inline =
       rp?: string
       /** the text is the result of a field the PDF layout works out again (PAGEREF, DATE…): the field's instruction */
       fld?: string
+      /** which field it is the result of (its number in the document) */
+      fn?: number
     }
   | {
       t: 'img'

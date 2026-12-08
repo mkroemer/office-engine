@@ -563,7 +563,10 @@ class Flow {
       // lines kept where they break the same)
       if (k > 0 && pb && p.runs.some((x) => x.t === 'field')) {
         const again = await this.box(p, blocks, i, frame, null)
-        if (again.lines.length === pb.lines.length) pb = again
+        // (the part placed is the old lines': the new ones go on from the same place in the text, when one starts there)
+        const at = pb.lines[k].from
+        const kk = again.lines.findIndex((l) => l.from.s === at.s && l.from.i === at.i)
+        if (kk > 0) (pb = again), (k = kk)
       }
       if (k === 0) {
         // its floats first: they stand by the paragraph's top, and its own lines go around them

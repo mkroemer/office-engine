@@ -24,6 +24,8 @@ interface FieldState {
   phase: 'instr' | 'result'
   kind?: 'PAGE' | 'NUMPAGES'
   href?: string
+  /** the field's number among the document's (two fields of one instruction side by side are two results) */
+  n: number
 }
 
 interface Sink {
@@ -329,6 +331,7 @@ export function markerOf(numbering: Numbering, num: NumPr, markRs: RunStyle): { 
 
 export class Converter {
   private fields: FieldState[] = []
+  private fieldSeq = 0
   private tableLayer?: Layer
   /** the tracked change (w:ins / w:del) the runs being read belong to */
   private tc?: TrackMark
@@ -483,7 +486,7 @@ export class Converter {
         const last = runs[runs.length - 1]
         if (x.t === 'text' && !x.cm) delete x.cm
         if (
-          x.t === 'text' && last?.t === 'text' && last.href === x.href && last.lk === x.lk && last.rp === x.rp && last.fld === x.fld &&
+          x.t === 'text' && last?.t === 'text' && last.href === x.href && last.lk === x.lk && last.rp === x.rp && last.fld === x.fld && last.fn === x.fn &&
           sameRecord(last.s, x.s) && sameRecord(last.d, x.d) && sameMarks(last.cm, x.cm) && sameRecord(last.tc, x.tc)
         )
           last.text += x.text
@@ -634,8 +637,8 @@ export class Converter {
       return
     }
     const rp = (rprExtra(rPr) ?? '') + (this.wraps.length ? '|w' + this.wraps.join('.') : '') || undefined
-    const text = (t: string, style = s, link = href, fld?: string) =>
-      sink.push({ t: 'text', text: t, s: style, href: link, lk: link === href ? lk : undefined, src, d, cm, ...(tc ? { tc } : {}), ...(rp ? { rp } : {}), ...(fld ? { fld } : {}) })
+    const text = (t: string, style = s, link = href, fld?: string, fn?: number) =>
+      sink.push({ t: 'text', text: t, s: style, href: link, lk: link === href ? lk : undefined, src, d, cm, ...(tc ? { tc } : {}), ...(rp ? { rp } : {}), ...(fld ? { fld, fn } : {}) })
     for (const c of r.c) {
       const f = this.fields[this.fields.length - 1]
       // only the result of the outermost field is shown: no instruction, and nothing of a field inside an instruction
@@ -644,7 +647,7 @@ export class Converter {
       switch (c.n) {
         case 'fldChar': {
           const type = c.a.fldCharType
-          if (type === 'begin') this.fields.push({ instr: '', phase: 'instr' })
+          if (type === 'begin') this.fields.push({ instr: '', phase: 'instr', n: ++this.fieldSeq })
           else if (type === 'separate' && f) {
             f.phase = 'result'
             f.kind = fieldKind(f.instr)
@@ -669,7 +672,7 @@ export class Converter {
           if (c.t) {
             // (the result of a field the PDF layout works out again: its instruction comes along)
             const late = [...this.fields].reverse().find((x) => x.phase === 'result' && LATE_FIELD.test(x.instr))
-            text(c.t, s, [...this.fields].reverse().find((x) => x.href)?.href ?? href, late?.instr.trim())
+            text(c.t, s, [...this.fields].reverse().find((x) => x.href)?.href ?? href, late?.instr.trim(), late?.n)
           }
           break
         case 'tab':

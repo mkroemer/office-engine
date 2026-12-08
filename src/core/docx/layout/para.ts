@@ -322,11 +322,12 @@ function lateText(p: Paragraph, i: number, f: FieldValues): string {
   const x = p.runs[i] as Extract<Inline, { t: 'text' }>
   const prev = p.runs[i - 1]
   // (a run that goes on from the one before, a result of the same field)
-  const cont = prev?.t === 'text' && prev.fld === x.fld
+  const same = (y: Inline | undefined) => y?.t === 'text' && y.fld === x.fld && y.fn === x.fn
+  const cont = same(prev)
   let first = i
-  while (first > 0 && p.runs[first - 1].t === 'text' && (p.runs[first - 1] as typeof x).fld === x.fld) first--
+  while (first > 0 && same(p.runs[first - 1])) first--
   let cached = ''
-  for (let k = first; k < p.runs.length && p.runs[k].t === 'text' && (p.runs[k] as typeof x).fld === x.fld; k++) cached += (p.runs[k] as typeof x).text
+  for (let k = first; k < p.runs.length && same(p.runs[k]); k++) cached += (p.runs[k] as typeof x).text
   const value = f.late(x.fld!, cached)
   if (value === undefined) return x.text
   return cont ? '' : value

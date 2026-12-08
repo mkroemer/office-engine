@@ -455,8 +455,9 @@ describe('headers, footers and fields', () => {
     const now = new Date(2026, 2, 5)
     const split = `<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> DATE \\@ "yyyy" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>19</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>99</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>`
     const simple = '<w:p><w:fldSimple w:instr=" DATE \\@ &quot;MM&quot; "><w:r><w:t>01</w:t></w:r></w:fldSimple></w:p>'
-    const [page] = await layout(split + simple, {}, now)
-    expect(pageText(page).split('\n')).toEqual(['2026', '03'])
+    const twice = `<w:p>${fld('DATE \\@ "yyyy"', '1999')}${fld('DATE \\@ "yyyy"', '1999')}</w:p>`
+    const [page] = await layout(split + simple + twice, {}, now)
+    expect(pageText(page).split('\n')).toEqual(['2026', '03', '20262026'])
   })
 
   test('PAGE in a paragraph going on on the next page shows that page there; in a table on each page its rows are on', async () => {
