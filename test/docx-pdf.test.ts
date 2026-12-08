@@ -514,7 +514,7 @@ describe('the PDF of a document', () => {
     expect(/\/Count (\d+)/.exec(all)![1]).toBe('2')
     const one = new TextDecoder('latin1').decode(new Uint8Array(await ((await engine.call('pdf', [{ pages: [1] }])) as Blob).arrayBuffer()))
     expect(/\/Type\/Pages\/Kids\[[^\]]+\]\/Count (\d+)/.exec(one)![1]).toBe('1')
-    expect(engine.call('pdf', [{ pages: [5] }])).rejects.toThrow('No page #5')
+    expect(engine.call('pdf', [{ pages: [5] }])).rejects.toThrow('No page 6: the document has 2')
     expect(warnings).toEqual([])
   })
 

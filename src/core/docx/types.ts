@@ -24,6 +24,8 @@ export interface Border {
   w: number
   style: string
   color: string
+  /** pt between the border and the text (w:space), when set */
+  space?: number
 }
 
 /** what fills the gap of a tab */

@@ -11,6 +11,7 @@ import { stdCode, stdFont, stdWidth } from '../../draw/stdfont'
 import { parseColor, rectPath } from '../../draw/path'
 import type { DrawItem, Rgba, Seg, StdFont } from '../../draw/types'
 import { safeHref } from '../../url'
+import { highlight, languageOf } from '../../syntax'
 import type { Inline, NoteRef, Paragraph, PTab, RunStyle, TabLeader } from '../types'
 import type { Env, FieldValues } from './env'
 
@@ -140,7 +141,7 @@ export interface Line {
   notes: NoteRef[]
 }
 
-const isSpace = (c: string) => c === ' ' || c === '　'
+const isSpace = (c: string) => c === ' ' || c === '\u3000'
 /** characters a line breaks around: CJK ideographs, kana, Hangul */
 const isCjk = (cp: number) => (cp >= 0x2e80 && cp <= 0x9fff) || (cp >= 0xac00 && cp <= 0xd7af) || (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xff00 && cp <= 0xffef) || (cp >= 0x20000 && cp <= 0x323af)
 /** characters a CJK line does not start with (kinsoku), and does not end with */
@@ -166,7 +167,7 @@ function orderOf(clusters: number[]): 'asc' | 'desc' | null {
 }
 
 /** text in one style measured: its pieces in the fonts that serve it, the line metrics of the first */
-async function measureText(env: Env, text: string, s: RunStyle, extra: { href?: string; note?: NoteRef; ptab?: PTab; marker?: boolean; tc?: Inline['tc'] }): Promise<TextSeg[]> {
+async function measureText(env: Env, text: string, s: RunStyle, extra: { href?: string; note?: NoteRef; ptab?: PTab; marker?: boolean; tc?: Inline['tc']; math?: boolean }): Promise<TextSeg[]> {
   // small capitals: lower case letters as capitals of 4/5 the size (each stretch measured alone)
   if (s.smallCaps && !s.caps && /\p{Ll}/u.test(text)) {
     const out: TextSeg[] = []
@@ -239,6 +240,8 @@ async function measureText(env: Env, text: string, s: RunStyle, extra: { href?: 
     }
   }
   metrics ??= { asc: STD.ascent * sizeNominal, desc: STD.descent * sizeNominal, gap: STD.gap * sizeNominal, ul: [size * 0.1, Math.max(size / 15, 0.5)], st: [size * 0.3, Math.max(size / 15, 0.5)] }
+  // an equation's line is as high as its text, not as the math font's lines (whose room is for stacked formulas)
+  if (extra.math) metrics = { ...metrics, asc: Math.min(metrics.asc, sizeNominal * 0.95), desc: Math.min(metrics.desc, sizeNominal * 0.3), gap: 0 }
   // tracked changes as the view shows them: inserted text underlined, deleted text struck through, in the author's color
   const tc = extra.tc
   const tcColor = tc ? (color(env.authorColor(tc.author)) ?? look.color) : undefined
@@ -323,12 +326,21 @@ export async function measurePara(env: Env, p: Paragraph, f: FieldValues): Promi
   const segs: PSeg[] = []
   const floats: FloatObj[] = []
   if (p.marker && p.marker.text) segs.push(...(await measureText(env, p.marker.text + (p.marker.tab ? '\t' : ''), p.marker.s, { marker: true })))
+  const code = codeColors(p)
+  let at = 0
   for (const x of p.runs) {
+    const from = at
+    at += x.t === 'text' ? x.text.length : 1
     switch (x.t) {
       case 'text': {
         if (!x.text) break
         const text = x.fld ? (f.late(x.fld, x.text) ?? x.text) : x.text
-        segs.push(...(await measureText(env, text.replace(/­/g, ''), x.s, { href: linkOf(x.href), tc: x.tc })))
+        // a code block's text in the colors of its language (a tracked change keeps its author's)
+        if (code && !x.tc && !x.fld) {
+          for (const [a, b, c] of code(from, from + x.text.length)) segs.push(...(await measureText(env, text.slice(a - from, b - from), c ? { ...x.s, color: c } : x.s, { href: linkOf(x.href) })))
+          break
+        }
+        segs.push(...(await measureText(env, text.replace(/\u00ad/g, ''), x.s, { href: linkOf(x.href), tc: x.tc })))
         break
       }
       case 'field':
@@ -336,7 +348,8 @@ export async function measurePara(env: Env, p: Paragraph, f: FieldValues): Promi
         break
       case 'ref': {
         const text = x.ptab ? '\t' : x.text
-        if (text) segs.push(...(await measureText(env, text, x.s, { ...(x.note ? { note: x.note } : {}), ...(x.ptab ? { ptab: x.ptab } : {}), tc: x.tc })))
+        const math = !!x.math || /^"Cambria Math"/.test(x.s.font ?? '')
+        if (text) segs.push(...(await measureText(env, text, x.s, { ...(x.note ? { note: x.note } : {}), ...(x.ptab ? { ptab: x.ptab } : {}), tc: x.tc, math })))
         break
       }
       case 'img':
@@ -373,6 +386,41 @@ export async function measurePara(env: Env, p: Paragraph, f: FieldValues): Promi
   if (byKey.size > 8) byKey.clear()
   byKey.set(key, out)
   return out
+}
+
+/** the colors of a code block's tokens, as the view's light theme gives them */
+const CODE_COLORS: Record<string, string> = {
+  c: '#6a737d', k: '#8e3bc7', h: '#8e3bc7', s: '#1a7f37', o: '#c2410c', n: '#0b7a8a', a: '#0b57d0', t: '#b42318', m: '#8a5a00', f: '#2a51a8', y: '#a3236b',
+}
+
+/** a code block longer than this is drawn without colors (as in the view) */
+const CODE_COLORED = 50_000
+
+/**
+ * A code paragraph's colors: for the text [a, b) of the paragraph (objects count as one character), its stretches
+ * [from, to, color]; null for a paragraph that is not code of a known language.
+ */
+function codeColors(p: Paragraph): ((a: number, b: number) => [number, number, string | undefined][]) | null {
+  if (p.code === undefined || !languageOf(p.code)) return null
+  const text = p.runs.map((x) => (x.t === 'text' ? x.text : '\uFFFC')).join('')
+  if (text.length > CODE_COLORED) return null
+  const toks = highlight(p.code, text, CODE_COLORED)
+  const starts: number[] = []
+  let o = 0
+  for (const t of toks) starts.push(o), (o += t[1].length)
+  return (a, b) => {
+    const out: [number, number, string | undefined][] = []
+    toks.forEach(([cls, t], k) => {
+      const s = Math.max(a, starts[k])
+      const e = Math.min(b, starts[k] + t.length)
+      if (e <= s) return
+      const c = CODE_COLORS[cls]
+      const last = out[out.length - 1]
+      if (last && last[2] === c && last[1] === s) last[1] = e
+      else out.push([s, e, c])
+    })
+    return out.length ? out : [[a, b, undefined]]
+  }
 }
 
 /** a link's address as drawn: a web address, mail, or '#bookmark' */

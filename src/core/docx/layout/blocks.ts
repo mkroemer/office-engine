@@ -40,13 +40,11 @@ export interface PBox {
   width: number
 }
 
-/** the space Word keeps between a paragraph's text and its borders: left and right, top and bottom (px) */
-const BORDER_PAD_X = 4 * PX
-const BORDER_PAD_Y = 1 * PX
-
 const bw = (b: Border | undefined) => (b ? b.w * PX : 0)
+/** the room between a paragraph's text and a border (its w:space) */
+const bs = (b: Border | undefined) => (b?.space ?? 0) * PX
 
-const sameBorder = (a?: Border, b?: Border) => (!a && !b) || (!!a && !!b && a.w === b.w && a.style === b.style && a.color === b.color)
+const sameBorder = (a?: Border, b?: Border) => (!a && !b) || (!!a && !!b && a.w === b.w && a.style === b.style && a.color === b.color && a.space === b.space)
 
 /** two paragraphs one below the other are one bordered box: the same borders and indents */
 export function joined(a: ParaStyle, b: ParaStyle): boolean {
@@ -68,8 +66,8 @@ export async function paraBox(env: Env, p: Paragraph, width: number, f: FieldVal
   const { before, after } = spacing(p, prev, next)
   const joinTop = prev?.t === 'p' && joined(prev.ps, p.ps)
   const joinBottom = next?.t === 'p' && joined(p.ps, next.ps)
-  const padT = p.ps.bTop && !joinTop ? bw(p.ps.bTop) + BORDER_PAD_Y : 0
-  const padB = p.ps.bBottom && !joinBottom ? bw(p.ps.bBottom) + BORDER_PAD_Y : 0
+  const padT = p.ps.bTop && !joinTop ? bw(p.ps.bTop) + bs(p.ps.bTop) : 0
+  const padB = p.ps.bBottom && !joinBottom ? bw(p.ps.bBottom) + bs(p.ps.bBottom) : 0
   const lines = breakPara(m, width, room && ((top, h, first) => room(top + before + padT, h, first)))
   return { m, lines, before, after, padT, padB, joinTop, joinBottom, width }
 }
@@ -104,8 +102,8 @@ export function drawPara(pb: PBox, from: number, to: number, x: number, y: numbe
   const top = y + (first ? pb.before : 0)
   const shift = first ? pb.before + pb.padT : -pb.lines[from].top
   // the box of shading and borders: around the text between the indents, the borders' padding outside it
-  const bl = ps.bLeft ? BORDER_PAD_X + bw(ps.bLeft) / 2 : 0
-  const br = ps.bRight ? BORDER_PAD_X + bw(ps.bRight) / 2 : 0
+  const bl = ps.bLeft ? bs(ps.bLeft) + bw(ps.bLeft) / 2 : 0
+  const br = ps.bRight ? bs(ps.bRight) + bw(ps.bRight) / 2 : 0
   const boxL = x + pb.m.indL - bl
   const boxR = x + pb.width - pb.m.indR + br
   // (a part joined to the one above / below reaches it: no gap between their shadings or side borders)

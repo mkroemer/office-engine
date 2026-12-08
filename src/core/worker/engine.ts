@@ -396,9 +396,10 @@ export class Engine {
       part: async (name) => (pkg.has(name) ? new Uint8Array(await (await pkg.blob(name)).arrayBuffer()) : null),
       onWarning: (text) => this.warn(text),
     })
-    for (const i of opts.pages ?? []) if (!all[i]) throw new Error(`No page #${i}: the document has ${all.length}`)
+    // (pages the document does not have are the request's mistake: a RangeError)
+    for (const i of opts.pages ?? []) if (!all[i]) throw new RangeError(`No page ${i + 1}: the document has ${all.length}`)
     const pages = opts.pages ? opts.pages.map((i) => all[i]) : all
-    if (!pages.length) throw new Error('No pages were asked for')
+    if (!pages.length) throw new RangeError('No pages were asked for')
     const bytes = await writePdf(pages, { ...(opts.title ? { title: opts.title } : {}), onWarning: (text) => this.warn(text) })
     return new Blob([bytes], { type: 'application/pdf' })
   }
