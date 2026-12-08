@@ -280,6 +280,8 @@ export interface TBox {
   drawPart(ri: number, a: number, b: number, x: number, y: number, sink: Sink): void
   /** where row `ri` may be cut, the highest at most `room` px into it (0: nowhere) */
   cutIn(ri: number, room: number): number
+  /** the cuts row `ri` allows, in order (px into it) */
+  legal(ri: number): number[]
 }
 
 /** a CSS border of the model ('0.5pt solid #000000', 'none') as a Border */
@@ -423,6 +425,7 @@ export async function tableBox(env: Env, t: Table, width: number, f: FieldValues
     drawPart(ri, a, b, x0, y, sink) {
       for (const c of rows[ri].cells) drawCell(c, x0 + x + c.x, y, b - a, sink, true, [a, b])
     },
+    legal: (ri) => legalCuts(ri),
     cutIn(ri, room) {
       const legal = legalCuts(ri)
       // the highest at most `room` (by halving: the cuts are in order)

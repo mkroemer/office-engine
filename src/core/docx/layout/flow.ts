@@ -398,6 +398,11 @@ class Flow {
       page.used[page.col] = Math.max(page.used[page.col], page.y)
       this.balance(page)
       const top = Math.max(page.y, ...page.used)
+      // (no room left under it: the section starts on the next page)
+      if (top > page.bottom - page.notesH - 1) {
+        await this.newPage(s)
+        return
+      }
       page.setup = { ...sec.page, mt: page.setup.mt, mb: page.setup.mb, header: page.setup.header, footer: page.setup.footer }
       this.frames(page, top)
       this.sectionOf.set(page, s)
@@ -457,8 +462,12 @@ class Flow {
     return this.bottom - this.page.y
   }
 
+  /**
+   * Nothing is placed yet in a column that starts at the top of the page: what does not fit goes on it anyway (in a
+   * column a continuous section begins lower down, it goes on in the next column or page instead)
+   */
   private get atTop(): boolean {
-    return this.page.y <= this.frame.top + 0.01
+    return this.page.y <= this.frame.top + 0.01 && this.frame.top <= this.page.top + 0.01
   }
 
   // ---- floats -------------------------------------------------------------------
@@ -906,33 +915,59 @@ class Flow {
     }
   }
 
-  /** the footnotes the cells of a row call: at the foot of the page the row starts on */
+  /** a row's footnotes in the order of their lines, with their heights summed (worked out once a row) */
+  private rowNoteList = new WeakMap<object, { y: number[]; refs: NoteRef[]; sum: number[] }>()
+
+  private async notesOfRow(tb: TBox, ri: number): Promise<{ y: number[]; refs: NoteRef[]; sum: number[] }> {
+    const row = tb.rows[ri]
+    let v = this.rowNoteList.get(row)
+    if (v) return v
+    const all: { y: number; ref: NoteRef }[] = []
+    for (const c of row.cells) for (const n of c.content.notes) all.push({ y: c.pad[0] + n.y, ref: n.ref })
+    all.sort((a, b) => a.y - b.y)
+    const sum = [0]
+    for (const n of all) sum.push(sum[sum.length - 1] + (n.ref[0] === 'foot' ? ((await this.noteStack(n.ref))?.h ?? 0) : 0))
+    this.rowNoteList.set(row, (v = { y: all.map((n) => n.y), refs: all.map((n) => n.ref), sum }))
+    return v
+  }
+
+  /** the index of the first of a sorted list at or past `v` */
+  private static at(list: number[], v: number): number {
+    let lo = 0
+    let hi = list.length
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1
+      if (list[mid] >= v) hi = mid
+      else lo = mid + 1
+    }
+    return lo
+  }
+
+  /** the footnotes the lines [a, b) of a row call: at the foot of this page */
   private async rowNotes(tb: TBox, ri: number, a = 0, b = Infinity) {
-    for (const c of tb.rows[ri].cells) for (const n of c.content.notes) if (c.pad[0] + n.y >= a && c.pad[0] + n.y < b) await this.addNote(n.ref)
+    const n = await this.notesOfRow(tb, ri)
+    for (let k = Flow.at(n.y, a); k < n.y.length && n.y[k] < b; k++) await this.addNote(n.refs[k])
   }
 
   /**
    * Where the part of row `ri` from `a` ends on this page: the whole rest when it fits with the footnotes it calls,
-   * else the last cut whose part and footnotes fit (0 or less than `a`: none)
+   * else the last cut whose part and footnotes fit (0: none)
    */
   private async partCut(tb: TBox, ri: number, a: number): Promise<number> {
     const row = tb.rows[ri]
-    const notesIn = async (b: number) => {
-      const refs: NoteRef[] = []
-      for (const c of row.cells) for (const n of c.content.notes) if (c.pad[0] + n.y >= a && c.pad[0] + n.y < b) refs.push(n.ref)
-      return refs.length ? this.notesHeight(refs, []) : 0
+    const n = await this.notesOfRow(tb, ri)
+    const from = Flow.at(n.y, a)
+    /** the footnotes the lines [a, b) call, with the separator when they are the page's first */
+    const notesTo = (b: number) => {
+      const h = n.sum[Flow.at(n.y, b)] - n.sum[from]
+      return h > 0 && !this.page.notes.length ? h + this.sepH : h
     }
-    if (row.h - a + (await notesIn(row.h)) <= this.room + 0.01) return row.h
-    let room = this.room
-    let cut = 0
-    for (let k = 0; k < 4; k++) {
-      cut = tb.cutIn(ri, a + room)
-      if (cut <= a) return 0
-      const h = await notesIn(cut)
-      if (cut - a + h <= this.room + 0.01) return cut
-      room = this.room - h
-    }
-    return cut - a + (await notesIn(cut)) <= this.room + 0.01 ? cut : 0
+    const room = this.room
+    if (row.h - a + notesTo(row.h) <= room + 0.01) return row.h
+    // the cuts in [a, a + room], the highest first: the first whose part and footnotes fit
+    const legal = tb.legal(ri)
+    for (let k = Flow.at(legal, a + room + 0.02) - 1; k >= 0 && legal[k] > a; k--) if (legal[k] - a + notesTo(legal[k]) <= room + 0.01) return legal[k]
+    return 0
   }
 
   // ---- finishing a page -----------------------------------------------------------

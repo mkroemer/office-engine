@@ -303,6 +303,13 @@ describe('pagination', () => {
     expect(pageText(odd[2])).toBe('b')
   })
 
+  test('a continuous section under a full page starts on the next page', async () => {
+    const body = many(54) + `<w:p><w:pPr><w:sectPr>${sect()}</w:sectPr></w:pPr></w:p>` + para('next', '<w:spacing w:before="2000"/>')
+    const pages = await layout(body, { sectPr: `<w:type w:val="continuous"/>${sect()}` })
+    for (const p of pages) for (const t of texts(p.items)) expect(t.y).toBeLessThanOrEqual(1056)
+    expect(pageText(pages[pages.length - 1])).toContain('next')
+  })
+
   test('text columns: filled one after the other', async () => {
     const pages = await layout(many(60), { sectPr: sect(12240, 15840, 1440, '<w:cols w:num="2" w:space="720"/>') })
     expect(pages.length).toBe(1)
@@ -569,6 +576,26 @@ describe('notes, floats, pictures', () => {
     expect(at).toBe(1)
     expect(pageText(pages[0])).not.toContain('The note.')
     expect(pageText(pages[1])).toContain('1 The note.')
+  })
+
+  test('a row whose lines each call a footnote: cut where its lines and their notes fit, never over them', async () => {
+    const many = wordPart('footnotes', Array.from({ length: 60 }, (_, i) => `<w:footnote w:id="${i + 1}"><w:p><w:r><w:t>N${i}</w:t></w:r></w:p></w:footnote>`).join(''))
+    const cellParas = Array.from({ length: 60 }, (_, i) => `<w:p><w:pPr><w:spacing w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>P${i}</w:t></w:r><w:r><w:footnoteReference w:id="${i + 1}"/></w:r></w:p>`).join('')
+    const tbl = `<w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc>${cellParas}</w:tc></w:tr></w:tbl>`
+    const pages = await layout(tbl, { files: { 'word/footnotes.xml': many }, rels: `<Relationship Id="rN" Type="${R}/footnotes" Target="footnotes.xml"/>` })
+    expect(pages.length).toBeGreaterThan(1)
+    let seen = 0
+    for (const p of pages) {
+      const ts = texts(p.items)
+      const body = ts.filter((t) => /^P\d+$/.test(t.text))
+      const notes = ts.filter((t) => /^N\d+$/.test(t.text))
+      seen += notes.length
+      // every reference's note on its page, below the text, within the page
+      expect(notes.length).toBe(body.length)
+      if (notes.length) expect(Math.max(...body.map((t) => t.y))).toBeLessThan(Math.min(...notes.map((t) => t.y)) - 16)
+      for (const t of ts) expect(t.y).toBeLessThanOrEqual(1056 - 96 + 0.01)
+    }
+    expect(seen).toBe(60)
   })
 
   test('endnotes after the body', async () => {
