@@ -65,6 +65,8 @@ export interface TextSeg {
   leaders?: Partial<Record<TabLeader, { glyph: number; adv: number; font: Font | StdFont }>>
   /** the list marker */
   marker?: boolean
+  /** right-to-left text (Hebrew, Arabic…): its glyphs are drawn from right to left */
+  rtl?: boolean
 }
 
 /** a picture, a chart, a text box in the line: drawn by itself */
@@ -140,6 +142,10 @@ export interface Line {
   last: boolean
   notes: NoteRef[]
 }
+
+/** characters of the right-to-left scripts, and of the left-to-right letters */
+const RTL = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufeff]/
+const LTR = /[A-Za-z\u00c0-\u024f\u0370-\u03ff\u0400-\u04ff]/
 
 const isSpace = (c: string) => c === ' ' || c === '\u3000'
 /** characters a line breaks around: CJK ideographs, kana, Hangul */
@@ -266,6 +272,8 @@ async function measureText(env: Env, text: string, s: RunStyle, extra: { href?: 
     ...(extra.note ? { note: extra.note } : {}),
     ...(extra.ptab ? { ptab: extra.ptab } : {}),
     ...(extra.marker ? { marker: true } : {}),
+    // (a run of both: right to left when its right-to-left letters are the more)
+    ...(RTL.test(shown) && (!LTR.test(shown) || (shown.match(new RegExp(RTL.source, 'g'))?.length ?? 0) > (shown.match(new RegExp(LTR.source, 'g'))?.length ?? 0)) ? { rtl: true } : {}),
   }
   if (shown.includes('\t')) seg.leaders = await leaders(env, s, size)
   return [seg]
@@ -673,7 +681,10 @@ const cmp = (a: Pos, b: Pos) => a.s - b.s || a.i - b.i
  * line (not the paragraph's last) gives the room left to its spaces after its last tab, not to those that end it.
  */
 export function drawLine(m: MPara, ln: Line, x0: number, y0: number, out: DrawItem[]) {
-  const align = m.p.ps.align ?? 'left'
+  const rtl = !!m.p.ps.bidi
+  const a0 = m.p.ps.align ?? 'left'
+  // (a right-to-left paragraph starts at the right: its 'left' is its start)
+  const align = rtl ? (a0 === 'left' ? 'right' : a0 === 'right' ? 'left' : a0) : a0
   const extra = Math.max(0, ln.w - ln.inked)
   let x = x0 + ln.x + (align === 'center' ? extra / 2 : align === 'right' ? extra : 0)
   const baseline = y0 + ln.top + ln.base
@@ -695,15 +706,29 @@ export function drawLine(m: MPara, ln: Line, x0: number, y0: number, out: DrawIt
     })
   }
   const stretch = spaces ? extra / spaces : 0
-  forEachSeg(m, ln.from, ln.to, (s, a, b, si) => {
+  // the line's runs in the order they are drawn: a right-to-left paragraph's from its end (its runs' own order kept)
+  let parts: [PSeg, number, number, number][] = []
+  forEachSeg(m, ln.from, ln.to, (s, a, b, si) => void parts.push([s, a, b, si]))
+  if (rtl) {
+    // runs of left-to-right text next to one another keep their order; the groups and right-to-left runs go from the end
+    const groups: (typeof parts)[] = []
+    for (const part of parts) {
+      const ltr = !(part[0].k === 'text' && part[0].rtl)
+      const last = groups[groups.length - 1]
+      if (ltr && last && !(last[0][0].k === 'text' && last[0][0].rtl)) last.push(part)
+      else groups.push([part])
+    }
+    parts = groups.reverse().flat()
+  }
+  for (const [s, a, b, si] of parts) {
     if (s.k === 'obj') {
       s.draw(x, baseline, out)
       if (s.href) out.push({ t: 'link', x, y: baseline - s.asc, w: s.w, h: s.asc, url: s.href })
       x += s.w
-      return
+      continue
     }
     x = emit(out, s, a, b, x, baseline, (i) => (stretch && s.text[i] === ' ' && stretchy(si, i) ? stretch : 0), ln, si)
-  })
+  }
 }
 
 const isParaEnd = (m: MPara, ln: Line) => ln.to.s >= m.segs.length
@@ -747,6 +772,13 @@ function emit(out: DrawItem[], s: TextSeg, a: number, b: number, x: number, base
     let px = x
     const flush = () => {
       if (!glyphs.length) return
+      // right-to-left text: the same glyphs and widths, drawn from the last to the first
+      if (s.rtl) {
+        glyphs.reverse()
+        advances.reverse()
+        clusters.reverse()
+        if (p.dx) dx.reverse(), dy.reverse()
+      }
       const first = clusters[0]
       const last = clusters[clusters.length - 1]
       const text = s.text.slice(Math.min(first, last), Math.max(first, last) + 1)

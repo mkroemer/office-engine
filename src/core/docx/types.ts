@@ -73,6 +73,8 @@ export interface ParaStyle {
   pageBreakBefore?: boolean
   outline?: number
   contextual?: boolean
+  /** a right-to-left paragraph (w:bidi): read for the PDF layout */
+  bidi?: boolean
 }
 
 /**

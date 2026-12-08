@@ -137,6 +137,19 @@ describe('line breaking', () => {
 })
 
 describe('lines on the page', () => {
+  test('right to left: a paragraph from the right, its left-to-right runs in their order, right-to-left text drawn from its end', async () => {
+    const [page] = await layout(`<w:p><w:pPr><w:bidi/></w:pPr><w:r><w:t xml:space="preserve">ab </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>cd</w:t></w:r><w:r><w:t xml:space="preserve"> אבג</w:t></w:r></w:p>`)
+    const ts = texts(page.items)
+    const ab = ts.find((t) => t.text === 'ab ')!
+    const cd = ts.find((t) => t.text === 'cd')!
+    const heb = ts.find((t) => t.text.includes('א'))!
+    // the Hebrew run first from the left, then "ab cd" in its order, ending at the right margin
+    expect(heb.x).toBeLessThan(ab.x)
+    expect(ab.x).toBeLessThan(cd.x)
+    expect(cd.x + 32).toBeCloseTo(96 + 624, 1)
+    expect(heb.clusters).toEqual([2, 1, 0])
+  })
+
   test('alignment and justification: a justified line fills its width, the last line does not', async () => {
     const pages = await layout(para('aaa bbb ccc ddd eee fff', '<w:jc w:val="both"/>'), { sectPr: sect(5040, 15840, 1440) })
     // 2160 twips of text: 144 px; "aaa bbb ccc " fits (144 - 8: its spaces stretch to the right margin)

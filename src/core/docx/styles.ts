@@ -156,6 +156,7 @@ export function readPPr(pPr: XEl | undefined): PPrResult {
       case 'keepLines': ps.keepLines = onOff(c); break
       case 'widowControl': ps.widowControl = onOff(c); break
       case 'contextualSpacing': ps.contextual = onOff(c); break
+      case 'bidi': ps.bidi = onOff(c); break
       case 'pageBreakBefore': ps.pageBreakBefore = onOff(c); break
       case 'outlineLvl': ps.outline = num(c.a.val); break
       case 'sectPr': out.sectPr = c; break
