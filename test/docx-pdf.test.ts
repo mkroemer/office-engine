@@ -276,6 +276,19 @@ describe('pagination', () => {
   })
 })
 
+describe('balanced columns', () => {
+  test('columns that a continuous break ends are balanced; the next section starts below them', async () => {
+    const body = many(10) + `<w:p><w:pPr><w:sectPr><w:type w:val="continuous"/>${sect(12240, 15840, 1440, '<w:cols w:num="2" w:space="720"/>')}</w:sectPr></w:pPr></w:p>` + para('after')
+    const [page] = await layout(body, { sectPr: `<w:type w:val="continuous"/>${sect()}` })
+    const t = (s: string) => texts(page.items).find((x) => x.text === s)!
+    // ten lines and the empty paragraph holding the break: six in the first column, five in the second
+    expect(t('p7').y).toBeCloseTo(t('p1').y)
+    expect(t('p7').x).toBeCloseTo(96 + 288 + 48)
+    expect(t('after').x).toBe(96)
+    expect(t('after').y).toBeCloseTo(t('p6').y + 16)
+  })
+})
+
 describe('tables', () => {
   test('cells are laid out in their columns, with their padding and borders', async () => {
     const [page] = await layout(table([['a', 'b'], ['c', 'd']], { widths: [2880, 2880] }))

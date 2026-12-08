@@ -6,7 +6,7 @@
  * `paginate.ts` applies to the view: widow / orphan control, keep lines together, keep with next, repeated header rows.
  */
 import { rectPath } from '../../draw/path'
-import type { DrawItem, Page } from '../../draw/types'
+import type { DrawItem, Page, Seg } from '../../draw/types'
 import { formatNumber } from '../numbering'
 import type { Block, DocxMeta, Float, NoteRef, PageSetup, Paragraph, SectExtra, Table } from '../types'
 import { borderLine, drawPara, paraBox, partH, stack, tableBox, type PBox, type Sink, type Stack, type TBox } from './blocks'
@@ -79,6 +79,20 @@ interface PageState {
   outline: { title: string; level: number; y: number }[]
   /** something is on the page: a page break before a paragraph is not one more page */
   content: boolean
+  /** in text columns: what was placed, line by line and row by row (columns are balanced from it) */
+  units: Unit[]
+  /** the first unit of the columns of the section on the page */
+  region: number
+}
+
+interface Unit {
+  col: number
+  y: number
+  h: number
+  /** its drawing commands, anchors and outline entries: [from, to) of the page's */
+  items: [number, number]
+  anchors: [number, number]
+  outline: [number, number]
 }
 
 /** what a pass found: what the next pass shows in NUMPAGES, SECTIONPAGES, PAGEREF */
@@ -265,7 +279,7 @@ class Flow {
     const hfKind: PageState['hfKind'] = inSection === 0 && section.sx?.titlePg ? 'first' : this.input.meta.evenOdd && number % 2 === 0 ? 'even' : 'default'
     const page: PageState = {
       sec, setup, index: this.pages.length, inSection, number, hfKind, top: 0, bottom: 0, frames: [], col: 0, y: 0, used: [], floats: [], notes: [], notesH: 0,
-      body: [], back: [], front: [], anchors: [], outline: [], content: blank,
+      body: [], back: [], front: [], anchors: [], outline: [], content: blank, units: [], region: 0,
     }
     // the body starts below the header and ends above the footer when they reach past the margins
     const ids = this.hfIds(sec, hfKind)
@@ -291,6 +305,65 @@ class Flow {
     page.col = 0
     page.y = top
     page.used = page.frames.map(() => top)
+    page.region = page.units.length
+  }
+
+  /** draws something `fn` places in the column (its height), kept as a unit when the page has text columns */
+  private placed(fn: () => number): number {
+    const page = this.page
+    const at = [page.body.length, page.anchors.length, page.outline.length]
+    const y = page.y
+    const h = fn()
+    if (page.frames.length > 1) page.units.push({ col: page.col, y, h, items: [at[0], page.body.length], anchors: [at[1], page.anchors.length], outline: [at[2], page.outline.length] })
+    return h
+  }
+
+  /**
+   * The columns of a section that a continuous break ends are balanced, as Word balances them: what the section put
+   * on the page is spread over its columns, as short as they can be.
+   */
+  private balance(page: PageState) {
+    const n = page.frames.length
+    const units = page.units.slice(page.region).filter((u) => u.h > 0 || u.items[1] > u.items[0])
+    if (n < 2 || units.length < 2) return
+    const top = page.frames[0].top
+    const fits = (t: number) => {
+      let col = 0
+      let y = 0
+      for (const u of units) {
+        if (y > 0 && y + u.h > t + 0.01) (col++, (y = 0))
+        if (col >= n) return false
+        y += u.h
+      }
+      return true
+    }
+    let lo = Math.max(...units.map((u) => u.h))
+    let hi = units.reduce((a, u) => a + u.h, 0)
+    if (!fits(hi)) return
+    for (let k = 0; k < 40 && hi - lo > 0.5; k++) {
+      const mid = (lo + hi) / 2
+      if (fits(mid)) hi = mid
+      else lo = mid
+    }
+    let col = 0
+    let y = 0
+    let bottom = top
+    for (const u of units) {
+      if (y > 0 && y + u.h > hi + 0.01) (col++, (y = 0))
+      const dx = page.frames[col].x - page.frames[u.col].x
+      const dy = top + y - u.y
+      if (dx || dy) {
+        shift(page.body, u.items[0], u.items[1], dx, dy)
+        for (let a = u.anchors[0]; a < u.anchors[1]; a++) page.anchors[a].y += dy
+        for (let o = u.outline[0]; o < u.outline[1]; o++) page.outline[o].y += dy
+      }
+      u.col = col
+      u.y = top + y
+      y += u.h
+      bottom = Math.max(bottom, top + y)
+    }
+    page.y = bottom
+    page.used = page.used.map(() => bottom)
   }
 
   private async startSection(s: number) {
@@ -298,7 +371,9 @@ class Flow {
     const page = this.page
     const same = page.setup.w === sec.page.w && page.setup.h === sec.page.h
     if (sec.kind === 'continuous' && same) {
-      // on the page as it is, below what is there, in the new section's columns
+      // on the page as it is, below what is there (the columns before balanced), in the new section's columns
+      page.used[page.col] = Math.max(page.used[page.col], page.y)
+      this.balance(page)
       const top = Math.max(page.y, ...page.used)
       page.setup = { ...sec.page, mt: page.setup.mt, mb: page.setup.mb, header: page.setup.header, footer: page.setup.footer }
       this.frames(page, top)
@@ -560,8 +635,9 @@ class Flow {
         if (j === k) j = k + 1
       }
       for (const r of box.lines.slice(k, j).flatMap((l) => l.notes)) await this.addNote(r)
-      const h = drawPara(box, k, j, frame.x, page.y, this.sinkOf(page), false)
-      page.y += h
+      // (in text columns line by line: columns are balanced by their lines)
+      if (page.frames.length > 1) for (let x = k; x < j; x++) page.y += this.placed(() => drawPara(box, x, x + 1, frame.x, page.y, this.sinkOf(page), false))
+      else page.y += drawPara(box, k, j, frame.x, page.y, this.sinkOf(page), false)
       page.content = true
       if (j === n) break
       k = j
@@ -666,8 +742,7 @@ class Flow {
       const sink = this.sinkOf(page)
       // the header rows again at the top of each page the table goes on on (when they leave room for a row)
       if (continued && tb.head && ri >= tb.head && headH < (this.bottom - frame.top) / 2) {
-        tb.draw(0, tb.head, frame.x, page.y, sink)
-        page.y += headH
+        page.y += this.placed(() => (tb.draw(0, tb.head, frame.x, page.y, sink), headH))
       }
       continued = false
       if (off > 0) {
@@ -676,8 +751,7 @@ class Flow {
         const cut = rest > this.room + 0.01 ? tb.cutIn(ri, off + this.room) : tb.rows[ri].h
         const to = cut > off ? cut : this.atTop ? tb.rows[ri].h : off
         if (to > off) {
-          tb.drawPart(ri, off, to, frame.x, page.y, sink)
-          page.y += to - off
+          page.y += this.placed(() => (tb.drawPart(ri, off, to, frame.x, page.y, sink), to - off))
           page.content = true
         }
         if (to >= tb.rows[ri].h - 0.01) {
@@ -700,8 +774,8 @@ class Flow {
       // (not the header rows alone at the foot of a page)
       if (j > ri && j <= tb.head && j < n && !this.atTop) j = ri
       if (j > ri) {
-        tb.draw(ri, j, frame.x, page.y, sink)
-        page.y += h
+        if (page.frames.length > 1) for (let r = ri; r < j; r++) page.y += this.placed(() => (tb.draw(r, r + 1, frame.x, page.y, sink), tb.rows[r].h))
+        else (tb.draw(ri, j, frame.x, page.y, sink), (page.y += h))
         page.content = true
         ri = j
         if (ri < n) {
@@ -709,8 +783,7 @@ class Flow {
           const row = tb.rows[ri]
           const cut = row.cantSplit ? 0 : tb.cutIn(ri, this.room)
           if (cut > 0 && !(ri < tb.head)) {
-            tb.drawPart(ri, 0, cut, frame.x, page.y, sink)
-            page.y += cut
+            page.y += this.placed(() => (tb.drawPart(ri, 0, cut, frame.x, page.y, sink), cut))
             off = cut
           }
           continued = true
@@ -722,8 +795,7 @@ class Flow {
       const row = tb.rows[ri]
       const cut = row.cantSplit ? 0 : tb.cutIn(ri, this.room)
       if (cut > 0) {
-        tb.drawPart(ri, 0, cut, frame.x, page.y, sink)
-        page.y += cut
+        page.y += this.placed(() => (tb.drawPart(ri, 0, cut, frame.x, page.y, sink), cut))
         off = cut
         page.content = true
         continued = true
@@ -736,8 +808,7 @@ class Flow {
         continue
       }
       // a row taller than the page that cannot be cut: on the page anyway, cut by its end
-      tb.draw(ri, ri + 1, frame.x, page.y, sink)
-      page.y += row.h
+      page.y += this.placed(() => (tb.draw(ri, ri + 1, frame.x, page.y, sink), row.h))
       page.content = true
       ri++
       if (ri < n) {
@@ -817,6 +888,32 @@ class Flow {
       items,
       ...(p.anchors.length ? { anchors: p.anchors } : {}),
       ...(p.outline.length ? { outline: p.outline } : {}),
+    }
+  }
+}
+
+/** moves drawing commands [from, to) of a list by (dx, dy) */
+function shift(items: DrawItem[], from: number, to: number, dx: number, dy: number) {
+  const segs = (d: Seg[]): Seg[] => d.map((g) => (g.k === 'Z' ? g : g.k === 'C' ? { ...g, x1: g.x1 + dx, y1: g.y1 + dy, x2: g.x2 + dx, y2: g.y2 + dy, x: g.x + dx, y: g.y + dy } : { ...g, x: g.x + dx, y: g.y + dy }))
+  for (let i = from; i < to; i++) {
+    const it = items[i]
+    switch (it.t) {
+      case 'text':
+      case 'image':
+      case 'link':
+        items[i] = { ...it, x: it.x + dx, y: it.y + dy }
+        break
+      case 'path':
+        items[i] = { ...it, d: segs(it.d) }
+        break
+      case 'group':
+        if (it.transform) items[i] = { ...it, transform: [it.transform[0], it.transform[1], it.transform[2], it.transform[3], it.transform[4] + dx, it.transform[5] + dy] }
+        else {
+          const inner = [...it.items]
+          shift(inner, 0, inner.length, dx, dy)
+          items[i] = { ...it, items: inner, ...(it.clip ? { clip: segs(it.clip) } : {}) }
+        }
+        break
     }
   }
 }
