@@ -380,6 +380,15 @@ function withFooter(footer: string, sectExtra = '', more: Partial<DocxParts> = {
 /** the last line of each page (the footer) */
 const footers = (pages: Page[]) => pages.map((p) => lines(p).pop()!.text)
 
+describe('tables that do not fit', () => {
+  test('a row that may not be split and is taller than a page, after repeated header rows: placed, the pages end', async () => {
+    const tall = Array.from({ length: 80 }, (_, i) => `T${i}`).join('\n')
+    const pages = await layout(table([['Head'], ['a'], [tall], ['after']], { header: 1, trPr: (r) => (r === 2 ? '<w:cantSplit/>' : '') }))
+    expect(pages.length).toBeLessThan(5)
+    expect(pages.some((p) => pageText(p).includes('after'))).toBe(true)
+  })
+})
+
 describe('headers, footers and fields', () => {
   test('PAGE and NUMPAGES in a footer: the page number and the page count', async () => {
     const pages = await layout(many(120), withFooter(`<w:r><w:t xml:space="preserve">Page </w:t></w:r>${fld('PAGE')}<w:r><w:t xml:space="preserve"> of </w:t></w:r>${fld('NUMPAGES')}`))
@@ -436,6 +445,12 @@ describe('headers, footers and fields', () => {
     const body = lines(page).find((l) => l.text === 'body')!
     // the header from 48 px, 5 lines: 128 px; the body's first baseline 12.8 px below
     expect(body.y).toBeCloseTo(48 + 80 + 12.8)
+  })
+
+  test('a field of a continuous section shows that section\'s page number format', async () => {
+    const body = para('one') + `<w:p><w:pPr><w:sectPr>${sect()}</w:sectPr></w:pPr></w:p>` + `<w:p>${fld('PAGE')}</w:p>`
+    const [page] = await layout(body, { sectPr: `<w:type w:val="continuous"/><w:pgNumType w:fmt="upperRoman"/>${sect()}` })
+    expect(pageText(page).split('\n').pop()).toBe('I')
   })
 
   test('SECTIONPAGES counts the pages of the section', async () => {

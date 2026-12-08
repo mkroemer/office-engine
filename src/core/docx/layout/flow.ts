@@ -83,6 +83,10 @@ interface PageState {
   units: Unit[]
   /** the first unit of the columns of the section on the page */
   region: number
+  /** the sections whose text is on the page */
+  secs: Set<number>
+  /** the header's and the footer's heights the text was placed by */
+  hfH: [number, number]
 }
 
 interface Unit {
@@ -147,8 +151,9 @@ export async function flow(env: Env, input: FlowInput, opts: FlowOptions = {}): 
     pages = res.pages
     const before = known
     known = res.known
-    if (!late) break
-    if (before && before.pages === known.pages && sameBookmarks(before.bookmarks, known.bookmarks)) break
+    // (another pass when the body shows what a pass finds, or a header / footer of the pages known is of another height)
+    if (!late && !res.hfMoved) break
+    if (before && before.pages === known.pages && sameBookmarks(before.bookmarks, known.bookmarks) && !res.hfMoved) break
   }
   return pages
 }
@@ -201,13 +206,16 @@ class Flow {
     this.now = opts.now ?? new Date()
   }
 
-  /** the field values of the page being laid out */
-  fields(page: PageState | undefined): FieldValues {
-    const sx = page ? this.sections[page.sec].sx : undefined
+  /**
+   * The field values of a page; `sec`: the section of the text they are in (a continuous section's on a page another
+   * section began), default the page's
+   */
+  fields(page: PageState | undefined, sec = page?.sec ?? 0): FieldValues {
+    const sx = this.sections[sec]?.sx
     return {
       page: (instr) => pageNumber(page?.number ?? 1, numFormat(instr, sx?.pgFmt)),
       pages: (instr) => pageNumber(this.known?.pages ?? Math.max(1, this.pages.length), numFormat(instr, undefined)),
-      sectionPages: (instr) => pageNumber(page ? (this.known?.sectionPages[page.sec] ?? page.inSection + 1) : 1, numFormat(instr, undefined)),
+      sectionPages: (instr) => pageNumber(page ? (this.known?.sectionPages[sec] ?? page.inSection + 1) : 1, numFormat(instr, undefined)),
       late: (instr, cached) => {
         const m = /^\s*PAGEREF\s+("?)([^"\s\\]+)\1/i.exec(instr)
         if (m) {
@@ -221,7 +229,10 @@ class Flow {
     }
   }
 
-  async run(): Promise<{ pages: Page[]; known: Known }> {
+  /** a header or footer drawn with the pages known is not as high as when the text was placed */
+  hfMoved = false
+
+  async run(): Promise<{ pages: Page[]; known: Known; hfMoved: boolean }> {
     for (let s = 0; s < this.sections.length; s++) {
       const sec = this.sections[s]
       if (s === 0) await this.newPage(s)
@@ -235,7 +246,8 @@ class Flow {
     }
     await this.endnotes()
     const sectionPages: number[] = this.sections.map(() => 0)
-    for (const p of this.pages) sectionPages[p.sec]++
+    // (a page is one of each section whose text is on it)
+    for (const p of this.pages) for (const s of p.secs) sectionPages[s]++
     const known: Known = { pages: this.pages.length, sectionPages, bookmarks: this.bookmarks }
     // (the header and footer are drawn once the pages are known: NUMPAGES)
     const saved = this.known
@@ -247,7 +259,7 @@ class Flow {
     this.pages.forEach((p, i) => p.anchors.forEach((a) => marks.has(a.name) || marks.set(a.name, { page: i, y: a.y })))
     for (const p of pages) p.items = linksTo(p.items, marks)
     this.known = saved
-    return { pages, known }
+    return { pages, known, hfMoved: this.hfMoved }
   }
 
   // ---- pages ------------------------------------------------------------------
@@ -283,12 +295,13 @@ class Flow {
     const hfKind: PageState['hfKind'] = inSection === 0 && section.sx?.titlePg ? 'first' : this.input.meta.evenOdd && number % 2 === 0 ? 'even' : 'default'
     const page: PageState = {
       sec, setup, index: this.pages.length, inSection, number, hfKind, top: 0, bottom: 0, frames: [], col: 0, y: 0, used: [], floats: [], notes: [], notesH: 0,
-      body: [], back: [], front: [], anchors: [], outline: [], content: blank, units: [], region: 0,
+      body: [], back: [], front: [], anchors: [], outline: [], content: blank, units: [], region: 0, secs: new Set([sec]), hfH: [0, 0],
     }
     // the body starts below the header and ends above the footer when they reach past the margins
     const ids = this.hfIds(sec, hfKind)
     const head = await this.hfStack(ids.header, setup, page)
     const foot = await this.hfStack(ids.footer, setup, page)
+    page.hfH = [head?.h ?? 0, foot?.h ?? 0]
     page.top = Math.max(setup.mt * PX, head ? setup.header * PX + head.h : 0)
     page.bottom = Math.min((setup.h - setup.mb) * PX, foot ? (setup.h - setup.footer) * PX - foot.h : Infinity)
     if (page.bottom - page.top < 24) page.bottom = page.top + 24
@@ -382,12 +395,14 @@ class Flow {
       page.setup = { ...sec.page, mt: page.setup.mt, mb: page.setup.mb, header: page.setup.header, footer: page.setup.footer }
       this.frames(page, top)
       this.sectionOf.set(page, s)
+      page.secs.add(s)
       return
     }
     if (sec.kind === 'nextColumn' && same && page.col + 1 < page.frames.length) {
       // (its text goes on in the next column; the pages after it are the new section's)
       this.nextColumn()
       this.sectionOf.set(page, s)
+      page.secs.add(s)
       return
     }
     await this.newPage(s)
@@ -526,7 +541,7 @@ class Flow {
       const r = this.roomAt(page, frame, top + t, h)
       return { ...r, top: r.top - top }
     } : undefined
-    return paraBox(this.env, p, frame.w, this.fields(page), blocks[i - 1], blocks[i + 1], room)
+    return paraBox(this.env, p, frame.w, this.fields(page, this.curSec()), blocks[i - 1], blocks[i + 1], room)
   }
 
   /** the smallest first part of a block the keep rules allow (whole when it cannot be cut) */
@@ -569,7 +584,7 @@ class Flow {
       if (k > 0 && pb && hasFields(p) && this.spend(p.runs.length + (pb.m.segs.length))) {
         // (the lines placed stay; the rest is drawn with the page's values: where they break as before, the lines are
         // kept, else broken again from where the page broke, while the work stays bounded)
-        const m = await measurePara(this.env, p, this.fields(page))
+        const m = await measurePara(this.env, p, this.fields(page, this.curSec()))
         const was: PBox = pb
         if (m !== was.m && sameWidths(m, was.m)) pb = { ...was, m }
         else if (m !== pb.m && this.spend(textLength(p))) {
@@ -724,7 +739,7 @@ class Flow {
   /** endnotes after the body, below a separator */
   private async endnotes() {
     const ends: Block[] = []
-    for (const blocks of this.input.notes.end.values()) ends.push(...blocks)
+    for (const blocks of this.input.notes.end.values()) for (const b of blocks) ends.push(b)
     if (!ends.length) return
     const sep = this.sepH
     if (this.room < sep) await this.advance()
@@ -774,7 +789,7 @@ class Flow {
       // (laid out again per page while the work stays bounded: past it, the layout of the page before serves)
       const last = [...byW.values()].pop()
       tb = last && paged && !this.spend(tableChars(t)) ? last : undefined
-      if (!tb) byW.set(key, (tb = await tableBox(this.env, t, w, this.fields(this.page))))
+      if (!tb) byW.set(key, (tb = await tableBox(this.env, t, w, this.fields(this.page, this.curSec()))))
     }
     return tb
   }
@@ -789,19 +804,24 @@ class Flow {
     for (let guard = 0; ri < n; guard++) {
       if (guard > LIMIT_PAGES + n) throw new Error('A table could not be placed on the pages')
       tb = await this.tableBox(t)
-      const headH = tb.rows.slice(0, tb.head).reduce((a, r) => a + r.h, 0)
+      const headH = tb.headH
       const page = this.page
       const frame = this.frame
       const sink = this.sinkOf(page)
       // the header rows again at the top of each page the table goes on on (when they leave room for a row)
-      if (continued && tb.head && ri >= tb.head && headH < (this.bottom - frame.top) / 2) {
+      let headed = false
+      if (continued && tb.head && ri >= tb.head && headH < (this.bottom - frame.top) / 2 && this.atTop) {
         page.y += this.placed(() => (tb.draw(0, tb.head, frame.x, page.y, sink), headH))
+        headed = true
       }
+      // (a page holding only the repeated header rows is a page the table starts on: what does not fit goes on it)
+      const top = page.y
+      const atTop = () => headed && this.page === page && this.page.y <= top + 0.01
       continued = false
       if (off > 0) {
         // the rest of a row cut at the end of the page before
         const cut = await this.partCut(tb, ri, off)
-        const to = cut > off ? cut : this.atTop ? tb.rows[ri].h : off
+        const to = cut > off ? cut : (this.atTop || atTop()) ? tb.rows[ri].h : off
         if (to > off) {
           page.y += this.placed(() => (tb.drawPart(ri, off, to, frame.x, page.y, sink), to - off))
           await this.rowNotes(tb, ri, off, to)
@@ -832,7 +852,7 @@ class Flow {
         j++
       }
       // (not the header rows alone at the foot of a page)
-      if (j > ri && j <= tb.head && j < n && !this.atTop) j = ri
+      if (j > ri && j <= tb.head && j < n && !(this.atTop || atTop())) j = ri
       if (j > ri) {
         if (page.frames.length > 1) for (let r = ri; r < j; r++) page.y += this.placed(() => (tb.draw(r, r + 1, frame.x, page.y, sink), tb.rows[r].h))
         else (tb.draw(ri, j, frame.x, page.y, sink), (page.y += h))
@@ -866,7 +886,7 @@ class Flow {
         await this.advance()
         continue
       }
-      if (!this.atTop) {
+      if (!(this.atTop || atTop())) {
         continued = ri > 0
         await this.advance()
         continue
@@ -949,6 +969,8 @@ class Flow {
     }
     const head = await this.hfStack(ids.header, s, p)
     const foot = await this.hfStack(ids.footer, s, p)
+    // (a header or footer of other height than the text was placed by, with the page count known: another pass)
+    if (Math.abs((head?.h ?? 0) - p.hfH[0]) > 0.01 || Math.abs((foot?.h ?? 0) - p.hfH[1]) > 0.01) this.hfMoved = true
     head?.draw(s.ml * PX, s.header * PX, hfSink)
     foot?.draw(s.ml * PX, H - s.footer * PX - foot.h, hfSink)
     // footnotes at the foot of the text, below a separator
@@ -980,11 +1002,10 @@ class Flow {
         for (const o of p.outline) o.y += dy
       }
     }
-    items.push(...hfBack, ...p.back, ...hfItems, ...body, ...notes, ...p.front)
     return {
       w: W,
       h: H,
-      items,
+      items: items.concat(hfBack, p.back, hfItems, body, notes, p.front),
       ...(p.outline.length ? { outline: p.outline } : {}),
     }
   }

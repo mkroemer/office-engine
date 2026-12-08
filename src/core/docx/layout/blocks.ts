@@ -177,10 +177,9 @@ export async function stack(env: Env, blocks: Block[], width: number, f: FieldVa
         if (!range || !n) return void drawPara(pb, 0, n, x, yy, sink)
         // the lines in the range (a row cut across pages draws on each page only what shows there)
         const off = pb.before + pb.padT
-        let a = 0
-        while (a < n - 1 && off + pb.lines[a].top + pb.lines[a].h <= range[0]) a++
-        let b = a
-        while (b < n && off + pb.lines[b].top < range[1]) b++
+        // (by halving: the lines are in order)
+        const a = Math.min(n - 1, firstIndex(n, (k) => off + pb.lines[k].top + pb.lines[k].h > range[0]))
+        const b = firstIndex(n, (k) => off + pb.lines[k].top >= range[1])
         if (b <= a) return
         drawPara(pb, a, b, x, a === 0 ? yy : yy + off + pb.lines[a].top, sink)
       }
@@ -202,10 +201,9 @@ export async function stack(env: Env, blocks: Block[], width: number, f: FieldVa
         y, h, cuts,
         draw: (x, yy, sink, range) => {
           if (!range) return tb.draw(0, tb.rows.length, x, yy, sink)
-          let a = 0
-          while (a < tb.rows.length - 1 && cuts[a] + tb.rows[a].h <= range[0]) a++
-          let b = a
-          while (b < tb.rows.length && cuts[b] < range[1]) b++
+          const nr = tb.rows.length
+          const a = Math.min(nr - 1, firstIndex(nr, (k) => cuts[k] + tb.rows[k].h > range[0]))
+          const b = firstIndex(nr, (k) => cuts[k] >= range[1])
           if (b > a) tb.draw(a, b, x, yy + cuts[a], sink)
         },
       })
@@ -220,12 +218,28 @@ export async function stack(env: Env, blocks: Block[], width: number, f: FieldVa
     cuts,
     notes,
     draw: (x, yy, sink, range) => {
-      for (const p of parts) {
-        if (range && (p.y + p.h <= range[0] || p.y >= range[1])) continue
+      // (a range: the parts in it found by halving, as they are in order)
+      const from = range ? firstIndex(parts.length, (k) => parts[k].y + parts[k].h > range[0]) : 0
+      for (let k = from; k < parts.length; k++) {
+        const p = parts[k]
+        if (range && p.y >= range[1]) break
+        if (range && p.y + p.h <= range[0]) continue
         p.draw(x, yy + p.y, sink, range && [range[0] - p.y, range[1] - p.y])
       }
     },
   }
+}
+
+/** the first index of [0, n) where `pred` holds (it holds from there on), by halving; n when none */
+function firstIndex(n: number, pred: (k: number) => boolean): number {
+  let lo = 0
+  let hi = n
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (pred(mid)) hi = mid
+    else lo = mid + 1
+  }
+  return lo
 }
 
 // ---- tables ------------------------------------------------------------------
@@ -257,8 +271,9 @@ export interface TBox {
   x: number
   w: number
   rows: RowBox[]
-  /** leading rows repeated at the top of each page the table goes on on */
+  /** leading rows repeated at the top of each page the table goes on on, and their height */
   head: number
+  headH: number
   /** draws rows [from, to) with the top of `from` at y (cells merged from above `from` go on, empty) */
   draw(from: number, to: number, x: number, y: number, sink: Sink): void
   /** draws row `ri` from `a` to `b` px of its height, its top at y (a row cut by a page end) */
@@ -390,6 +405,7 @@ export async function tableBox(env: Env, t: Table, width: number, f: FieldValues
     w: total,
     rows,
     head,
+    headH: tops[head],
     draw(from, to, x0, y, sink) {
       for (let ri = Math.max(0, from - span + 1); ri < rows.length && ri < to; ri++) {
         for (const c of rows[ri].cells) {

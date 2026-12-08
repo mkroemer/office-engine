@@ -147,6 +147,11 @@ export interface Line {
 const RTL = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufeff]/
 const LTR = /[A-Za-z\u00c0-\u024f\u0370-\u03ff\u0400-\u04ff]/
 
+/** appends a list to another one item by item (a spread of a long list would pass the runtime's limit of arguments) */
+function add<T>(to: T[], from: T[]) {
+  for (const x of from) to.push(x)
+}
+
 const isSpace = (c: string) => c === ' ' || c === '\u3000'
 /** characters a line breaks around: CJK ideographs, kana, Hangul */
 const isCjk = (cp: number) => (cp >= 0x2e80 && cp <= 0x9fff) || (cp >= 0xac00 && cp <= 0xd7af) || (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xff00 && cp <= 0xffef) || (cp >= 0x20000 && cp <= 0x323af)
@@ -179,7 +184,7 @@ async function measureText(env: Env, text: string, s: RunStyle, extra: { href?: 
     const out: TextSeg[] = []
     for (const m of text.matchAll(/\p{Ll}+|[^\p{Ll}]+/gu)) {
       const lower = /\p{Ll}/u.test(m[0])
-      out.push(...(await measureText(env, lower ? m[0].toUpperCase() : m[0], lower ? { ...s, smallCaps: false, sz: (s.sz ?? env.size) * 0.8 } : { ...s, smallCaps: false }, extra)))
+      add(out, await measureText(env, lower ? m[0].toUpperCase() : m[0], lower ? { ...s, smallCaps: false, sz: (s.sz ?? env.size) * 0.8 } : { ...s, smallCaps: false }, extra))
     }
     return out
   }
@@ -423,7 +428,7 @@ export async function measurePara(env: Env, p: Paragraph, f: FieldValues): Promi
   }
   const lateCache = lateRuns.get(env) ?? new WeakMap<object, { text: string; segs: TextSeg[] }>()
   lateRuns.set(env, lateCache)
-  if (p.marker && p.marker.text) segs.push(...(await once(p.marker, () => measureText(env, p.marker!.text + (p.marker!.tab ? '\t' : ''), p.marker!.s, { marker: true }))))
+  if (p.marker && p.marker.text) add(segs, await once(p.marker, () => measureText(env, p.marker!.text + (p.marker!.tab ? '\t' : ''), p.marker!.s, { marker: true })))
   const code = codeColors(p)
   let at = 0
   for (const [ri, x] of p.runs.entries()) {
@@ -439,24 +444,24 @@ export async function measurePara(env: Env, p: Paragraph, f: FieldValues): Promi
           segs.push(
             ...(await once(x, async () => {
               const out: TextSeg[] = []
-              for (const [a, b, c] of code(from, from + x.text.length)) out.push(...(await measureText(env, text.slice(a - from, b - from), c ? { ...x.s, color: c } : x.s, { href: linkOf(x.href) })))
+              for (const [a, b, c] of code(from, from + x.text.length)) add(out, await measureText(env, text.slice(a - from, b - from), c ? { ...x.s, color: c } : x.s, { href: linkOf(x.href) }))
               return out
             })),
           )
           break
         }
         const measure = () => measureText(env, text.replace(/\u00ad/g, ''), x.s, { href: linkOf(x.href), tc: x.tc })
-        segs.push(...(await (x.fld ? byText(x, text, measure) : once(x, measure))))
+        add(segs, await (x.fld ? byText(x, text, measure) : once(x, measure)))
         break
       }
       case 'field':
-        segs.push(...(await measureText(env, fieldText(x, f), x.s, { tc: x.tc })))
+        add(segs, await measureText(env, fieldText(x, f), x.s, { tc: x.tc }))
         break
       case 'ref': {
         const text = x.ptab ? '\t' : x.fld ? (f.late(x.fld, x.text) ?? x.text) : x.text
         const math = !!x.math || /^"Cambria Math"/.test(x.s.font ?? '')
         const measure = () => measureText(env, text, x.s, { ...(x.note ? { note: x.note } : {}), ...(x.ptab ? { ptab: x.ptab } : {}), tc: x.tc, math })
-        if (text) segs.push(...(await (x.fld ? byText(x, text, measure) : once(x, measure))))
+        if (text) add(segs, await (x.fld ? byText(x, text, measure) : once(x, measure)))
         break
       }
       case 'img':
@@ -837,15 +842,24 @@ const isParaEnd = (m: MPara, ln: Line) => ln.to.s >= m.segs.length
 function glyphIndices(p: Piece, a: number, b: number): number[] {
   const cl = p.clusters
   const out: number[] = []
-  if (p.order === 'asc') {
+  // the first index where `pred` holds, by halving (it holds from there on)
+  const first = (pred: (c: number) => boolean) => {
     let lo = 0
     let hi = cl.length
     while (lo < hi) {
       const mid = (lo + hi) >> 1
-      if (cl[mid] >= a) hi = mid
+      if (pred(cl[mid])) hi = mid
       else lo = mid + 1
     }
-    for (let i = lo; i < cl.length && cl[i] < b; i++) out.push(i)
+    return lo
+  }
+  if (p.order === 'asc') {
+    for (let i = first((c) => c >= a); i < cl.length && cl[i] < b; i++) out.push(i)
+    return out
+  }
+  if (p.order === 'desc') {
+    // (right to left from a shaper: the clusters go down)
+    for (let i = first((c) => c < b); i < cl.length && cl[i] >= a; i++) out.push(i)
     return out
   }
   cl.forEach((c, i) => c >= a && c < b && out.push(i))
