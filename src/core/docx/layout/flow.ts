@@ -565,7 +565,8 @@ class Flow {
       const top = page.y
       // a paragraph going on on a page of another number shows it there: laid out again with the page's fields (its
       // lines kept where they break the same)
-      if (k > 0 && pb && hasFields(p)) {
+      // (each page's measure walks the paragraph's runs: that is spent from the budget first)
+      if (k > 0 && pb && hasFields(p) && this.spend(p.runs.length + (pb.m.segs.length))) {
         // (the lines placed stay; the rest is drawn with the page's values: where they break as before, the lines are
         // kept, else broken again from where the page broke, while the work stays bounded)
         const m = await measurePara(this.env, p, this.fields(page))
@@ -1018,8 +1019,16 @@ function shift(items: DrawItem[], from: number, to: number, dx: number, dy: numb
 /** characters laid out again for page fields, at most, in a document */
 const RELAYOUT_BUDGET = 4_000_000
 
-/** a paragraph showing a page field (in a text box too) */
+const fieldsOf = new WeakMap<Paragraph, boolean>()
+
+/** a paragraph showing a page field (in a text box too): looked for once a paragraph */
 function hasFields(p: Paragraph, depth = 0): boolean {
+  let v = fieldsOf.get(p)
+  if (v === undefined) fieldsOf.set(p, (v = findFields(p, depth)))
+  return v
+}
+
+function findFields(p: Paragraph, depth: number): boolean {
   return p.runs.some((x) => x.t === 'field' || (x.t === 'box' && depth < 12 && x.blocks.some((b) => (b.t === 'p' ? hasFields(b, depth + 1) : b.t === 'tbl' && hasPageField(b, depth + 1)))))
 }
 
