@@ -500,6 +500,34 @@ describe('notes, floats, pictures', () => {
     expect(path.d.filter((s) => s.k === 'C').length).toBe(4)
   })
 
+  test('a WordArt watermark of the header: across the middle of the page, turned and faded', async () => {
+    const wm = `<w:p><w:r><w:pict><v:shape id="W" type="#_x0000_t136" style="position:absolute;margin-left:0;margin-top:0;width:300pt;height:75pt;rotation:315;z-index:-251657216;mso-position-horizontal:center;mso-position-horizontal-relative:margin;mso-position-vertical:center;mso-position-vertical-relative:margin" fillcolor="silver" stroked="f"><v:fill opacity=".5"/><v:textpath style="font-family:&quot;Test Em&quot;;font-size:1pt" string="DRAFT"/></v:shape></w:pict></w:r></w:p>`
+    const parts: DocxParts = { files: { 'word/header1.xml': HDR('header', wm) }, rels: `<Relationship Id="rH1" Type="${R}/header" Target="header1.xml"/>`, sectPr: `<w:headerReference w:type="default" r:id="rH1"/>${sect()}` }
+    const [page] = await layout(para('body'), parts)
+    const g = page.items.find((i) => i.t === 'group' && i.opacity !== undefined) as Extract<DrawItem, { t: 'group' }>
+    expect(g.opacity).toBe(0.5)
+    expect((g.items[0] as Text).text).toBe('DRAFT')
+    expect((g.items[0] as Text).fill).toEqual({ r: 192, g: 192, b: 192, a: 1 })
+    // turned 315°, the middle of its text at the middle of the text area (408, 528)
+    const [a, b, c, d, e, f] = g.transform!
+    expect((Math.atan2(b, a) * 180) / Math.PI).toBeCloseTo(-45)
+    const k = Math.hypot(a, b)
+    // (the text's middle, in its own space: half its width along the baseline, a third of its size above it)
+    expect(a * 250 + c * -35 + e).toBeCloseTo(408)
+    expect(b * 250 + d * -35 + f).toBeCloseTo(528)
+    // the text (5 × 100 px wide at its size 100) scaled to the shape's width: 400 px
+    expect(k * 500).toBeCloseTo(400)
+    // drawn behind the body's text
+    expect(page.items.indexOf(g)).toBeLessThan(page.items.findIndex((i) => i.t === 'text' && i.text === 'body'))
+  })
+
+  test('a section that centers its text between the margins', async () => {
+    const [page] = await layout(para('middle'), { sectPr: sect(12240, 15840, 1440, '<w:vAlign w:val="center"/>') })
+    const g = page.items.find((i) => i.t === 'group') as Extract<DrawItem, { t: 'group' }>
+    // one line of 16 px in 864: moved down by half of what is left
+    expect(g.transform![5]).toBeCloseTo((864 - 16) / 2)
+  })
+
   test('page borders around the text, and paragraph borders', async () => {
     const borders = '<w:pgBorders w:offsetFrom="text"><w:top w:val="single" w:sz="8" w:space="4" w:color="FF0000"/><w:left w:val="single" w:sz="8" w:space="4" w:color="FF0000"/><w:bottom w:val="single" w:sz="8" w:space="4" w:color="FF0000"/><w:right w:val="single" w:sz="8" w:space="4" w:color="FF0000"/></w:pgBorders>'
     const [page] = await layout(para('boxed', '<w:pBdr><w:bottom w:val="double" w:sz="6" w:color="0000FF"/></w:pBdr>'), { sectPr: sect(12240, 15840, 1440, borders) })
