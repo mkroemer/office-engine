@@ -386,6 +386,8 @@ export function sameWidths(a: MPara, b: MPara): boolean {
 
 /** measured runs of a layout, by run */
 const runCache = new WeakMap<Env, WeakMap<object, TextSeg[]>>()
+/** measured runs of late fields of a layout, by run, with the text they were measured with */
+const lateRuns = new WeakMap<Env, WeakMap<object, { text: string; segs: TextSeg[] }>>()
 
 /** measured paragraphs of a layout (its fonts): by paragraph and the field values they show */
 const mcache = new WeakMap<Env, WeakMap<Paragraph, Map<string, MPara>>>()
@@ -411,6 +413,16 @@ export async function measurePara(env: Env, p: Paragraph, f: FieldValues): Promi
     if (!v) cache.set(x, (v = await fn()))
     return v
   }
+  // (a late field's run: measured again only when the text it shows changes)
+  const byText = async (x: object, text: string, fn: () => Promise<TextSeg[]>): Promise<TextSeg[]> => {
+    const v = lateCache.get(x)
+    if (v && v.text === text) return v.segs
+    const segs = await fn()
+    lateCache.set(x, { text, segs })
+    return segs
+  }
+  const lateCache = lateRuns.get(env) ?? new WeakMap<object, { text: string; segs: TextSeg[] }>()
+  lateRuns.set(env, lateCache)
   if (p.marker && p.marker.text) segs.push(...(await once(p.marker, () => measureText(env, p.marker!.text + (p.marker!.tab ? '\t' : ''), p.marker!.s, { marker: true }))))
   const code = codeColors(p)
   let at = 0
@@ -434,7 +446,7 @@ export async function measurePara(env: Env, p: Paragraph, f: FieldValues): Promi
           break
         }
         const measure = () => measureText(env, text.replace(/\u00ad/g, ''), x.s, { href: linkOf(x.href), tc: x.tc })
-        segs.push(...(await (x.fld ? measure() : once(x, measure))))
+        segs.push(...(await (x.fld ? byText(x, text, measure) : once(x, measure))))
         break
       }
       case 'field':
@@ -444,7 +456,7 @@ export async function measurePara(env: Env, p: Paragraph, f: FieldValues): Promi
         const text = x.ptab ? '\t' : x.fld ? (f.late(x.fld, x.text) ?? x.text) : x.text
         const math = !!x.math || /^"Cambria Math"/.test(x.s.font ?? '')
         const measure = () => measureText(env, text, x.s, { ...(x.note ? { note: x.note } : {}), ...(x.ptab ? { ptab: x.ptab } : {}), tc: x.tc, math })
-        if (text) segs.push(...(await (x.fld ? measure() : once(x, measure))))
+        if (text) segs.push(...(await (x.fld ? byText(x, text, measure) : once(x, measure))))
         break
       }
       case 'img':
@@ -847,7 +859,17 @@ function emit(out: DrawItem[], s: TextSeg, a: number, b: number, x: number, base
   const startX = x
   // where the run's ink ends on the line (trailing spaces are not underlined)
   let inkEnd = x
-  for (const p of s.pieces) {
+  // the pieces follow one another through the text: the first in [a, b) found by halving (a run of many pieces is
+  // not walked whole for each of its lines)
+  let lo = 0
+  let hi = s.pieces.length
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (s.pieces[mid].to > a) hi = mid
+    else lo = mid + 1
+  }
+  for (let pk = lo; pk < s.pieces.length && s.pieces[pk].from < b; pk++) {
+    const p = s.pieces[pk]
     const from = Math.max(a, p.from)
     const to = Math.min(b, p.to)
     if (to <= from) continue
