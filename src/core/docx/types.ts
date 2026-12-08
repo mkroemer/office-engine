@@ -171,7 +171,8 @@ export type Inline =
    * kept whole and written back as it is (an equation, a field result, ruby…); `text` is what it reads as.
    * `math`: a TeX formula (Markdown `$…$` / `$$…$$`), drawn from its TeX and saved back as it was written
    */
-  | { t: 'ref'; text: string; s: RunStyle; src?: SrcRef; tc?: TrackMark; math?: TexMath; ptab?: PTab; note?: NoteRef }
+  /** `fld`: a simple field the PDF layout works out again (PAGEREF, DATE…), by its instruction */
+  | { t: 'ref'; text: string; s: RunStyle; src?: SrcRef; tc?: TrackMark; math?: TexMath; ptab?: PTab; note?: NoteRef; fld?: string }
 
 /** a footnote / endnote reference: the kind and the note's w:id */
 export type NoteRef = ['foot' | 'end', string]

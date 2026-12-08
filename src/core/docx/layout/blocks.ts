@@ -5,7 +5,7 @@
  */
 import { rectPath } from '../../draw/path'
 import type { DrawItem, Rgba, Seg } from '../../draw/types'
-import type { Block, Border, Paragraph, ParaStyle, Table, TableCell } from '../types'
+import type { Block, Border, NoteRef, Paragraph, ParaStyle, Table, TableCell } from '../types'
 import type { Env, FieldValues } from './env'
 import { breakPara, color, drawLine, measurePara, PX, type FloatObj, type Line, type MPara, type Room } from './para'
 
@@ -153,13 +153,16 @@ export interface Stack {
   h: number
   /** where the stack may be cut: between lines and rows (px from its top, 0 and h included) */
   cuts: number[]
-  /** draws the stack with its top left at (x, y) */
-  draw(x: number, y: number, sink: Sink): void
+  /** draws the stack with its top left at (x, y); `range`: only what lies between these heights of it (more may be drawn) */
+  draw(x: number, y: number, sink: Sink, range?: [number, number]): void
+  /** the notes its text calls */
+  notes: NoteRef[]
 }
 
 /** blocks one below the other in a box `width` px wide: table cells, headers, footers, notes, text boxes */
 export async function stack(env: Env, blocks: Block[], width: number, f: FieldValues, depth = 0): Promise<Stack> {
-  const parts: { y: number; h: number; draw: (x: number, y: number, sink: Sink) => void; cuts: number[] }[] = []
+  const parts: { y: number; h: number; draw: (x: number, y: number, sink: Sink, range?: [number, number]) => void; cuts: number[] }[] = []
+  const notes: NoteRef[] = []
   let y = 0
   const shown = blocks.filter((b) => b.t !== 'sect')
   for (let i = 0; i < shown.length; i++) {
@@ -168,7 +171,20 @@ export async function stack(env: Env, blocks: Block[], width: number, f: FieldVa
       const pb = await paraBox(env, b, width, f, shown[i - 1], shown[i + 1])
       const h = partH(pb, 0, pb.lines.length)
       const cuts = pb.lines.map((l) => pb.before + pb.padT + l.top)
-      parts.push({ y, h, draw: (x, yy, sink) => void drawPara(pb, 0, pb.lines.length, x, yy, sink), cuts })
+      for (const l of pb.lines) notes.push(...l.notes)
+      const n = pb.lines.length
+      const draw = (x: number, yy: number, sink: Sink, range?: [number, number]) => {
+        if (!range || !n) return void drawPara(pb, 0, n, x, yy, sink)
+        // the lines in the range (a row cut across pages draws on each page only what shows there)
+        const off = pb.before + pb.padT
+        let a = 0
+        while (a < n - 1 && off + pb.lines[a].top + pb.lines[a].h <= range[0]) a++
+        let b = a
+        while (b < n && off + pb.lines[b].top < range[1]) b++
+        if (b <= a) return
+        drawPara(pb, a, b, x, a === 0 ? yy : yy + off + pb.lines[a].top, sink)
+      }
+      parts.push({ y, h, draw, cuts })
       y += h
     } else if (b.t === 'tbl') {
       // (tables nested past a depth are left out: a crafted file cannot nest them without end)
@@ -177,15 +193,35 @@ export async function stack(env: Env, blocks: Block[], width: number, f: FieldVa
       const h = tb.rows.reduce((a, r) => a + r.h, 0)
       const cuts: number[] = []
       let ry = 0
-      for (const r of tb.rows) cuts.push(ry), (ry += r.h)
-      parts.push({ y, h, draw: (x, yy, sink) => tb.draw(0, tb.rows.length, x, yy, sink), cuts })
+      for (const r of tb.rows) cuts.push(ry), (ry += r.h), notes.push(...r.cells.flatMap((c) => c.content.notes))
+      parts.push({
+        y, h, cuts,
+        draw: (x, yy, sink, range) => {
+          if (!range) return tb.draw(0, tb.rows.length, x, yy, sink)
+          let a = 0
+          while (a < tb.rows.length - 1 && cuts[a] + tb.rows[a].h <= range[0]) a++
+          let b = a
+          while (b < tb.rows.length && cuts[b] < range[1]) b++
+          if (b > a) tb.draw(a, b, x, yy + cuts[a], sink)
+        },
+      })
       y += h
     }
   }
   const cuts = [0]
   for (const p of parts) for (const c of p.cuts) cuts.push(p.y + c)
   cuts.push(y)
-  return { h: y, cuts, draw: (x, yy, sink) => parts.forEach((p) => p.draw(x, yy + p.y, sink)) }
+  return {
+    h: y,
+    cuts,
+    notes,
+    draw: (x, yy, sink, range) => {
+      for (const p of parts) {
+        if (range && (p.y + p.h <= range[0] || p.y >= range[1])) continue
+        p.draw(x, yy + p.y, sink, range && [range[0] - p.y, range[1] - p.y])
+      }
+    },
+  }
 }
 
 // ---- tables ------------------------------------------------------------------
@@ -262,8 +298,10 @@ export async function tableBox(env: Env, t: Table, width: number, f: FieldValues
     const cells: CellBox[] = []
     for (const cell of row.cells) {
       while (occ[ri]?.[g]) g++
-      const span = Math.max(1, cell.colSpan)
-      for (let r = ri; r < ri + Math.max(1, cell.rowSpan); r++) for (let k = g; k < g + span; k++) (occ[r] ??= [])[k] = true
+      // (spans as the grid has room for: a crafted span of a billion columns is not one)
+      const span = Math.max(1, Math.min(cell.colSpan, nCols - g))
+      const rspan = Math.max(1, Math.min(cell.rowSpan, t.rows.length - ri))
+      for (let r = ri; r < ri + rspan; r++) for (let k = g; k < g + span; k++) (occ[r] ??= [])[k] = true
       const cx = edges[Math.min(g, cols.length)]
       const cw = edges[Math.min(g + span, cols.length)] - cx
       const pad = cell.pad.map((v) => v * PX) as [number, number, number, number]
@@ -295,11 +333,10 @@ export async function tableBox(env: Env, t: Table, width: number, f: FieldValues
   /** the most rows a cell spans: a part of the table looks that far back for cells merged into it */
   let span = 1
   for (const r of rows) for (const c of r.cells) span = Math.max(span, Math.min(c.cell.rowSpan, rows.length))
-  const rowTop = (from: number, k: number) => {
-    let y = 0
-    for (let r = from; r < k; r++) y += rows[r].h
-    return y
-  }
+  // the rows' tops, summed once
+  const tops = [0]
+  for (const r of rows) tops.push(tops[tops.length - 1] + r.h)
+  const rowTop = (from: number, k: number) => tops[k] - tops[from]
   const drawCell = (c: CellBox, cx: number, top: number, h: number, sink: Sink, content: boolean, clip?: [number, number]) => {
     const cell = c.cell
     if (c.shd) sink.items.push({ t: 'path', d: rectPath(cx, top, c.w, h), fill: { t: 'color', color: c.shd } })
@@ -309,7 +346,7 @@ export async function tableBox(env: Env, t: Table, width: number, f: FieldValues
       if (clip) {
         // a part of a row cut by a page end: the content moved up by what went before, clipped to the part
         const inner: Sink = { ...sink, items: [] }
-        c.content.draw(cx + c.pad[3], top + c.pad[0] + off - clip[0], inner)
+        c.content.draw(cx + c.pad[3], top + c.pad[0] + off - clip[0], inner, [clip[0] - c.pad[0] - off, clip[1] - c.pad[0] - off])
         sink.items.push({ t: 'group', clip: rectPath(cx - 1, top, c.w + 2, h), items: inner.items })
       } else c.content.draw(cx + c.pad[3], top + c.pad[0] + off, sink)
     }

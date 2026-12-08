@@ -135,7 +135,7 @@ export async function flow(env: Env, input: FlowInput, opts: FlowOptions = {}): 
   const sections = sectionsOf(input)
   // the fields of the body that need what a whole pass finds: a second pass shows them (a third when pages moved)
   const late = input.blocks.some(function has(b: Block): boolean {
-    if (b.t === 'p') return b.runs.some((x) => (x.t === 'field' && x.kind === 'NUMPAGES') || (x.t === 'text' && !!x.fld && /^PAGEREF/i.test(x.fld)) || (x.t === 'box' && x.blocks.some(has)))
+    if (b.t === 'p') return b.runs.some((x) => (x.t === 'field' && x.kind === 'NUMPAGES') || ((x.t === 'text' || x.t === 'ref') && !!x.fld && /^\s*PAGEREF/i.test(x.fld)) || (x.t === 'box' && x.blocks.some(has)))
     if (b.t === 'tbl') return b.rows.some((r) => r.cells.some((c) => c.blocks.some(has)))
     return false
   })
@@ -381,7 +381,9 @@ class Flow {
       return
     }
     if (sec.kind === 'nextColumn' && same && page.col + 1 < page.frames.length) {
+      // (its text goes on in the next column; the pages after it are the new section's)
       this.nextColumn()
+      this.sectionOf.set(page, s)
       return
     }
     await this.newPage(s)
@@ -552,10 +554,17 @@ class Flow {
     let pb: PBox | null = null
     /** takes the paragraph's floats off the page it leaves */
     let unplace = () => {}
-    for (let guard = 0; guard < 10_000; guard++) {
+    for (let guard = 0; ; guard++) {
+      if (guard > LIMIT_PAGES) throw new Error('A paragraph could not be placed on the pages')
       const page = this.page
       const frame = this.frame
       const top = page.y
+      // a paragraph going on on a page of another number shows it there: laid out again with the page's fields (its
+      // lines kept where they break the same)
+      if (k > 0 && pb && p.runs.some((x) => x.t === 'field')) {
+        const again = await this.box(p, blocks, i, frame, null)
+        if (again.lines.length === pb.lines.length) pb = again
+      }
       if (k === 0) {
         // its floats first: they stand by the paragraph's top, and its own lines go around them
         const n0 = page.floats.length
@@ -718,26 +727,37 @@ class Flow {
 
   // ---- tables ---------------------------------------------------------------------
 
-  private tables = new WeakMap<Table, Map<number, TBox>>()
+  private tables = new WeakMap<Table, Map<string, TBox>>()
+  private paged = new WeakMap<Table, boolean>()
 
+  /** the table laid out in the column (again on each page when its text shows page fields) */
   private async tableBox(t: Table): Promise<TBox> {
     const w = this.frame.w
+    let paged = this.paged.get(t)
+    if (paged === undefined) this.paged.set(t, (paged = hasPageField(t)))
+    const key = paged ? `${w}|${this.page.number}` : String(w)
     let byW = this.tables.get(t)
     if (!byW) this.tables.set(t, (byW = new Map()))
-    let tb = byW.get(w)
-    if (!tb) byW.set(w, (tb = await tableBox(this.env, t, w, this.fields(this.page))))
+    let tb = byW.get(key)
+    if (!tb) {
+      // (one page's layout kept of a table of page fields: the next page's replaces it)
+      if (paged && byW.size > 2) byW.clear()
+      byW.set(key, (tb = await tableBox(this.env, t, w, this.fields(this.page))))
+    }
     return tb
   }
 
   private async placeTable(t: Table) {
-    const tb = await this.tableBox(t)
+    let tb = await this.tableBox(t)
     const n = tb.rows.length
-    const headH = tb.rows.slice(0, tb.head).reduce((a, r) => a + r.h, 0)
     let ri = 0
     /** how far into row `ri` the part placed so far reaches (a row cut by a page end) */
     let off = 0
     let continued = false
-    for (let guard = 0; ri < n && guard < 100_000; guard++) {
+    for (let guard = 0; ri < n; guard++) {
+      if (guard > LIMIT_PAGES + n) throw new Error('A table could not be placed on the pages')
+      tb = await this.tableBox(t)
+      const headH = tb.rows.slice(0, tb.head).reduce((a, r) => a + r.h, 0)
       const page = this.page
       const frame = this.frame
       const sink = this.sinkOf(page)
@@ -768,7 +788,14 @@ class Flow {
       // the rows that fit whole
       let j = ri
       let h = 0
-      while (j < n && page.y + h + tb.rows[j].h <= this.bottom + 0.01) {
+      let notesH = 0
+      const pending: NoteRef[] = []
+      while (j < n) {
+        const refs = tb.rows[j].cells.flatMap((c) => c.content.notes)
+        const extra = refs.length ? await this.notesHeight(refs, pending) : 0
+        if (page.y + h + tb.rows[j].h > this.bottom - notesH - extra + 0.01) break
+        notesH += extra
+        pending.push(...refs)
         h += tb.rows[j].h
         j++
       }
@@ -777,6 +804,8 @@ class Flow {
       if (j > ri) {
         if (page.frames.length > 1) for (let r = ri; r < j; r++) page.y += this.placed(() => (tb.draw(r, r + 1, frame.x, page.y, sink), tb.rows[r].h))
         else (tb.draw(ri, j, frame.x, page.y, sink), (page.y += h))
+        // (the footnotes the rows call, at the foot of this page)
+        for (let r = ri; r < j; r++) await this.rowNotes(tb, r)
         page.content = true
         ri = j
         if (ri < n) {
@@ -785,6 +814,7 @@ class Flow {
           const cut = row.cantSplit ? 0 : tb.cutIn(ri, this.room)
           if (cut > 0 && !(ri < tb.head)) {
             page.y += this.placed(() => (tb.drawPart(ri, 0, cut, frame.x, page.y, sink), cut))
+            await this.rowNotes(tb, ri)
             off = cut
           }
           continued = true
@@ -797,6 +827,7 @@ class Flow {
       const cut = row.cantSplit ? 0 : tb.cutIn(ri, this.room)
       if (cut > 0) {
         page.y += this.placed(() => (tb.drawPart(ri, 0, cut, frame.x, page.y, sink), cut))
+        await this.rowNotes(tb, ri)
         off = cut
         page.content = true
         continued = true
@@ -810,6 +841,7 @@ class Flow {
       }
       // a row taller than the page that cannot be cut: on the page anyway, cut by its end
       page.y += this.placed(() => (tb.draw(ri, ri + 1, frame.x, page.y, sink), row.h))
+      await this.rowNotes(tb, ri)
       page.content = true
       ri++
       if (ri < n) {
@@ -817,6 +849,11 @@ class Flow {
         await this.advance()
       }
     }
+  }
+
+  /** the footnotes the cells of a row call: at the foot of the page the row starts on */
+  private async rowNotes(tb: TBox, ri: number) {
+    for (const c of tb.rows[ri].cells) for (const n of c.content.notes) await this.addNote(n)
   }
 
   // ---- finishing a page -----------------------------------------------------------
@@ -917,4 +954,9 @@ function shift(items: DrawItem[], from: number, to: number, dx: number, dy: numb
         break
     }
   }
+}
+
+/** a table whose text shows a page field (laid out again on each page it is on) */
+function hasPageField(t: Table): boolean {
+  return t.rows.some((r) => r.cells.some((c) => c.blocks.some((b) => (b.t === 'p' ? b.runs.some((x) => x.t === 'field') : b.t === 'tbl' && hasPageField(b)))))
 }

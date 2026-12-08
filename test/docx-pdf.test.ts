@@ -220,6 +220,28 @@ describe('lines on the page', () => {
 /** n paragraphs of one line each, "p1", "p2"… */
 const many = (n: number, pPr = '') => Array.from({ length: n }, (_, i) => para(`p${i + 1}`, pPr)).join('')
 
+describe('measuring', () => {
+  test('a paragraph laid out again with other fonts is measured again', async () => {
+    const { input } = await open(para('abc'))
+    const wide = testFont({ family: 'Test Em', advance: 2000, space: 500 })
+    const run = async (src: Uint8Array) => {
+      const [page] = await docxPages(input, { fonts: new FontBook([{ family: 'Test Em', src }]), part: async () => null })
+      return texts(page.items)[0].advances[0]
+    }
+    expect(await run(EM)).toBeCloseTo(16)
+    expect(await run(wide)).toBeCloseTo(32)
+  })
+
+  test('crafted sizes are bounded: a span of a billion columns, character spacing past Word\'s', async () => {
+    const big = `<w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:gridSpan w:val="1000000000"/></w:tcPr><w:p><w:r><w:t>x</w:t></w:r></w:p></w:tc></w:tr></w:tbl>`
+    const wavy = '<w:p><w:r><w:rPr><w:u w:val="wave"/><w:spacing w:val="9000000"/></w:rPr><w:t>ab</w:t></w:r></w:p>'
+    const [page] = await layout(big + wavy)
+    expect(pageText(page)).toContain('x')
+    const segs = page.items.filter((i) => i.t === 'path').reduce((a, i) => a + (i as Extract<DrawItem, { t: 'path' }>).d.length, 0)
+    expect(segs).toBeLessThan(10_000)
+  })
+})
+
 describe('pagination', () => {
   test('a letter page with 1 inch margins holds 54 lines of 16 px; the rest go on', async () => {
     const pages = await layout(many(60))
@@ -329,6 +351,9 @@ describe('tables', () => {
     expect(pages.length).toBe(2)
     expect(pageText(pages[0])).toContain('L1')
     expect(pageText(pages[1])).toContain('L30')
+    // each line drawn on the page it shows on, once
+    const drawn = pages.flatMap((p) => texts(p.items).map((t) => t.text)).filter((t) => /^L\d+$/.test(t))
+    expect(drawn.length).toBe(30)
     pages = await layout(many(40) + table([[tall]], { trPr: () => '<w:cantSplit/>' }))
     expect(pageText(pages[0])).not.toContain('L1')
     expect(pageText(pages[1])).toContain('L1')
@@ -426,6 +451,24 @@ describe('headers, footers and fields', () => {
     expect(pdf).toContain('/Title (Chapter)')
   })
 
+  test('a field result in several runs is shown once; a simple field is worked out too', async () => {
+    const now = new Date(2026, 2, 5)
+    const split = `<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> DATE \\@ "yyyy" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>19</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>99</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>`
+    const simple = '<w:p><w:fldSimple w:instr=" DATE \\@ &quot;MM&quot; "><w:r><w:t>01</w:t></w:r></w:fldSimple></w:p>'
+    const [page] = await layout(split + simple, {}, now)
+    expect(pageText(page).split('\n')).toEqual(['2026', '03'])
+  })
+
+  test('PAGE in a paragraph going on on the next page shows that page there; in a table on each page its rows are on', async () => {
+    const long = `<w:p><w:r><w:t>${Array.from({ length: 70 }, (_, i) => `L${i}`).join('\n').replace(/\n/g, '</w:t><w:br/><w:t>')}</w:t></w:r><w:r><w:t xml:space="preserve"> page </w:t></w:r>${fld('PAGE')}</w:p>`
+    const pages = await layout(long)
+    expect(pageText(pages[1])).toContain('page 2')
+    const rows = Array.from({ length: 70 }, (_, i) => `<w:tr><w:tc><w:p><w:r><w:t xml:space="preserve">r${i} </w:t></w:r>${fld('PAGE')}</w:p></w:tc></w:tr>`).join('')
+    const tpages = await layout(`<w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid>${rows}</w:tbl>`)
+    expect(pageText(tpages[0])).toContain('r0 1')
+    expect(pageText(tpages[1])).toContain('r69 2')
+  })
+
   test('DATE and TIME by the picture of their switch', async () => {
     const now = new Date(2026, 2, 5, 14, 7, 9)
     expect(formatDate(now, 'DATE \\@ "dd.MM.yyyy"')).toBe('05.03.2026')
@@ -460,6 +503,12 @@ describe('notes, floats, pictures', () => {
     const pages = await layout(many(50) + `<w:p><w:r><w:t>last</w:t></w:r>${ref}</w:p>` + para('after'), { files: { 'word/footnotes.xml': notes('foot') }, rels: `<Relationship Id="rN" Type="${R}/footnotes" Target="footnotes.xml"/>` })
     expect(pageText(pages[0])).toContain('The note.')
     expect(pageText(pages[1])).toBe('after')
+  })
+
+  test('a footnote called from a table cell is at the foot of the page', async () => {
+    const cell = `<w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>Cell</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p></w:tc></w:tr></w:tbl>`
+    const [page] = await layout(cell, { files: { 'word/footnotes.xml': notes('foot') }, rels: `<Relationship Id="rN" Type="${R}/footnotes" Target="footnotes.xml"/>` })
+    expect(pageText(page)).toContain('1 The note.')
   })
 
   test('endnotes after the body', async () => {

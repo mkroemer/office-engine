@@ -189,8 +189,10 @@ async function measureText(env: Env, text: string, s: RunStyle, extra: { href?: 
   const size = s.va ? sizeNominal * (2 / 3) : sizeNominal
   const rise = s.va === 'sup' ? sizeNominal * 0.33 : s.va === 'sub' ? -sizeNominal * 0.14 : 0
   const weight = s.b ? 700 : 400
+  // character spacing as Word allows it (-1584 to 1584 pt)
+  const spacing = s.spacing ? Math.max(-1584, Math.min(1584, s.spacing)) * PX : 0
   // (Word sets text without kerning or ligatures unless the document asks for them)
-  const m = await env.fonts.measure({ text: shown, font: look.font, size, weight, italic: !!s.i, kerning: false, ligatures: false, letterSpacing: s.spacing ? s.spacing * PX : 0 })
+  const m = await env.fonts.measure({ text: shown, font: look.font, size, weight, italic: !!s.i, kerning: false, ligatures: false, letterSpacing: spacing })
   const adv = new Float64Array(shown.length)
   const starts = new Uint8Array(shown.length)
   const pieces: Piece[] = []
@@ -233,7 +235,7 @@ async function measureText(env: Env, text: string, s: RunStyle, extra: { href?: 
       for (let i = p.from; i < p.to; ) {
         const cp = shown.codePointAt(i)!
         const code = stdCode(cp)
-        const w = (stdWidth(code, !!s.b) * size) / 1000 + (s.spacing ? s.spacing * PX : 0)
+        const w = (stdWidth(code, !!s.b) * size) / 1000 + spacing
         glyphs.push(code)
         advances.push(w)
         clusters.push(i)
@@ -312,22 +314,43 @@ export function fieldText(x: Extract<Inline, { t: 'field' }>, f: FieldValues): s
   return /^SECTIONPAGES\b/i.test(x.instr ?? '') ? f.sectionPages(x.instr) : f.pages(x.instr)
 }
 
+/**
+ * The text a run of a late field's result shows: a result in several runs (of several looks) is the field's whole text
+ * in its first run, nothing in the others, once the field is worked out again; as it is when it is not.
+ */
+function lateText(p: Paragraph, i: number, f: FieldValues): string {
+  const x = p.runs[i] as Extract<Inline, { t: 'text' }>
+  const prev = p.runs[i - 1]
+  // (a run that goes on from the one before, a result of the same field)
+  const cont = prev?.t === 'text' && prev.fld === x.fld
+  let first = i
+  while (first > 0 && p.runs[first - 1].t === 'text' && (p.runs[first - 1] as typeof x).fld === x.fld) first--
+  let cached = ''
+  for (let k = first; k < p.runs.length && p.runs[k].t === 'text' && (p.runs[k] as typeof x).fld === x.fld; k++) cached += (p.runs[k] as typeof x).text
+  const value = f.late(x.fld!, cached)
+  if (value === undefined) return x.text
+  return cont ? '' : value
+}
+
 /** the field values a paragraph's text depends on (measured again when they change) */
 function fieldKey(p: Paragraph, f: FieldValues): string {
   let key = ''
-  for (const x of p.runs) {
+  p.runs.forEach((x, i) => {
     if (x.t === 'field') key += fieldText(x, f) + '|'
-    else if (x.t === 'text' && x.fld) key += (f.late(x.fld, x.text) ?? x.text) + '|'
-  }
+    else if ((x.t === 'text' || x.t === 'ref') && x.fld) key += (x.t === 'text' ? lateText(p, i, f) : (f.late(x.fld, x.text) ?? x.text)) + '|'
+  })
   return key
 }
 
-const mcache = new WeakMap<Paragraph, Map<string, MPara>>()
+/** measured paragraphs of a layout (its fonts): by paragraph and the field values they show */
+const mcache = new WeakMap<Env, WeakMap<Paragraph, Map<string, MPara>>>()
 
 /** Measures a paragraph's runs (cached by paragraph, field values and the width text boxes are laid out in). */
 export async function measurePara(env: Env, p: Paragraph, f: FieldValues): Promise<MPara> {
   const key = fieldKey(p, f)
-  let byKey = mcache.get(p)
+  let byPara = mcache.get(env)
+  if (!byPara) mcache.set(env, (byPara = new WeakMap()))
+  let byKey = byPara.get(p)
   const hit = byKey?.get(key)
   if (hit && hit.key === key) return hit
   const ps = p.ps
@@ -336,13 +359,13 @@ export async function measurePara(env: Env, p: Paragraph, f: FieldValues): Promi
   if (p.marker && p.marker.text) segs.push(...(await measureText(env, p.marker.text + (p.marker.tab ? '\t' : ''), p.marker.s, { marker: true })))
   const code = codeColors(p)
   let at = 0
-  for (const x of p.runs) {
+  for (const [ri, x] of p.runs.entries()) {
     const from = at
     at += x.t === 'text' ? x.text.length : 1
     switch (x.t) {
       case 'text': {
         if (!x.text) break
-        const text = x.fld ? (f.late(x.fld, x.text) ?? x.text) : x.text
+        const text = x.fld ? lateText(p, ri, f) : x.text
         // a code block's text in the colors of its language (a tracked change keeps its author's)
         if (code && !x.tc && !x.fld) {
           for (const [a, b, c] of code(from, from + x.text.length)) segs.push(...(await measureText(env, text.slice(a - from, b - from), c ? { ...x.s, color: c } : x.s, { href: linkOf(x.href) })))
@@ -355,7 +378,7 @@ export async function measurePara(env: Env, p: Paragraph, f: FieldValues): Promi
         segs.push(...(await measureText(env, fieldText(x, f), x.s, { tc: x.tc })))
         break
       case 'ref': {
-        const text = x.ptab ? '\t' : x.text
+        const text = x.ptab ? '\t' : x.fld ? (f.late(x.fld, x.text) ?? x.text) : x.text
         const math = !!x.math || /^"Cambria Math"/.test(x.s.font ?? '')
         if (text) segs.push(...(await measureText(env, text, x.s, { ...(x.note ? { note: x.note } : {}), ...(x.ptab ? { ptab: x.ptab } : {}), tc: x.tc, math })))
         break
@@ -389,7 +412,7 @@ export async function measurePara(env: Env, p: Paragraph, f: FieldValues): Promi
     tabs: (ps.tabs ?? []).filter((t) => t.a !== 'clear').map((t) => ({ pos: t.pos * PX, a: t.a, ...(t.ld ? { ld: t.ld } : {}) })),
     key,
   }
-  if (!byKey) mcache.set(p, (byKey = new Map()))
+  if (!byKey) byPara.set(p, (byKey = new Map()))
   // (a paragraph shows a few field values at most: its page numbers)
   if (byKey.size > 8) byKey.clear()
   byKey.set(key, out)
@@ -882,7 +905,8 @@ function underline(s: TextSeg, x: number, y: number, w: number): DrawItem[] {
   }
   if (/wav/i.test(kind)) {
     const d: Seg[] = [{ k: 'M', x, y: top }]
-    const step = Math.max(2, th * 3)
+    // (at most 2,000 waves a line: a wide run is not a path of millions of segments)
+    const step = Math.max(2, th * 3, w / 2000)
     for (let px = x, up = true; px < x + w; px += step, up = !up) d.push({ k: 'L', x: Math.min(px + step, x + w), y: top + (up ? -th : th) })
     return [{ t: 'path', d, stroke: { paint, width: th } }]
   }
