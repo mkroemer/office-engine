@@ -5,7 +5,8 @@
  */
 import type { FontBook } from '../../font/book'
 import { sniffImage } from '../../draw/image'
-import { parseColor, rectPath } from '../../draw/path'
+import { parseColor, parsePath, rectPath } from '../../draw/path'
+import { geomPath, LINE_GEOMS } from '../../pptx/geometry'
 import { svgItems } from '../../draw/svg-in'
 import { textLine } from '../../draw/text'
 import type { DrawItem, ImageData, Page, Rgba } from '../../draw/types'
@@ -155,6 +156,25 @@ async function drawObject(env: Env, x: Extract<Inline, { t: 'img' | 'box' | 'sha
     }
   }
   if (x.wm && w && h) return wordArt(env, x.wm, w, h)
+  if (x.geo && (w || h)) {
+    const g = x.geo
+    const d = parsePath(geomPath(g.prst, w, h, undefined))
+    const fill = !LINE_GEOMS.has(g.prst) && g.fill ? parseColor(g.fill) : null
+    const line = g.line ? parseColor(g.line) : null
+    if (!fill && !line) return { w, h, draw: () => {} }
+    const sx = g.flipH ? -1 : 1
+    const sy = g.flipV ? -1 : 1
+    return {
+      w,
+      h,
+      draw: (x0, y0, out) =>
+        void out.push({
+          t: 'group',
+          transform: [sx, 0, 0, sy, x0 + (g.flipH ? w : 0), y0 + (g.flipV ? h : 0)],
+          items: [{ t: 'path', d, ...(fill ? { fill: { t: 'color', color: fill } } : {}), ...(line ? { stroke: { paint: { t: 'color', color: line }, width: Math.max(0.5, (g.lw ?? 0.75) * PX) } } : {}) }],
+        }),
+    }
+  }
   if (x.label && w && h) {
     env.warn(`${x.label === 'Diagram' ? 'A diagram (SmartArt)' : `A ${x.label.toLowerCase()}`} is not drawn in a PDF: its place is left empty`)
     return { w, h, draw: () => {} }

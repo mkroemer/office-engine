@@ -14,7 +14,7 @@ import {
   border, borderCss, merge, mergePs, readMargins, readPPr, readRPr, readTableBorders, shading, StyleSheet, tabLeader, type NumPr,
 } from './styles'
 import type {
-  Block, CellBorders, DocxMeta, Float, HeaderFooters, HFKind, Inline, ListMarker, PageBorders, PageSet, PageSetup, Paragraph, ParaStyle, PTab, RunSet, RunStyle, SectExtra, SrcRef, Table, TrackMark, TableCell, TableRow, WordArt,
+  Block, CellBorders, DocxMeta, Float, ShapeGeo, HeaderFooters, HFKind, Inline, ListMarker, PageBorders, PageSet, PageSetup, Paragraph, ParaStyle, PTab, RunSet, RunStyle, SectExtra, SrcRef, Table, TrackMark, TableCell, TableRow, WordArt,
 } from './types'
 import { DEFAULT_PAGE, RUN_OBJECTS, RUN_TEXT } from './types'
 import { PAGE_FIELD } from './spec'
@@ -781,7 +781,37 @@ export class Converter {
       sink.push({ t: 'shape', w, h, label: 'Chart', ...(model ? { chart: model } : {}), src, ...(fl ? { fl } : {}) })
     }
     else if (desc(gd, 'relIds')) sink.push({ t: 'shape', w, h, label: 'Diagram', src })
-    else sink.push({ t: 'shape', w: 0, h: 0, src })
+    else {
+      // a shape of no text: its outline, for the PDF layout (the view shows nothing of it)
+      const geo = this.shapeGeo(gd)
+      sink.push(geo ? { t: 'shape', w, h, src, geo, ...(fl ? { fl } : {}) } : { t: 'shape', w: 0, h: 0, src })
+    }
+  }
+
+  /** a DrawingML shape's preset geometry, fill and line (its own, else its style's theme colors) */
+  private shapeGeo(gd: XEl | undefined): ShapeGeo | undefined {
+    // (a group of shapes is not drawn: its children are placed in the group's own space)
+    if (desc(gd, 'wgp') || desc(gd, 'grpSp')) return undefined
+    const sp = desc(gd, 'wsp')
+    const spPr = kid(sp, 'spPr')
+    const prst = kid(spPr, 'prstGeom')?.a.prst
+    if (!sp || !spPr || !prst) return undefined
+    const color = (e: XEl | undefined): string | undefined => {
+      const srgb = kid(e, 'srgbClr')
+      if (srgb) return fileHex(srgb.a.val)
+      const sch = kid(e, 'schemeClr')?.a.val
+      return sch ? this.theme.colors[sch === 'tx1' ? 'dk1' : sch === 'bg1' ? 'lt1' : sch === 'tx2' ? 'dk2' : sch === 'bg2' ? 'lt2' : sch] : undefined
+    }
+    const style = kid(sp, 'style')
+    const fill = kid(spPr, 'noFill') ? undefined : (color(kid(spPr, 'solidFill')) ?? (kid(spPr, 'solidFill') || kid(spPr, 'gradFill') ? undefined : color(kid(style, 'fillRef'))))
+    const ln = kid(spPr, 'ln')
+    const line = kid(ln, 'noFill') ? undefined : (color(kid(ln, 'solidFill')) ?? color(kid(style, 'lnRef')))
+    const xfrm = kid(spPr, 'xfrm')
+    const lw = num(ln?.a.w)
+    return {
+      prst, ...(fill ? { fill } : {}), ...(line ? { line } : {}), ...(lw !== undefined ? { lw: emuToPt(lw) } : {}),
+      ...(xfrm?.a.flipH === '1' ? { flipH: true } : {}), ...(xfrm?.a.flipV === '1' ? { flipV: true } : {}),
+    }
   }
 
   private vml(el: XEl, href: string | undefined, sink: Sink, src?: SrcRef): void {

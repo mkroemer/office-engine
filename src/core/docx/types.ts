@@ -164,7 +164,7 @@ export type Inline =
   | { t: 'field'; kind: 'PAGE' | 'NUMPAGES'; instr?: string; s: RunStyle; src?: SrcRef; tc?: TrackMark }
   | { t: 'box'; w: number; h: number; blocks: Block[]; fill?: string; border?: string; src?: SrcRef; tc?: TrackMark; fl?: Float }
   /** `chart`: a chart's model, drawn in place of its label; `wm`: WordArt text (a watermark), drawn by the PDF layout */
-  | { t: 'shape'; w: number; h: number; label?: string; chart?: ChartModel; src?: SrcRef; tc?: TrackMark; fl?: Float; wm?: WordArt }
+  | { t: 'shape'; w: number; h: number; label?: string; chart?: ChartModel; src?: SrcRef; tc?: TrackMark; fl?: Float; wm?: WordArt; geo?: ShapeGeo }
   /**
    * kept whole and written back as it is (an equation, a field result, ruby…); `text` is what it reads as.
    * `math`: a TeX formula (Markdown `$…$` / `$$…$$`), drawn from its TeX and saved back as it was written
@@ -197,6 +197,18 @@ export interface Float {
   behind?: boolean
   /** room kept free around it: top, right, bottom, left (pt) */
   dist: [number, number, number, number]
+}
+
+/** a drawing shape of no text (a rectangle, a line, an arrow): its preset outline, fill and line, drawn by the PDF layout */
+export interface ShapeGeo {
+  prst: string
+  /** '#rrggbb'; none when absent */
+  fill?: string
+  line?: string
+  /** the line's width, pt */
+  lw?: number
+  flipH?: boolean
+  flipV?: boolean
 }
 
 /** WordArt text drawn across a shape (a VML textpath: watermarks) */

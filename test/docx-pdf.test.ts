@@ -489,6 +489,17 @@ describe('notes, floats, pictures', () => {
     expect(next.y - ab.y).toBeCloseTo(3.2 + 12.8)
   })
 
+  test('a drawing shape of no text: its outline, fill and line', async () => {
+    const shape = `<w:r><w:drawing><wp:inline><wp:extent cx="914400" cy="457200"/><wp:docPr id="2" name="S"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:spPr><a:prstGeom prst="ellipse"/><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill><a:ln w="25400"><a:solidFill><a:srgbClr val="0000FF"/></a:solidFill></a:ln></wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>`
+    const [page] = await layout(`<w:p>${shape}</w:p>`)
+    const g = page.items.find((i) => i.t === 'group') as Extract<DrawItem, { t: 'group' }>
+    expect(g.transform).toEqual([1, 0, 0, 1, 96, 96])
+    const path = g.items[0] as Extract<DrawItem, { t: 'path' }>
+    expect(path.fill).toEqual({ t: 'color', color: { r: 0, g: 255, b: 0, a: 1 } })
+    expect(path.stroke?.width).toBeCloseTo((2 * 96) / 72)
+    expect(path.d.filter((s) => s.k === 'C').length).toBe(4)
+  })
+
   test('page borders around the text, and paragraph borders', async () => {
     const borders = '<w:pgBorders w:offsetFrom="text"><w:top w:val="single" w:sz="8" w:space="4" w:color="FF0000"/><w:left w:val="single" w:sz="8" w:space="4" w:color="FF0000"/><w:bottom w:val="single" w:sz="8" w:space="4" w:color="FF0000"/><w:right w:val="single" w:sz="8" w:space="4" w:color="FF0000"/></w:pgBorders>'
     const [page] = await layout(para('boxed', '<w:pBdr><w:bottom w:val="double" w:sz="6" w:color="0000FF"/></w:pBdr>'), { sectPr: sect(12240, 15840, 1440, borders) })
