@@ -387,6 +387,12 @@ describe('headers, footers and fields', () => {
     expect(footers(pages)).toEqual(['Page 1 of 3', 'Page 2 of 3', 'Page 3 of 3'])
   })
 
+  test('a page field in a text box of the footer shows each page\'s number', async () => {
+    const box = `<w:r><w:pict><v:shape style="width:100pt;height:30pt"><v:textbox><w:txbxContent><w:p><w:r><w:t xml:space="preserve">No </w:t></w:r>${fld('PAGE')}</w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r>`
+    const pages = await layout(many(60), withFooter(box))
+    expect(pages.map((p) => texts(p.items).filter((t) => /^No|^\d$/.test(t.text)).map((t) => t.text).join(''))).toEqual(['No 1', 'No 2'])
+  })
+
   test('page numbers start again and take the section\'s format', async () => {
     const pages = await layout(many(60), withFooter(fld('PAGE'), '<w:pgNumType w:fmt="upperRoman" w:start="4"/>'))
     expect(footers(pages)).toEqual(['IV', 'V'])

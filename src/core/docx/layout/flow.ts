@@ -12,7 +12,7 @@ import type { Block, DocxMeta, Float, NoteRef, PageSetup, Paragraph, SectExtra, 
 import { borderLine, drawPara, paraBox, partH, stack, tableBox, type PBox, type Sink, type Stack, type TBox } from './blocks'
 import type { Env, FieldValues } from './env'
 import { formatDate } from './fields'
-import { breakPara, measurePara, PX, type FloatObj, type Room } from './para'
+import { breakPara, measurePara, PX, sameWidths, type FloatObj, type Room } from './para'
 
 export interface FlowInput {
   blocks: Block[]
@@ -565,10 +565,13 @@ class Flow {
       const top = page.y
       // a paragraph going on on a page of another number shows it there: laid out again with the page's fields (its
       // lines kept where they break the same)
-      if (k > 0 && pb && p.runs.some((x) => x.t === 'field')) {
-        // (the lines placed stay; the rest is broken again from where the page broke, in the text measured anew)
+      if (k > 0 && pb && hasFields(p)) {
+        // (the lines placed stay; the rest is drawn with the page's values: where they break as before, the lines are
+        // kept, else broken again from where the page broke, while the work stays bounded)
         const m = await measurePara(this.env, p, this.fields(page))
-        if (m !== pb.m) {
+        const was: PBox = pb
+        if (m !== was.m && sameWidths(m, was.m)) pb = { ...was, m }
+        else if (m !== pb.m && this.spend(textLength(p))) {
           const old: PBox = pb
           const rest = breakPara(m, frame.w, undefined, old.lines[k].from)
           const base: number = old.lines[k].top
@@ -739,16 +742,27 @@ class Flow {
 
   private tables = new WeakMap<Table, Map<string, TBox>>()
   private paged = new WeakMap<Table, boolean>()
-  /** rows laid out for tables of page fields (laid out per page) */
-  private tableWork = 0
+  /** characters laid out again for the page fields of text going on over pages */
+  private work = 0
+
+  /**
+   * Whether `chars` more characters may be laid out again for page fields; past the budget the page numbers of long
+   * text going on over pages stay those of the page before, and a warning says so.
+   */
+  private spend(chars: number): boolean {
+    if (this.work + chars > RELAYOUT_BUDGET) {
+      this.env.warn('Page fields in long paragraphs or tables that go on over many pages show the number of an earlier page: laying them out again for each page would take too long')
+      return false
+    }
+    this.work += chars
+    return true
+  }
 
   /** the table laid out in the column (again on each page when its text shows page fields) */
   private async tableBox(t: Table): Promise<TBox> {
     const w = this.frame.w
     let paged = this.paged.get(t)
     if (paged === undefined) this.paged.set(t, (paged = hasPageField(t)))
-    // (laid out again per page while the work stays bounded: past it, a table's page fields keep the page before's)
-    if (paged && this.tableWork > 200_000) paged = false
     const key = paged ? `${w}|${this.page.number}` : String(w)
     let byW = this.tables.get(t)
     if (!byW) this.tables.set(t, (byW = new Map()))
@@ -756,12 +770,10 @@ class Flow {
     if (!tb) {
       // (one page's layout kept of a table of page fields: the next page's replaces it)
       if (paged && byW.size > 2) byW.clear()
-      // (an unpaged layout already made serves when the budget is spent)
-      tb = !paged ? [...byW.values()].pop() : undefined
-      if (!tb) {
-        this.tableWork += t.rows.length
-        byW.set(key, (tb = await tableBox(this.env, t, w, this.fields(this.page))))
-      }
+      // (laid out again per page while the work stays bounded: past it, the layout of the page before serves)
+      const last = [...byW.values()].pop()
+      tb = last && paged && !this.spend(tableChars(t)) ? last : undefined
+      if (!tb) byW.set(key, (tb = await tableBox(this.env, t, w, this.fields(this.page))))
     }
     return tb
   }
@@ -1003,9 +1015,33 @@ function shift(items: DrawItem[], from: number, to: number, dx: number, dy: numb
   }
 }
 
+/** characters laid out again for page fields, at most, in a document */
+const RELAYOUT_BUDGET = 4_000_000
+
+/** a paragraph showing a page field (in a text box too) */
+function hasFields(p: Paragraph, depth = 0): boolean {
+  return p.runs.some((x) => x.t === 'field' || (x.t === 'box' && depth < 12 && x.blocks.some((b) => (b.t === 'p' ? hasFields(b, depth + 1) : b.t === 'tbl' && hasPageField(b, depth + 1)))))
+}
+
 /** a table whose text shows a page field (laid out again on each page it is on) */
-function hasPageField(t: Table): boolean {
-  return t.rows.some((r) => r.cells.some((c) => c.blocks.some((b) => (b.t === 'p' ? b.runs.some((x) => x.t === 'field') : b.t === 'tbl' && hasPageField(b)))))
+function hasPageField(t: Table, depth = 0): boolean {
+  if (depth > 12) return false
+  return t.rows.some((r) => r.cells.some((c) => c.blocks.some((b) => (b.t === 'p' ? hasFields(b, depth + 1) : b.t === 'tbl' && hasPageField(b, depth + 1)))))
+}
+
+const textLength = (p: Paragraph) => p.runs.reduce((a, x) => a + (x.t === 'text' ? x.text.length : 1), 0)
+
+const charsOf = new WeakMap<Table, number>()
+
+/** the characters of a table's text (nested tables', text boxes' left out) */
+function tableChars(t: Table): number {
+  let n = charsOf.get(t)
+  if (n === undefined) {
+    n = 0
+    for (const r of t.rows) for (const c of r.cells) for (const b of c.blocks) n += b.t === 'p' ? textLength(b) : b.t === 'tbl' ? tableChars(b) : 0
+    charsOf.set(t, n)
+  }
+  return n
 }
 
 /** links of '#name' made links to the page and place of bookmark `name` (left out when no page has it) */

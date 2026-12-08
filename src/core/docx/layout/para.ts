@@ -12,7 +12,7 @@ import { parseColor, rectPath } from '../../draw/path'
 import type { DrawItem, Rgba, Seg, StdFont } from '../../draw/types'
 import { safeHref } from '../../url'
 import { highlight, languageOf } from '../../syntax'
-import type { Inline, NoteRef, Paragraph, PTab, RunStyle, TabLeader } from '../types'
+import type { Block, Inline, NoteRef, Paragraph, PTab, RunStyle, TabLeader } from '../types'
 import type { Env, FieldValues } from './env'
 
 export const PX = 96 / 72
@@ -346,9 +346,46 @@ function fieldKey(p: Paragraph, f: FieldValues): { key: string; late: Map<number
     if (x.t === 'field') key += fieldText(x, f) + '|'
     else if (x.t === 'text' && x.fld) key += late.get(i) + '|'
     else if (x.t === 'ref' && x.fld) key += (f.late(x.fld, x.text) ?? x.text) + '|'
+    // (a text box's fields too: it is laid out with the paragraph's values)
+    else if (x.t === 'box') key += '[' + blocksKey(x.blocks, f) + ']'
   })
   return { key, late }
 }
+
+/** the field values of blocks (a text box's, a table's) */
+function blocksKey(blocks: Block[], f: FieldValues, depth = 0): string {
+  if (depth > 12) return ''
+  let key = ''
+  for (const b of blocks) {
+    if (b.t === 'p') key += fieldKey(b, f).key
+    else if (b.t === 'tbl') for (const r of b.rows) for (const c of r.cells) key += blocksKey(c.blocks, f, depth + 1)
+  }
+  return key
+}
+
+/**
+ * Two measures of a paragraph (its field values changed) set its text the same: each piece as wide. Its lines then
+ * break where they did, and are drawn with the new values.
+ */
+export function sameWidths(a: MPara, b: MPara): boolean {
+  if (a.segs.length !== b.segs.length || a.floats.length !== b.floats.length) return false
+  for (let k = 0; k < a.segs.length; k++) {
+    const x = a.segs[k]
+    const y = b.segs[k]
+    if (x === y) continue
+    if (x.k !== y.k) return false
+    if (x.k === 'obj' || y.k === 'obj') {
+      if ((x as ObjSeg).w !== (y as ObjSeg).w || (x as ObjSeg).asc !== (y as ObjSeg).asc) return false
+      continue
+    }
+    if (x.text.length !== y.text.length || x.asc !== y.asc || x.desc !== y.desc) return false
+    for (let i = 0; i < x.adv.length; i++) if (Math.abs(x.adv[i] - y.adv[i]) > 0.001 || x.starts[i] !== y.starts[i]) return false
+  }
+  return true
+}
+
+/** measured runs of a layout, by run */
+const runCache = new WeakMap<Env, WeakMap<object, TextSeg[]>>()
 
 /** measured paragraphs of a layout (its fonts): by paragraph and the field values they show */
 const mcache = new WeakMap<Env, WeakMap<Paragraph, Map<string, MPara>>>()
@@ -364,7 +401,17 @@ export async function measurePara(env: Env, p: Paragraph, f: FieldValues): Promi
   const ps = p.ps
   const segs: PSeg[] = []
   const floats: FloatObj[] = []
-  if (p.marker && p.marker.text) segs.push(...(await measureText(env, p.marker.text + (p.marker.tab ? '\t' : ''), p.marker.s, { marker: true })))
+  // the runs whose text does not depend on where they are measured once a layout (a paragraph of page fields is
+  // measured again on each page it is on: only its fields then)
+  let runs = runCache.get(env)
+  if (!runs) runCache.set(env, (runs = new WeakMap()))
+  const cache = runs
+  const once = async (x: object, fn: () => Promise<TextSeg[]>): Promise<TextSeg[]> => {
+    let v = cache.get(x)
+    if (!v) cache.set(x, (v = await fn()))
+    return v
+  }
+  if (p.marker && p.marker.text) segs.push(...(await once(p.marker, () => measureText(env, p.marker!.text + (p.marker!.tab ? '\t' : ''), p.marker!.s, { marker: true }))))
   const code = codeColors(p)
   let at = 0
   for (const [ri, x] of p.runs.entries()) {
@@ -377,10 +424,17 @@ export async function measurePara(env: Env, p: Paragraph, f: FieldValues): Promi
         if (!text) break
         // a code block's text in the colors of its language (a tracked change keeps its author's)
         if (code && !x.tc && !x.fld) {
-          for (const [a, b, c] of code(from, from + x.text.length)) segs.push(...(await measureText(env, text.slice(a - from, b - from), c ? { ...x.s, color: c } : x.s, { href: linkOf(x.href) })))
+          segs.push(
+            ...(await once(x, async () => {
+              const out: TextSeg[] = []
+              for (const [a, b, c] of code(from, from + x.text.length)) out.push(...(await measureText(env, text.slice(a - from, b - from), c ? { ...x.s, color: c } : x.s, { href: linkOf(x.href) })))
+              return out
+            })),
+          )
           break
         }
-        segs.push(...(await measureText(env, text.replace(/\u00ad/g, ''), x.s, { href: linkOf(x.href), tc: x.tc })))
+        const measure = () => measureText(env, text.replace(/\u00ad/g, ''), x.s, { href: linkOf(x.href), tc: x.tc })
+        segs.push(...(await (x.fld ? measure() : once(x, measure))))
         break
       }
       case 'field':
@@ -389,13 +443,14 @@ export async function measurePara(env: Env, p: Paragraph, f: FieldValues): Promi
       case 'ref': {
         const text = x.ptab ? '\t' : x.fld ? (f.late(x.fld, x.text) ?? x.text) : x.text
         const math = !!x.math || /^"Cambria Math"/.test(x.s.font ?? '')
-        if (text) segs.push(...(await measureText(env, text, x.s, { ...(x.note ? { note: x.note } : {}), ...(x.ptab ? { ptab: x.ptab } : {}), tc: x.tc, math })))
+        const measure = () => measureText(env, text, x.s, { ...(x.note ? { note: x.note } : {}), ...(x.ptab ? { ptab: x.ptab } : {}), tc: x.tc, math })
+        if (text) segs.push(...(await (x.fld ? measure() : once(x, measure))))
         break
       }
       case 'img':
       case 'box':
       case 'shape': {
-        const obj = await env.object(x)
+        const obj = await env.object(x, f)
         if (!obj) break
         if (x.fl) floats.push({ inl: x, w: obj.w, h: obj.h, draw: obj.draw })
         else segs.push({ k: 'obj', w: obj.w, asc: obj.h, draw: (x0, base, out) => obj.draw(x0, base - obj.h, out), ...(x.t === 'img' && linkOf(x.href) ? { href: linkOf(x.href) } : {}) })

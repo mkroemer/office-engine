@@ -14,7 +14,7 @@ import { renderChart } from '../../xlsx/chart-svg'
 import type { DocxDocument } from '../parser'
 import type { Block, DocxMeta, Inline } from '../types'
 import { stack, type Sink } from './blocks'
-import { NO_FIELDS, type Env } from './env'
+import type { Env, FieldValues } from './env'
 import { flow, type FlowInput } from './flow'
 import { PX } from './para'
 
@@ -85,7 +85,7 @@ export async function docxPages(input: FlowInput, opts: DocxDrawOptions): Promis
       if (i === undefined) authors.set(k, (i = authors.size))
       return TRACK_COLORS[i % TRACK_COLORS.length]
     },
-    object: (x) => drawObject(env, x, image),
+    object: (x, f) => drawObject(env, x, image, f),
   }
   return flow(env, input, { ...(opts.now ? { now: opts.now } : {}) })
 }
@@ -97,7 +97,7 @@ const INSET_X = 7.2 * PX
 const INSET_Y = 3.6 * PX
 
 /** a picture, chart, text box or WordArt as something drawn at a place */
-async function drawObject(env: Env, x: Extract<Inline, { t: 'img' | 'box' | 'shape' }>, image: (target: string) => Promise<ImageData | null>): Promise<Obj | null> {
+async function drawObject(env: Env, x: Extract<Inline, { t: 'img' | 'box' | 'shape' }>, image: (target: string) => Promise<ImageData | null>, f: FieldValues): Promise<Obj | null> {
   const w = Math.max(0, x.w * PX)
   const h = Math.max(0, x.h * PX)
   if (x.t === 'img') {
@@ -132,7 +132,7 @@ async function drawObject(env: Env, x: Extract<Inline, { t: 'img' | 'box' | 'sha
     }
   }
   if (x.t === 'box') {
-    const content = await stack(env, x.blocks, Math.max(1, w - 2 * INSET_X), NO_FIELDS)
+    const content = await stack(env, x.blocks, Math.max(1, w - 2 * INSET_X), f)
     const bh = Math.max(h, content.h + 2 * INSET_Y)
     const fill = x.fill ? parseColor(x.fill) : null
     const border = /^([\d.]+)px\s+\w+\s+(#[0-9a-fA-F]{6})/.exec(x.border ?? '')

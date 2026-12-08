@@ -15,9 +15,9 @@ export interface Env {
   authorColor(author: string | undefined): string
   /**
    * A picture, a chart, a text box or WordArt measured: its size (px) and how it draws with its top left at (x, y);
-   * null when it draws nothing.
+   * null when it draws nothing. A text box's fields show the values `f` of where it is.
    */
-  object(x: Extract<Inline, { t: 'img' | 'box' | 'shape' }>): Promise<{ w: number; h: number; draw(x: number, y: number, out: DrawItem[]): void } | null>
+  object(x: Extract<Inline, { t: 'img' | 'box' | 'shape' }>, f: FieldValues): Promise<{ w: number; h: number; draw(x: number, y: number, out: DrawItem[]): void } | null>
 }
 
 /** the values of the fields where a paragraph is laid out */
