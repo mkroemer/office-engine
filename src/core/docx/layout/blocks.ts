@@ -349,9 +349,10 @@ export async function tableBox(env: Env, t: Table, width: number, f: FieldValues
   }
   let head = 0
   while (head < rows.length && rows[head].header) head++
-  /** the most rows a cell spans: a part of the table looks that far back for cells merged into it */
-  let span = 1
-  for (const r of rows) for (const c of r.cells) span = Math.max(span, Math.min(c.cell.rowSpan, rows.length))
+  /** for each row, the cells merged into it from rows above (a part of the table starting there draws them) */
+  const into: CellBox[][] = []
+  for (let ri = 0; ri < rows.length; ri++)
+    for (const c of rows[ri].cells) for (let r = ri + 1; r < Math.min(ri + c.cell.rowSpan, rows.length); r++) (into[r] ??= []).push(c)
   // the rows' tops, summed once
   const tops = [0]
   for (const r of rows) tops.push(tops[tops.length - 1] + r.h)
@@ -407,13 +408,15 @@ export async function tableBox(env: Env, t: Table, width: number, f: FieldValues
     head,
     headH: tops[head],
     draw(from, to, x0, y, sink) {
-      for (let ri = Math.max(0, from - span + 1); ri < rows.length && ri < to; ri++) {
+      // (a merged cell begun on an earlier page goes on empty)
+      for (const c of into[from] ?? []) {
+        const end = Math.min(c.ri + Math.max(1, c.cell.rowSpan), to)
+        drawCell(c, x0 + x + c.x, y, rowTop(from, end), sink, false)
+      }
+      for (let ri = from; ri < rows.length && ri < to; ri++) {
         for (const c of rows[ri].cells) {
           const end = Math.min(ri + Math.max(1, c.cell.rowSpan), to)
-          if (end <= from) continue
-          const start = Math.max(ri, from)
-          // (a merged cell begun on an earlier page goes on empty)
-          drawCell(c, x0 + x + c.x, y + rowTop(from, start), rowTop(start, end), sink, ri >= from)
+          drawCell(c, x0 + x + c.x, y + rowTop(from, ri), rowTop(ri, end), sink, true)
         }
       }
     },

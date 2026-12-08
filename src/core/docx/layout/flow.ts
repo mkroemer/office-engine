@@ -325,6 +325,12 @@ class Flow {
     page.region = page.units.length
   }
 
+  /** something of the text is on the page: the page is one of its section's (SECTIONPAGES) */
+  private mark(page: PageState) {
+    page.content = true
+    page.secs.add(this.curSec())
+  }
+
   /** draws something `fn` places in the column (its height), kept as a unit when the page has text columns */
   private placed(fn: () => number): number {
     const page = this.page
@@ -395,14 +401,12 @@ class Flow {
       page.setup = { ...sec.page, mt: page.setup.mt, mb: page.setup.mb, header: page.setup.header, footer: page.setup.footer }
       this.frames(page, top)
       this.sectionOf.set(page, s)
-      page.secs.add(s)
       return
     }
     if (sec.kind === 'nextColumn' && same && page.col + 1 < page.frames.length) {
       // (its text goes on in the next column; the pages after it are the new section's)
       this.nextColumn()
       this.sectionOf.set(page, s)
-      page.secs.add(s)
       return
     }
     await this.newPage(s)
@@ -488,8 +492,7 @@ class Flow {
     const box = this.floatBox(fo, colX, colW, paraTop, page)
     const out: DrawItem[] = []
     fo.draw(box.x, box.y, out)
-    if (box.fl.behind) page.back.push(...out)
-    else page.front.push(...out)
+    for (const it of out) (box.fl.behind ? page.back : page.front).push(it)
     if (wraps && box.fl.wrap !== 'none') page.floats.push(box)
     return box
   }
@@ -677,7 +680,7 @@ class Flow {
       // (in text columns line by line: columns are balanced by their lines)
       if (page.frames.length > 1) for (let x = k; x < j; x++) page.y += this.placed(() => drawPara(box, x, x + 1, frame.x, page.y, this.sinkOf(page), false))
       else page.y += drawPara(box, k, j, frame.x, page.y, this.sinkOf(page), false)
-      page.content = true
+      this.mark(page)
       if (j === n) break
       k = j
       await this.advance()
@@ -825,7 +828,7 @@ class Flow {
         if (to > off) {
           page.y += this.placed(() => (tb.drawPart(ri, off, to, frame.x, page.y, sink), to - off))
           await this.rowNotes(tb, ri, off, to)
-          page.content = true
+          this.mark(page)
         }
         if (to >= tb.rows[ri].h - 0.01) {
           ri++
@@ -858,7 +861,7 @@ class Flow {
         else (tb.draw(ri, j, frame.x, page.y, sink), (page.y += h))
         // (the footnotes the rows call, at the foot of this page)
         for (let r = ri; r < j; r++) await this.rowNotes(tb, r)
-        page.content = true
+        this.mark(page)
         ri = j
         if (ri < n) {
           // the next row cut where Word cuts it: between two of its lines, at the foot of the page
@@ -881,7 +884,7 @@ class Flow {
         page.y += this.placed(() => (tb.drawPart(ri, 0, cut, frame.x, page.y, sink), cut))
         await this.rowNotes(tb, ri, 0, cut)
         off = cut
-        page.content = true
+        this.mark(page)
         continued = true
         await this.advance()
         continue
@@ -894,7 +897,7 @@ class Flow {
       // a row taller than the page that cannot be cut: on the page anyway, cut by its end
       page.y += this.placed(() => (tb.draw(ri, ri + 1, frame.x, page.y, sink), row.h))
       await this.rowNotes(tb, ri)
-      page.content = true
+      this.mark(page)
       ri++
       if (ri < n) {
         continued = true
@@ -964,7 +967,7 @@ class Flow {
         const box = this.floatBox(fo, x, (s.w - s.ml - s.mr) * PX, y, p)
         const out: DrawItem[] = []
         fo.draw(box.x, box.y, out)
-        ;(box.fl.behind || box.fl.wrap === 'none' ? hfBack : hfItems).push(...out)
+        for (const it of out) (box.fl.behind || box.fl.wrap === 'none' ? hfBack : hfItems).push(it)
       },
     }
     const head = await this.hfStack(ids.header, s, p)
@@ -1068,7 +1071,14 @@ function tableChars(t: Table): number {
   let n = charsOf.get(t)
   if (n === undefined) {
     n = 0
-    for (const r of t.rows) for (const c of r.cells) for (const b of c.blocks) n += b.t === 'p' ? textLength(b) : b.t === 'tbl' ? tableChars(b) : 0
+    // (a row, a cell, a paragraph are work too, empty or not)
+    for (const r of t.rows) {
+      n++
+      for (const c of r.cells) {
+        n++
+        for (const b of c.blocks) n += 1 + (b.t === 'p' ? textLength(b) : b.t === 'tbl' ? tableChars(b) : 0)
+      }
+    }
     charsOf.set(t, n)
   }
   return n

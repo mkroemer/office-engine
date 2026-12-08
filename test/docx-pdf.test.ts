@@ -381,6 +381,16 @@ function withFooter(footer: string, sectExtra = '', more: Partial<DocxParts> = {
 const footers = (pages: Page[]) => pages.map((p) => lines(p).pop()!.text)
 
 describe('tables that do not fit', () => {
+  test('a cell merged down the whole table is drawn once, and goes on empty on the next page', async () => {
+    const rows = Array.from({ length: 70 }, (_, i) => `<w:tr><w:tc><w:tcPr><w:vMerge${i ? '' : ' w:val="restart"'}/></w:tcPr><w:p><w:r><w:t>${i ? '' : 'M'}</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>r${i}</w:t></w:r></w:p></w:tc></w:tr>`).join('')
+    const tbl = `<w:tbl><w:tblPr><w:tblBorders><w:left w:val="single" w:sz="4"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="2000"/></w:tblGrid>${rows}</w:tbl>`
+    const pages = await layout(tbl)
+    expect(pages.length).toBe(2)
+    expect(pages.flatMap((p) => texts(p.items)).filter((t) => t.text === 'M').length).toBe(1)
+    // its left border on both pages
+    for (const p of pages) expect(p.items.some((i) => i.t === 'path' && i.stroke && i.d[0].k === 'M' && (i.d[0] as { x: number }).x === 96)).toBe(true)
+  })
+
   test('a row that may not be split and is taller than a page, after repeated header rows: placed, the pages end', async () => {
     const tall = Array.from({ length: 80 }, (_, i) => `T${i}`).join('\n')
     const pages = await layout(table([['Head'], ['a'], [tall], ['after']], { header: 1, trPr: (r) => (r === 2 ? '<w:cantSplit/>' : '') }))
@@ -451,6 +461,14 @@ describe('headers, footers and fields', () => {
     const body = para('one') + `<w:p><w:pPr><w:sectPr>${sect()}</w:sectPr></w:pPr></w:p>` + `<w:p>${fld('PAGE')}</w:p>`
     const [page] = await layout(body, { sectPr: `<w:type w:val="continuous"/><w:pgNumType w:fmt="upperRoman"/>${sect()}` })
     expect(pageText(page).split('\n').pop()).toBe('I')
+  })
+
+  test('a section counts the pages its text is on', async () => {
+    // a continuous section whose first paragraph starts a new page is on one page
+    const body = para('one') + `<w:p><w:pPr><w:sectPr><w:footerReference w:type="default" r:id="rF1"/>${sect()}</w:sectPr></w:pPr></w:p>` + `<w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:t>two</w:t></w:r></w:p>`
+    const pages = await layout(body, withFooter(fld('SECTIONPAGES'), '<w:type w:val="continuous"/>'))
+    expect(pages.length).toBe(2)
+    expect(footers(pages)).toEqual(['1', '1'])
   })
 
   test('SECTIONPAGES counts the pages of the section', async () => {
