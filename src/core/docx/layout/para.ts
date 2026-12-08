@@ -552,28 +552,29 @@ function fill(m: MPara, start: Pos, left: number, avail: number, first: boolean)
   const segs = m.segs
   let x = 0
   let inked = 0
-  const tabs = new Map<string, TabW>()
+  /** the line's tabs so far (a break opportunity keeps how many it had) */
+  const tabs: [string, TabW][] = []
   /** after the last break opportunity */
-  let brk: { pos: Pos; inked: number; tabs: Map<string, TabW> } | null = null
+  let brk: { pos: Pos; inked: number; tabs: number } | null = null
   let any = false
   for (let k = start.s; k < segs.length; k++) {
     const s = segs[k]
     if (s.k === 'obj') {
       if (any && x + s.w > avail + 0.01) {
-        const at = brk ?? { pos: { s: k, i: 0 }, inked, tabs }
-        return { to: at.pos, next: at.pos, inked: at.inked, tabs: at.tabs, last: false }
+        const at = brk ?? { pos: { s: k, i: 0 }, inked, tabs: tabs.length }
+        return { to: at.pos, next: at.pos, inked: at.inked, tabs: new Map(tabs.slice(0, at.tabs)), last: false }
       }
       x += s.w
       inked = x
       any = true
-      brk = { pos: { s: k + 1, i: 0 }, inked, tabs: new Map(tabs) }
+      brk = { pos: { s: k + 1, i: 0 }, inked, tabs: tabs.length }
       continue
     }
     const t = s.text
     let ptabUsed = false
     for (let i = k === start.s ? start.i : 0; i < t.length; i++) {
       const c = t[i]
-      if (c === '\n' || c === '\r') return { to: { s: k, i }, next: { s: k, i: i + 1 }, inked, tabs, last: true }
+      if (c === '\n' || c === '\r') return { to: { s: k, i }, next: { s: k, i: i + 1 }, inked, tabs: new Map(tabs), last: true }
       // (inside a cluster: no break)
       if (i > 0 && !s.starts[i] && c !== '\t') {
         x += s.adv[i]
@@ -592,14 +593,14 @@ function fill(m: MPara, start: Pos, left: number, avail: number, first: boolean)
         }
         // a stop past the line's end: the tab ends the line's text there (Word lets a right tab stand past the margin)
         if (stop.a === 'left' && x + w > avail + 0.01 && any) {
-          const at = brk ?? { pos: { s: k, i }, inked, tabs }
-          if (brk) return { to: at.pos, next: at.pos, inked: at.inked, tabs: at.tabs, last: false }
+          const at = brk ?? { pos: { s: k, i }, inked, tabs: tabs.length }
+          if (brk) return { to: at.pos, next: at.pos, inked: at.inked, tabs: new Map(tabs.slice(0, at.tabs)), last: false }
         }
-        tabs.set(`${k}:${i}`, stop.ld ? { w, ld: stop.ld } : { w })
+        tabs.push([`${k}:${i}`, stop.ld ? { w, ld: stop.ld } : { w }])
         x += w
         inked = x
         any = true
-        brk = { pos: { s: k, i: i + 1 }, inked, tabs: new Map(tabs) }
+        brk = { pos: { s: k, i: i + 1 }, inked, tabs: tabs.length }
         continue
       }
       const cp = t.codePointAt(i)!
@@ -608,28 +609,28 @@ function fill(m: MPara, start: Pos, left: number, avail: number, first: boolean)
         x += w
         any = true
         const next = t[i + 1]
-        if (next === undefined || !isSpace(next)) brk = { pos: { s: k, i: i + 1 }, inked, tabs: new Map(tabs) }
+        if (next === undefined || !isSpace(next)) brk = { pos: { s: k, i: i + 1 }, inked, tabs: tabs.length }
         continue
       }
       // a break before an ideograph (not before a character a line does not start with)
-      if (isCjk(cp) && any && !NO_START.has(c) && !NO_END.has(prevChar(segs, k, i))) brk = { pos: { s: k, i }, inked, tabs: new Map(tabs) }
+      if (isCjk(cp) && any && !NO_START.has(c) && !NO_END.has(prevChar(segs, k, i))) brk = { pos: { s: k, i }, inked, tabs: tabs.length }
       if (x + w > avail + 0.01 && any) {
-        const at = brk ?? (inked > 0 ? { pos: { s: k, i }, inked, tabs } : null)
-        if (at) return { to: at.pos, next: skipSpaces(segs, at.pos), inked: at.inked, tabs: at.tabs, last: false }
+        const at = brk ?? (inked > 0 ? { pos: { s: k, i }, inked, tabs: tabs.length } : null)
+        if (at) return { to: at.pos, next: skipSpaces(segs, at.pos), inked: at.inked, tabs: new Map(tabs.slice(0, at.tabs)), last: false }
       }
       x += w
       inked = x
       any = true
       // after hyphens and dashes, and after ideographs, a line can end
-      if ((c === '-' || c === '‐' || c === '–' || c === '—' || c === '/') && /\w/.test(t[i - 1] ?? '')) brk = { pos: { s: k, i: i + 1 }, inked, tabs: new Map(tabs) }
+      if ((c === '-' || c === '\u2010' || c === '\u2013' || c === '\u2014' || c === '/') && /\w/.test(t[i - 1] ?? '')) brk = { pos: { s: k, i: i + 1 }, inked, tabs: tabs.length }
       else if (isCjk(cp) && !NO_END.has(c)) {
         const nx = t[i + 1] ?? nextChar(segs, k + 1)
-        if (!NO_START.has(nx)) brk = { pos: { s: k, i: i + 1 }, inked, tabs: new Map(tabs) }
+        if (!NO_START.has(nx)) brk = { pos: { s: k, i: i + 1 }, inked, tabs: tabs.length }
       }
     }
   }
   const to: Pos = { s: segs.length, i: 0 }
-  return { to, next: to, inked, tabs, last: true }
+  return { to, next: to, inked, tabs: new Map(tabs), last: true }
 }
 
 function prevChar(segs: PSeg[], k: number, i: number): string {

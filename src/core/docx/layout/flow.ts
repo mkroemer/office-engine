@@ -540,8 +540,9 @@ class Flow {
     return partH(pb, 0, k, false)
   }
 
-  /** blocks after a chain of keep-with-next paragraphs that is too long for a page are cut as any other */
+  /** blocks of `looseIn` up to `loose`, a chain of keep-with-next paragraphs too long for a page, are cut as any other */
   private loose = -1
+  private looseIn: Block[] | null = null
 
   /** Places paragraph `i` of a section (and returns the index placed last). */
   private async placeParas(blocks: Block[], i: number): Promise<number> {
@@ -570,7 +571,7 @@ class Flow {
         const n = pb.lines.length
         const whole = partH(pb, 0, n, false)
         // keep with next: the chain of paragraphs that keep with the next and the first part of the block after them
-        if (p.ps.keepNext && i > this.loose && !this.atTop) {
+        if (p.ps.keepNext && !(this.looseIn === blocks && i <= this.loose) && !this.atTop) {
           let need = 0
           let end = i
           for (; end < blocks.length; end++) {
@@ -586,7 +587,7 @@ class Flow {
             } else need += await this.firstPart(blocks, end)
             if (need > this.bottom - frame.top) break
           }
-          if (need > this.bottom - frame.top) this.loose = end
+          if (need > this.bottom - frame.top) (this.loose = end), (this.looseIn = blocks)
           else if (need > this.room + 0.01) {
             unplace()
             await this.advance()
