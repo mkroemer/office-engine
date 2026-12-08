@@ -18,7 +18,16 @@ export interface DocxParts {
   rPrDefault?: string
   /** the body's section properties (page size, margins): a letter page with 1 inch margins when absent */
   sectPr?: string
+  /** more parts (headers, footers, notes, settings, pictures) by their path in the package */
+  files?: Record<string, string | Uint8Array>
+  /** more relationships of the document part (<Relationship> elements) */
+  rels?: string
+  /** more content types (<Override> / <Default> elements) */
+  types?: string
 }
+
+/** a part of WordprocessingML: the root element named `root` around `body`, with the namespaces of the main part */
+export const wordPart = (root: string, body: string) => `${XML}<w:${root} xmlns:w="${W}" xmlns:r="${R}" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:v="urn:schemas-microsoft-com:vml">${body}</w:${root}>`
 
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 
@@ -48,11 +57,12 @@ export function bareDocx(body: string, parts: DocxParts = {}): Promise<Blob> {
   return writeZip(
     new Map(
       Object.entries({
-        '[Content_Types].xml': `${XML}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`,
+        '[Content_Types].xml': `${XML}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>${parts.types ?? ''}</Types>`,
         '_rels/.rels': `${XML}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${R}/officeDocument" Target="word/document.xml"/></Relationships>`,
-        'word/_rels/document.xml.rels': `${XML}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${R}/styles" Target="styles.xml"/></Relationships>`,
+        'word/_rels/document.xml.rels': `${XML}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${R}/styles" Target="styles.xml"/>${parts.rels ?? ''}</Relationships>`,
         'word/styles.xml': `${XML}<w:styles xmlns:w="${W}">${defaults}${normal}${parts.styles ?? ''}</w:styles>`,
-        'word/document.xml': `${XML}<w:document xmlns:w="${W}" xmlns:r="${R}"><w:body>${body}<w:sectPr>${parts.sectPr ?? LETTER}</w:sectPr></w:body></w:document>`,
+        'word/document.xml': wordPart('document', `<w:body>${body}<w:sectPr>${parts.sectPr ?? LETTER}</w:sectPr></w:body>`),
+        ...parts.files,
       }),
     ),
     DOCX,

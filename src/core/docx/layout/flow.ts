@@ -1,0 +1,822 @@
+/**
+ * A Word document's body flowed into pages (#48): sections with their page setup, text columns, headers and footers
+ * (first, even, odd), footnotes at the foot of the page and endnotes after the body, floating pictures and text boxes
+ * that text goes around, page borders, and fields worked out where they land (PAGE, NUMPAGES, SECTIONPAGES, PAGEREF,
+ * DATE). Paragraphs are cut between lines and tables between rows (inside a row where Word would), by the keep rules
+ * `paginate.ts` applies to the view: widow / orphan control, keep lines together, keep with next, repeated header rows.
+ */
+import { rectPath } from '../../draw/path'
+import type { DrawItem, Page } from '../../draw/types'
+import { formatNumber } from '../numbering'
+import type { Block, DocxMeta, Float, NoteRef, PageSetup, Paragraph, SectExtra, Table } from '../types'
+import { borderLine, drawPara, paraBox, partH, stack, tableBox, type PBox, type Sink, type Stack, type TBox } from './blocks'
+import type { Env, FieldValues } from './env'
+import { formatDate } from './fields'
+import { PX, type FloatObj, type Room } from './para'
+
+export interface FlowInput {
+  blocks: Block[]
+  meta: DocxMeta
+  /** a header / footer part's blocks by relationship id */
+  hf(id: string): Promise<Block[] | undefined>
+  /** footnotes and endnotes by id */
+  notes: { foot: Map<string, Block[]>; end: Map<string, Block[]> }
+}
+
+export interface FlowOptions {
+  /** the date DATE and TIME fields show (default now) */
+  now?: Date
+}
+
+interface Section {
+  blocks: Block[]
+  page: PageSetup
+  sx?: SectExtra
+  /** how it starts after the one before: 'nextPage', 'continuous', 'evenPage', 'oddPage', 'nextColumn' */
+  kind: string
+  /** header / footer ids in effect (inherited from the sections before) */
+  hf: SectExtra['hf']
+}
+
+interface Frame {
+  x: number
+  w: number
+  top: number
+}
+
+interface Placed {
+  x: number
+  y: number
+  w: number
+  h: number
+  fl: Float
+}
+
+interface PageState {
+  sec: number
+  setup: PageSetup
+  /** the page's index in the document, its index in its section, its number as shown */
+  index: number
+  inSection: number
+  number: number
+  /** the header / footer kind it shows */
+  hfKind: 'first' | 'even' | 'default'
+  /** body bounds (px) */
+  top: number
+  bottom: number
+  frames: Frame[]
+  col: number
+  y: number
+  /** the lowest the text reached in each column */
+  used: number[]
+  floats: Placed[]
+  notes: NoteRef[]
+  notesH: number
+  body: DrawItem[]
+  back: DrawItem[]
+  front: DrawItem[]
+  anchors: { name: string; y: number }[]
+  outline: { title: string; level: number; y: number }[]
+  /** something is on the page: a page break before a paragraph is not one more page */
+  content: boolean
+}
+
+/** what a pass found: what the next pass shows in NUMPAGES, SECTIONPAGES, PAGEREF */
+interface Known {
+  pages: number
+  /** pages of each section */
+  sectionPages: number[]
+  /** each bookmark's page: [section, number shown] */
+  bookmarks: Map<string, [number, number]>
+}
+
+const LIMIT_PAGES = 100_000
+
+/** the number format a field's switch asks for, else the section's */
+function numFormat(instr: string | undefined, fmt: string | undefined): string {
+  const m = /\\\*\s*(\w+)/.exec(instr ?? '')
+  const sw = m?.[1]
+  if (sw) {
+    if (sw === 'roman') return 'lowerRoman'
+    if (sw === 'ROMAN' || sw === 'Roman') return 'upperRoman'
+    if (sw === 'alphabetic') return 'lowerLetter'
+    if (sw === 'ALPHABETIC' || sw === 'Alphabetic') return 'upperLetter'
+    if (/^arabicdash$/i.test(sw)) return 'numberInDash'
+    if (/^arabic$/i.test(sw)) return 'decimal'
+    if (/^cardtext$/i.test(sw)) return 'cardinalText'
+    if (/^ordtext$/i.test(sw)) return 'ordinalText'
+    if (/^ordinal$/i.test(sw)) return 'ordinal'
+  }
+  return fmt ?? 'decimal'
+}
+
+export function pageNumber(n: number, fmt: string): string {
+  if (fmt === 'numberInDash') return `- ${n} -`
+  if (fmt === 'decimal' || n <= 0) return String(n)
+  return formatNumber(n, fmt)
+}
+
+/** Flows a document into pages of drawing commands. */
+export async function flow(env: Env, input: FlowInput, opts: FlowOptions = {}): Promise<Page[]> {
+  const sections = sectionsOf(input)
+  // the fields of the body that need what a whole pass finds: a second pass shows them (a third when pages moved)
+  const late = input.blocks.some(function has(b: Block): boolean {
+    if (b.t === 'p') return b.runs.some((x) => (x.t === 'field' && x.kind === 'NUMPAGES') || (x.t === 'text' && !!x.fld && /^PAGEREF/i.test(x.fld)) || (x.t === 'box' && x.blocks.some(has)))
+    if (b.t === 'tbl') return b.rows.some((r) => r.cells.some((c) => c.blocks.some(has)))
+    return false
+  })
+  let known: Known | undefined
+  let pages: Page[] = []
+  for (let pass = 0; pass < 3; pass++) {
+    const f = new Flow(env, input, sections, known, opts)
+    const res = await f.run()
+    pages = res.pages
+    const before = known
+    known = res.known
+    if (!late) break
+    if (before && before.pages === known.pages && sameBookmarks(before.bookmarks, known.bookmarks)) break
+  }
+  return pages
+}
+
+function sameBookmarks(a: Map<string, [number, number]>, b: Map<string, [number, number]>) {
+  if (a.size !== b.size) return false
+  for (const [k, v] of a) {
+    const w = b.get(k)
+    if (!w || w[1] !== v[1]) return false
+  }
+  return true
+}
+
+function sectionsOf(input: FlowInput): Section[] {
+  const out: Section[] = []
+  let cur: Block[] = []
+  let hf: SectExtra['hf'] = {}
+  const push = (page: PageSetup, sx: SectExtra | undefined, kind: string) => {
+    hf = { ...hf, ...(sx?.hf ?? {}) }
+    out.push({ blocks: cur, page, sx, kind, hf })
+    cur = []
+  }
+  for (const b of input.blocks) {
+    if (b.t === 'sect') push(b.page, b.sx, b.kind)
+    else cur.push(b)
+  }
+  const meta = input.meta
+  // (the last section is the body's: its blocks may be none when the document ends with a section break)
+  if (cur.length || !out.length) push(meta.page, meta.sx, meta.sectKind ?? 'nextPage')
+  else if (meta.sx) out[out.length - 1].hf = { ...out[out.length - 1].hf }
+  return out
+}
+
+class Flow {
+  pages: PageState[] = []
+  page!: PageState
+  /** the bookmarks met, by name: [section, page number] */
+  bookmarks = new Map<string, [number, number]>()
+  private noteStacks = new Map<string, Stack>()
+  private hfCache = new Map<string, Block[] | undefined>()
+  private now: Date
+
+  constructor(
+    private env: Env,
+    private input: FlowInput,
+    private sections: Section[],
+    private known: Known | undefined,
+    opts: FlowOptions,
+  ) {
+    this.now = opts.now ?? new Date()
+  }
+
+  /** the field values of the page being laid out */
+  fields(page: PageState | undefined): FieldValues {
+    const sx = page ? this.sections[page.sec].sx : undefined
+    return {
+      page: (instr) => pageNumber(page?.number ?? 1, numFormat(instr, sx?.pgFmt)),
+      pages: (instr) => pageNumber(this.known?.pages ?? Math.max(1, this.pages.length), numFormat(instr, undefined)),
+      sectionPages: (instr) => pageNumber(page ? (this.known?.sectionPages[page.sec] ?? page.inSection + 1) : 1, numFormat(instr, undefined)),
+      late: (instr, cached) => {
+        const m = /^\s*PAGEREF\s+("?)([^"\s\\]+)\1/i.exec(instr)
+        if (m) {
+          const at = this.known?.bookmarks.get(m[2])
+          if (!at) return undefined
+          return pageNumber(at[1], numFormat(instr, this.sections[at[0]]?.sx?.pgFmt))
+        }
+        if (/^\s*(DATE|TIME)\b/i.test(instr)) return formatDate(this.now, instr) ?? cached
+        return undefined
+      },
+    }
+  }
+
+  async run(): Promise<{ pages: Page[]; known: Known }> {
+    for (let s = 0; s < this.sections.length; s++) {
+      const sec = this.sections[s]
+      if (s === 0) await this.newPage(s)
+      else await this.startSection(s)
+      const blocks = sec.blocks
+      for (let i = 0; i < blocks.length; i++) {
+        const b = blocks[i]
+        if (b.t === 'p') i = await this.placeParas(blocks, i)
+        else if (b.t === 'tbl') await this.placeTable(b)
+      }
+    }
+    await this.endnotes()
+    const sectionPages: number[] = this.sections.map(() => 0)
+    for (const p of this.pages) sectionPages[p.sec]++
+    const known: Known = { pages: this.pages.length, sectionPages, bookmarks: this.bookmarks }
+    // (the header and footer are drawn once the pages are known: NUMPAGES)
+    const saved = this.known
+    this.known = known
+    const pages: Page[] = []
+    for (const p of this.pages) pages.push(await this.finish(p))
+    this.known = saved
+    return { pages, known }
+  }
+
+  // ---- pages ------------------------------------------------------------------
+
+  private async hfBlocks(id: string | undefined): Promise<Block[] | undefined> {
+    if (!id) return undefined
+    if (!this.hfCache.has(id)) this.hfCache.set(id, await this.input.hf(id))
+    return this.hfCache.get(id)
+  }
+
+  /** the header and footer ids a page shows */
+  private hfIds(sec: number, kind: PageState['hfKind']): { header?: string; footer?: string } {
+    const hf = this.sections[sec].hf
+    if (kind === 'first') return { header: hf.firstHeader, footer: hf.firstFooter }
+    if (kind === 'even') return { header: hf.evenHeader, footer: hf.evenFooter }
+    return { header: hf.header, footer: hf.footer }
+  }
+
+  private async hfStack(id: string | undefined, setup: PageSetup, page: PageState | undefined): Promise<Stack | undefined> {
+    const blocks = await this.hfBlocks(id)
+    if (!blocks?.length) return undefined
+    return stack(this.env, blocks, Math.max(1, (setup.w - setup.ml - setup.mr) * PX), this.fields(page))
+  }
+
+  private async newPage(sec: number, blank = false): Promise<PageState> {
+    if (this.pages.length >= LIMIT_PAGES) throw new Error(`The document has more than ${LIMIT_PAGES} pages`)
+    const section = this.sections[sec]
+    const setup = section.page
+    const prev = this.page as PageState | undefined
+    const firstOfSection = !prev || prev.sec !== sec
+    const inSection = firstOfSection ? 0 : prev.inSection + 1
+    const number = firstOfSection && section.sx?.pgStart !== undefined ? section.sx.pgStart : (prev?.number ?? 0) + 1
+    const hfKind: PageState['hfKind'] = inSection === 0 && section.sx?.titlePg ? 'first' : this.input.meta.evenOdd && number % 2 === 0 ? 'even' : 'default'
+    const page: PageState = {
+      sec, setup, index: this.pages.length, inSection, number, hfKind, top: 0, bottom: 0, frames: [], col: 0, y: 0, used: [], floats: [], notes: [], notesH: 0,
+      body: [], back: [], front: [], anchors: [], outline: [], content: blank,
+    }
+    // the body starts below the header and ends above the footer when they reach past the margins
+    const ids = this.hfIds(sec, hfKind)
+    const head = await this.hfStack(ids.header, setup, page)
+    const foot = await this.hfStack(ids.footer, setup, page)
+    page.top = Math.max(setup.mt * PX, head ? setup.header * PX + head.h : 0)
+    page.bottom = Math.min((setup.h - setup.mb) * PX, foot ? (setup.h - setup.footer) * PX - foot.h : Infinity)
+    if (page.bottom - page.top < 24) page.bottom = page.top + 24
+    this.frames(page, page.top)
+    this.pages.push(page)
+    this.page = page
+    return page
+  }
+
+  /** the text columns of the page from `top` down (a continuous section starts its own below what is there) */
+  private frames(page: PageState, top: number) {
+    const s = page.setup
+    const n = Math.max(1, Math.min(s.cols ?? 1, 12))
+    const gap = n > 1 ? (s.colGap ?? 36) * PX : 0
+    const width = (s.w - s.ml - s.mr) * PX
+    const w = Math.max(1, (width - gap * (n - 1)) / n)
+    page.frames = Array.from({ length: n }, (_, k) => ({ x: s.ml * PX + k * (w + gap), w, top }))
+    page.col = 0
+    page.y = top
+    page.used = page.frames.map(() => top)
+  }
+
+  private async startSection(s: number) {
+    const sec = this.sections[s]
+    const page = this.page
+    const same = page.setup.w === sec.page.w && page.setup.h === sec.page.h
+    if (sec.kind === 'continuous' && same) {
+      // on the page as it is, below what is there, in the new section's columns
+      const top = Math.max(page.y, ...page.used)
+      page.setup = { ...sec.page, mt: page.setup.mt, mb: page.setup.mb, header: page.setup.header, footer: page.setup.footer }
+      this.frames(page, top)
+      this.sectionOf.set(page, s)
+      return
+    }
+    if (sec.kind === 'nextColumn' && same && page.col + 1 < page.frames.length) {
+      this.nextColumn()
+      return
+    }
+    await this.newPage(s)
+    // a section on an even or odd page: a blank page between when it would not be
+    const want = sec.kind === 'evenPage' ? 0 : sec.kind === 'oddPage' ? 1 : -1
+    if (want >= 0 && this.page.number % 2 !== want) {
+      this.page.content = true
+      await this.newPage(s)
+    }
+  }
+
+  /** the sections continuous breaks brought onto a page that began in another (their text's section) */
+  private sectionOf = new WeakMap<PageState, number>()
+
+  /** the section whose blocks are being placed */
+  private curSec(): number {
+    return this.sectionOf.get(this.page) ?? this.page.sec
+  }
+
+  private nextColumn() {
+    const page = this.page
+    page.used[page.col] = Math.max(page.used[page.col], page.y)
+    page.col++
+    page.y = page.frames[page.col].top
+  }
+
+  /** the rest of the column or page is left empty: the next column, else a new page */
+  private async advance() {
+    const page = this.page
+    if (page.col + 1 < page.frames.length) this.nextColumn()
+    else {
+      page.used[page.col] = Math.max(page.used[page.col], page.y)
+      await this.newPage(this.curSec())
+    }
+  }
+
+  private get frame(): Frame {
+    return this.page.frames[this.page.col]
+  }
+
+  /** the bottom of the text in the column: above the page's footnotes */
+  private get bottom(): number {
+    return this.page.bottom - this.page.notesH
+  }
+
+  /** the room in the column below y */
+  private get room(): number {
+    return this.bottom - this.page.y
+  }
+
+  private get atTop(): boolean {
+    return this.page.y <= this.frame.top + 0.01
+  }
+
+  // ---- floats -------------------------------------------------------------------
+
+  /** where a float stands on the page: the frames its position is from */
+  private floatBox(fo: FloatObj, colX: number, colW: number, paraTop: number, page: PageState): Placed {
+    const fl = fo.inl.fl!
+    const s = page.setup
+    const W = s.w * PX
+    const H = s.h * PX
+    const ml = s.ml * PX
+    const mr = s.mr * PX
+    const mt = s.mt * PX
+    const mb = s.mb * PX
+    const h = { page: [0, W], margin: [ml, W - ml - mr], column: [colX, colW], character: [colX, colW], text: [colX, colW], char: [colX, colW], leftMargin: [0, ml], rightMargin: [W - mr, mr], insideMargin: [0, ml], outsideMargin: [W - mr, mr] } as Record<string, [number, number]>
+    const v = { page: [0, H], margin: [mt, H - mt - mb], paragraph: [paraTop, 0], line: [paraTop, 0], text: [paraTop, 0], topMargin: [0, mt], bottomMargin: [H - mb, mb], insideMargin: [0, mt], outsideMargin: [H - mb, mb] } as Record<string, [number, number]>
+    const [hx, hw] = h[fl.hRel] ?? h.column
+    const [vy, vh] = v[fl.vRel] ?? v.paragraph
+    const al = (a: string | undefined, start: number, size: number, w: number, off: number) =>
+      a === 'center' ? start + (size - w) / 2 : a === 'right' || a === 'bottom' || a === 'outside' ? start + size - w : a === 'left' || a === 'top' || a === 'inside' ? start : start + off
+    let x = al(fl.hAlign, hx, hw, fo.w, fl.x * PX)
+    let y = al(fl.vAlign, vy, vh, fo.h, fl.y * PX)
+    // (a float of a paragraph stays on its page)
+    if ((fl.vRel === 'paragraph' || fl.vRel === 'line' || fl.vRel === 'text') && y + fo.h > H) y = Math.max(0, H - fo.h)
+    if (x + fo.w > W && fl.hRel !== 'page') x = Math.max(0, W - fo.w)
+    return { x, y, w: fo.w, h: fo.h, fl }
+  }
+
+  /** places a float on the page: drawn behind or in front of the text, and kept clear when text goes around it */
+  private putFloat(fo: FloatObj, colX: number, colW: number, paraTop: number, page: PageState, wraps = true): Placed {
+    const box = this.floatBox(fo, colX, colW, paraTop, page)
+    const out: DrawItem[] = []
+    fo.draw(box.x, box.y, out)
+    if (box.fl.behind) page.back.push(...out)
+    else page.front.push(...out)
+    if (wraps && box.fl.wrap !== 'none') page.floats.push(box)
+    return box
+  }
+
+  /** where a line from `top` (h high) can go in a column: beside the floats text goes around, or below them */
+  private roomAt(page: PageState, frame: Frame, top: number, h: number): Room {
+    let y = top
+    for (let guard = 0; guard < 50; guard++) {
+      let lo = frame.x
+      let hi = frame.x + frame.w
+      let below = -Infinity
+      const blocked: [number, number][] = []
+      for (const f of page.floats) {
+        const [dt, dr, db, dl] = f.fl.dist.map((d) => d * PX)
+        if (y + h <= f.y - dt || y >= f.y + f.h + db) continue
+        if (f.x + f.w + dr <= frame.x || f.x - dl >= frame.x + frame.w) continue
+        below = Math.max(below, f.y + f.h + db)
+        if (f.fl.wrap === 'topAndBottom') {
+          blocked.push([frame.x, frame.x + frame.w])
+          continue
+        }
+        blocked.push([f.x - dl, f.x + f.w + dr])
+      }
+      if (!blocked.length) return { x: 0, w: frame.w, top: y }
+      // the widest stretch the floats leave
+      blocked.sort((a, b) => a[0] - b[0])
+      let best: [number, number] = [0, 0]
+      let at = lo
+      for (const [a, b] of blocked) {
+        if (a > at && a - at > best[1] - best[0]) best = [at, Math.min(a, hi)]
+        at = Math.max(at, b)
+      }
+      if (hi - at > best[1] - best[0]) best = [at, hi]
+      // (a stretch narrower than an inch is skipped: the line goes below the floats)
+      if (best[1] - best[0] >= Math.min(96, frame.w / 3)) return { x: best[0] - frame.x, w: best[1] - best[0], top: y }
+      if (!(below > y)) return { x: 0, w: frame.w, top: y }
+      y = below
+      lo = frame.x
+      void lo
+    }
+    return { x: 0, w: frame.w, top: y }
+  }
+
+  // ---- paragraphs ---------------------------------------------------------------
+
+  private async box(p: Paragraph, blocks: Block[], i: number, frame: Frame, top: number | null): Promise<PBox> {
+    const page = this.page
+    const room = top !== null && page.floats.length ? (t: number, h: number) => {
+      const r = this.roomAt(page, frame, top + t, h)
+      return { ...r, top: r.top - top }
+    } : undefined
+    return paraBox(this.env, p, frame.w, this.fields(page), blocks[i - 1], blocks[i + 1], room)
+  }
+
+  /** the smallest first part of a block the keep rules allow (whole when it cannot be cut) */
+  private async firstPart(blocks: Block[], i: number): Promise<number> {
+    const b = blocks[i]
+    if (b.t === 'tbl') {
+      const tb = await this.tableBox(b)
+      let h = 0
+      for (let r = 0; r <= Math.min(tb.head, tb.rows.length - 1); r++) h += tb.rows[r].h
+      return h
+    }
+    if (b.t !== 'p') return 0
+    const pb = await this.box(b, blocks, i, this.frame, null)
+    const n = pb.lines.length
+    if (b.ps.keepLines) return partH(pb, 0, n, false)
+    const k = b.ps.widowControl !== false ? Math.min(n, n <= 3 ? n : 2) : 1
+    return partH(pb, 0, k, false)
+  }
+
+  /** blocks after a chain of keep-with-next paragraphs that is too long for a page are cut as any other */
+  private loose = -1
+
+  /** Places paragraph `i` of a section (and returns the index placed last). */
+  private async placeParas(blocks: Block[], i: number): Promise<number> {
+    const p = blocks[i] as Paragraph
+    if (p.pb && this.page.content) await this.newPage(this.curSec())
+    let k = 0
+    let pb: PBox | null = null
+    /** takes the paragraph's floats off the page it leaves */
+    let unplace = () => {}
+    for (let guard = 0; guard < 10_000; guard++) {
+      const page = this.page
+      const frame = this.frame
+      const top = page.y
+      if (k === 0) {
+        // its floats first: they stand by the paragraph's top, and its own lines go around them
+        const n0 = page.floats.length
+        const nf = page.front.length
+        const nb = page.back.length
+        unplace = () => {
+          page.floats.length = n0
+          page.front.length = nf
+          page.back.length = nb
+        }
+        for (const fo of (await this.box(p, blocks, i, frame, null)).m.floats) this.putFloat(fo, frame.x, frame.w, top + (p.ps.before ?? 0) * PX, page)
+        pb = await this.box(p, blocks, i, frame, top)
+        const n = pb.lines.length
+        const whole = partH(pb, 0, n, false)
+        // keep with next: the chain of paragraphs that keep with the next and the first part of the block after them
+        if (p.ps.keepNext && i > this.loose && !this.atTop) {
+          let need = 0
+          let end = i
+          for (; end < blocks.length; end++) {
+            const b = blocks[end]
+            if (b.t === 'p' && end > i && b.pb) break
+            if (end > i && !(b.t === 'p' && b.ps.keepNext)) {
+              need += await this.firstPart(blocks, end)
+              break
+            }
+            if (b.t === 'p') {
+              const bb = end === i ? pb : await this.box(b, blocks, end, frame, null)
+              need += partH(bb, 0, bb.lines.length)
+            } else need += await this.firstPart(blocks, end)
+            if (need > this.bottom - frame.top) break
+          }
+          if (need > this.bottom - frame.top) this.loose = end
+          else if (need > this.room + 0.01) {
+            unplace()
+            await this.advance()
+            continue
+          }
+        }
+        // keep lines together: the whole paragraph on the next page when it fits one
+        if (p.ps.keepLines && whole > this.room + 0.01 && !this.atTop && whole <= this.bottom - frame.top) {
+          unplace()
+          await this.advance()
+          continue
+        }
+      }
+      const box = pb!
+      const n = box.lines.length
+      // the lines that fit, with the footnotes they call
+      let j = k
+      let notesH = 0
+      const notes: NoteRef[] = []
+      for (let x = k; x < n; x++) {
+        const extra = await this.notesHeight(box.lines[x].notes, notes)
+        const h = partH(box, k, x + 1, false)
+        if (page.y + h > page.bottom - page.notesH - notesH - extra + 0.01) break
+        notesH += extra
+        notes.push(...box.lines[x].notes)
+        j = x + 1
+      }
+      if (j < n && box.m.p.ps.widowControl !== false && j > k) {
+        // widow / orphan control: not the first line alone at the foot of a page, nor the last alone at the top of the next
+        if (k === 0 && j === 1) j = k
+        else if (n - j === 1) {
+          j--
+          if ((k === 0 && j < 2) || j <= k) j = k
+        }
+      }
+      if (j === k) {
+        if (!this.atTop) {
+          // (moved whole: its floats go with it)
+          if (k === 0) unplace()
+          await this.advance()
+          continue
+        }
+        // at the top of a page: what does not fit goes on it anyway (the keep rules give way first)
+        j = k
+        for (let x = k; x < n && partH(box, k, x + 1, false) <= this.room + 0.01; x++) j = x + 1
+        if (j === k) j = k + 1
+      }
+      for (const r of box.lines.slice(k, j).flatMap((l) => l.notes)) await this.addNote(r)
+      const h = drawPara(box, k, j, frame.x, page.y, this.sinkOf(page), false)
+      page.y += h
+      page.content = true
+      if (j === n) break
+      k = j
+      await this.advance()
+    }
+    return i
+  }
+
+  private sinkOf(page: PageState): Sink {
+    return {
+      items: page.body,
+      back: page.back,
+      anchor: (name, y) => {
+        page.anchors.push({ name, y })
+        if (!this.bookmarks.has(name)) this.bookmarks.set(name, [page.sec, page.number])
+      },
+      heading: (title, level, y) => page.outline.push({ title, level, y }),
+      float: (fo, x, y) => void this.putFloat(fo, x, this.frame.w, y, page, false),
+    }
+  }
+
+  // ---- notes ----------------------------------------------------------------------
+
+  private async noteStack(r: NoteRef): Promise<Stack | undefined> {
+    const key = r.join(':')
+    if (this.noteStacks.has(key)) return this.noteStacks.get(key)
+    const blocks = this.input.notes[r[0]].get(r[1])
+    const st = blocks?.length ? await stack(this.env, blocks, this.page.frames[0].w, this.fields(this.page)) : undefined
+    if (st) this.noteStacks.set(key, st)
+    return st
+  }
+
+  /** the separator above a page's footnotes: its height (a line of the body's size) */
+  private get sepH(): number {
+    return this.env.size * PX * 1.15
+  }
+
+  /** what footnotes `refs` add to the page's foot (with the separator when they are its first) */
+  private async notesHeight(refs: NoteRef[], pending: NoteRef[]): Promise<number> {
+    let h = 0
+    for (const r of refs) {
+      if (r[0] !== 'foot') continue
+      const st = await this.noteStack(r)
+      if (!st) continue
+      if (!this.page.notes.length && !pending.length && h === 0) h += this.sepH
+      h += st.h
+    }
+    return h
+  }
+
+  private async addNote(r: NoteRef) {
+    if (r[0] !== 'foot') return
+    const st = await this.noteStack(r)
+    if (!st) return
+    if (!this.page.notes.length) this.page.notesH += this.sepH
+    this.page.notes.push(r)
+    this.page.notesH += st.h
+  }
+
+  /** endnotes after the body, below a separator */
+  private async endnotes() {
+    const ends: Block[] = []
+    for (const blocks of this.input.notes.end.values()) ends.push(...blocks)
+    if (!ends.length) return
+    const sep = this.sepH
+    if (this.room < sep) await this.advance()
+    const x = this.frame.x
+    const y = this.page.y + sep / 2
+    this.page.body.push({ t: 'path', d: [{ k: 'M', x, y }, { k: 'L', x: x + Math.min(144 * PX, this.frame.w / 3), y }], stroke: { paint: { t: 'color', color: { r: 0, g: 0, b: 0, a: 1 } }, width: 0.75 } })
+    this.page.y += sep
+    for (let i = 0; i < ends.length; i++) {
+      const b = ends[i]
+      if (b.t === 'p') await this.placeParas(ends, i)
+      else if (b.t === 'tbl') await this.placeTable(b)
+    }
+  }
+
+  // ---- tables ---------------------------------------------------------------------
+
+  private tables = new WeakMap<Table, Map<number, TBox>>()
+
+  private async tableBox(t: Table): Promise<TBox> {
+    const w = this.frame.w
+    let byW = this.tables.get(t)
+    if (!byW) this.tables.set(t, (byW = new Map()))
+    let tb = byW.get(w)
+    if (!tb) byW.set(w, (tb = await tableBox(this.env, t, w, this.fields(this.page))))
+    return tb
+  }
+
+  private async placeTable(t: Table) {
+    const tb = await this.tableBox(t)
+    const n = tb.rows.length
+    const headH = tb.rows.slice(0, tb.head).reduce((a, r) => a + r.h, 0)
+    let ri = 0
+    /** how far into row `ri` the part placed so far reaches (a row cut by a page end) */
+    let off = 0
+    let continued = false
+    for (let guard = 0; ri < n && guard < 100_000; guard++) {
+      const page = this.page
+      const frame = this.frame
+      const sink = this.sinkOf(page)
+      // the header rows again at the top of each page the table goes on on (when they leave room for a row)
+      if (continued && tb.head && ri >= tb.head && headH < (this.bottom - frame.top) / 2) {
+        tb.draw(0, tb.head, frame.x, page.y, sink)
+        page.y += headH
+      }
+      continued = false
+      if (off > 0) {
+        // the rest of a row cut at the end of the page before
+        const rest = tb.rows[ri].h - off
+        const cut = rest > this.room + 0.01 ? tb.cutIn(ri, off + this.room) : tb.rows[ri].h
+        const to = cut > off ? cut : this.atTop ? tb.rows[ri].h : off
+        if (to > off) {
+          tb.drawPart(ri, off, to, frame.x, page.y, sink)
+          page.y += to - off
+          page.content = true
+        }
+        if (to >= tb.rows[ri].h - 0.01) {
+          ri++
+          off = 0
+        } else {
+          off = to
+          continued = true
+          await this.advance()
+        }
+        continue
+      }
+      // the rows that fit whole
+      let j = ri
+      let h = 0
+      while (j < n && page.y + h + tb.rows[j].h <= this.bottom + 0.01) {
+        h += tb.rows[j].h
+        j++
+      }
+      // (not the header rows alone at the foot of a page)
+      if (j > ri && j <= tb.head && j < n && !this.atTop) j = ri
+      if (j > ri) {
+        tb.draw(ri, j, frame.x, page.y, sink)
+        page.y += h
+        page.content = true
+        ri = j
+        if (ri < n) {
+          // the next row cut where Word cuts it: between two of its lines, at the foot of the page
+          const row = tb.rows[ri]
+          const cut = row.cantSplit ? 0 : tb.cutIn(ri, this.room)
+          if (cut > 0 && !(ri < tb.head)) {
+            tb.drawPart(ri, 0, cut, frame.x, page.y, sink)
+            page.y += cut
+            off = cut
+          }
+          continued = true
+          await this.advance()
+        }
+        continue
+      }
+      // no whole row fits: cut this one, or go to the next page
+      const row = tb.rows[ri]
+      const cut = row.cantSplit ? 0 : tb.cutIn(ri, this.room)
+      if (cut > 0) {
+        tb.drawPart(ri, 0, cut, frame.x, page.y, sink)
+        page.y += cut
+        off = cut
+        page.content = true
+        continued = true
+        await this.advance()
+        continue
+      }
+      if (!this.atTop) {
+        continued = ri > 0
+        await this.advance()
+        continue
+      }
+      // a row taller than the page that cannot be cut: on the page anyway, cut by its end
+      tb.draw(ri, ri + 1, frame.x, page.y, sink)
+      page.y += row.h
+      page.content = true
+      ri++
+      if (ri < n) {
+        continued = true
+        await this.advance()
+      }
+    }
+  }
+
+  // ---- finishing a page -----------------------------------------------------------
+
+  private async finish(p: PageState): Promise<Page> {
+    const s = p.setup
+    const W = s.w * PX
+    const H = s.h * PX
+    const items: DrawItem[] = [{ t: 'path', d: rectPath(0, 0, W, H), fill: { t: 'color', color: { r: 255, g: 255, b: 255, a: 1 } } }]
+    const sec = this.sections[p.sec]
+    // page borders
+    const pbr = sec.sx?.borders
+    if (pbr && !(pbr.display === 'firstPage' && p.inSection > 0) && !(pbr.display === 'notFirstPage' && p.inSection === 0)) {
+      const [st, sr, sb, sl] = pbr.space.map((v) => v * PX)
+      const box = pbr.from === 'page' ? [sl, st, W - sr, H - sb] : [s.ml * PX - sl, s.mt * PX - st, W - s.mr * PX + sr, H - s.mb * PX + sb]
+      const [x1, y1, x2, y2] = box
+      if (pbr.top) items.push(...borderLine(pbr.top, x1, y1, x2, y1))
+      if (pbr.bottom) items.push(...borderLine(pbr.bottom, x1, y2, x2, y2))
+      if (pbr.left) items.push(...borderLine(pbr.left, x1, y1, x1, y2))
+      if (pbr.right) items.push(...borderLine(pbr.right, x2, y1, x2, y2))
+    }
+    // header and footer, with the page's fields; their floats (watermarks, logos) by the page
+    const ids = this.hfIds(p.sec, p.hfKind)
+    const hfBack: DrawItem[] = []
+    const hfItems: DrawItem[] = []
+    const hfSink: Sink = {
+      items: hfItems,
+      back: hfBack,
+      anchor: () => {},
+      heading: () => {},
+      float: (fo, x, y) => {
+        const box = this.floatBox(fo, x, (s.w - s.ml - s.mr) * PX, y, p)
+        const out: DrawItem[] = []
+        fo.draw(box.x, box.y, out)
+        ;(box.fl.behind || box.fl.wrap === 'none' ? hfBack : hfItems).push(...out)
+      },
+    }
+    const head = await this.hfStack(ids.header, s, p)
+    const foot = await this.hfStack(ids.footer, s, p)
+    head?.draw(s.ml * PX, s.header * PX, hfSink)
+    foot?.draw(s.ml * PX, H - s.footer * PX - foot.h, hfSink)
+    // footnotes at the foot of the text, below a separator
+    const notes: DrawItem[] = []
+    if (p.notes.length) {
+      const x = p.frames[0].x
+      let y = p.bottom - p.notesH
+      const sy = y + this.sepH / 2
+      notes.push({ t: 'path', d: [{ k: 'M', x, y: sy }, { k: 'L', x: x + Math.min(144 * PX, p.frames[0].w / 3), y: sy }], stroke: { paint: { t: 'color', color: { r: 0, g: 0, b: 0, a: 1 } }, width: 0.75 } })
+      y += this.sepH
+      const sink: Sink = { items: notes, back: hfBack, anchor: () => {}, heading: () => {}, float: () => {} }
+      for (const r of p.notes) {
+        const st = await this.noteStack(r)
+        if (!st) continue
+        st.draw(x, y, sink)
+        y += st.h
+      }
+    }
+    // the text between the margins of a section that centers it (or puts it at the bottom)
+    let body: DrawItem[] = p.body
+    const va = sec.sx?.vAlign
+    if (va === 'center' || va === 'bottom') {
+      const used = Math.max(p.y, ...p.used) - p.top
+      const free = p.bottom - p.notesH - p.top - used
+      if (free > 0) body = [{ t: 'group', transform: [1, 0, 0, 1, 0, va === 'center' ? free / 2 : free], items: p.body }]
+    }
+    items.push(...hfBack, ...p.back, ...hfItems, ...body, ...notes, ...p.front)
+    return {
+      w: W,
+      h: H,
+      items,
+      ...(p.anchors.length ? { anchors: p.anchors } : {}),
+      ...(p.outline.length ? { outline: p.outline } : {}),
+    }
+  }
+}
