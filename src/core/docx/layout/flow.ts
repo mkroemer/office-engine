@@ -964,10 +964,16 @@ class Flow {
     }
     const room = this.room
     if (row.h - a + notesTo(row.h) <= room + 0.01) return row.h
-    // the cuts in [a, a + room], the highest first: the first whose part and footnotes fit
+    // the highest cut past `a` whose part and footnotes fit: by halving, as both only grow with the cut
     const legal = tb.legal(ri)
-    for (let k = Flow.at(legal, a + room + 0.02) - 1; k >= 0 && legal[k] > a; k--) if (legal[k] - a + notesTo(legal[k]) <= room + 0.01) return legal[k]
-    return 0
+    let lo = Flow.at(legal, a + 0.001)
+    let hi = Flow.at(legal, a + room + 0.02)
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1
+      if (legal[mid] - a + notesTo(legal[mid]) <= room + 0.01) lo = mid + 1
+      else hi = mid
+    }
+    return lo > Flow.at(legal, a + 0.001) ? legal[lo - 1] : 0
   }
 
   // ---- finishing a page -----------------------------------------------------------
