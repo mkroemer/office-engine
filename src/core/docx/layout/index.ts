@@ -19,6 +19,7 @@ import { flow, type FlowInput } from './flow'
 import { PX } from './para'
 
 export type { FlowInput } from './flow'
+export { pickPages } from './flow'
 
 export interface DocxDrawOptions {
   /** the host's font files */

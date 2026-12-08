@@ -242,6 +242,10 @@ class Flow {
     this.known = known
     const pages: Page[] = []
     for (const p of this.pages) pages.push(await this.finish(p))
+    // links to bookmarks go to the page and place of the bookmark (its first); one to a bookmark of no page is left out
+    const marks = new Map<string, { page: number; y: number }>()
+    this.pages.forEach((p, i) => p.anchors.forEach((a) => marks.has(a.name) || marks.set(a.name, { page: i, y: a.y })))
+    for (const p of pages) p.items = linksTo(p.items, marks)
     this.known = saved
     return { pages, known }
   }
@@ -920,14 +924,18 @@ class Flow {
     if (va === 'center' || va === 'bottom') {
       const used = Math.max(p.y, ...p.used) - p.top
       const free = p.bottom - p.notesH - p.top - used
-      if (free > 0) body = [{ t: 'group', transform: [1, 0, 0, 1, 0, va === 'center' ? free / 2 : free], items: p.body }]
+      const dy = va === 'center' ? free / 2 : free
+      if (free > 0) {
+        body = [{ t: 'group', transform: [1, 0, 0, 1, 0, dy], items: p.body }]
+        for (const a of p.anchors) a.y += dy
+        for (const o of p.outline) o.y += dy
+      }
     }
     items.push(...hfBack, ...p.back, ...hfItems, ...body, ...notes, ...p.front)
     return {
       w: W,
       h: H,
       items,
-      ...(p.anchors.length ? { anchors: p.anchors } : {}),
       ...(p.outline.length ? { outline: p.outline } : {}),
     }
   }
@@ -962,4 +970,35 @@ function shift(items: DrawItem[], from: number, to: number, dx: number, dy: numb
 /** a table whose text shows a page field (laid out again on each page it is on) */
 function hasPageField(t: Table): boolean {
   return t.rows.some((r) => r.cells.some((c) => c.blocks.some((b) => (b.t === 'p' ? b.runs.some((x) => x.t === 'field') : b.t === 'tbl' && hasPageField(b)))))
+}
+
+/** links of '#name' made links to the page and place of bookmark `name` (left out when no page has it) */
+function linksTo(items: DrawItem[], marks: Map<string, { page: number; y: number }>): DrawItem[] {
+  const out: DrawItem[] = []
+  for (const it of items) {
+    if (it.t === 'link' && it.url.startsWith('#')) {
+      const m = marks.get(it.url.slice(1))
+      if (m) out.push({ ...it, url: '', dest: { page: m.page, y: m.y } })
+    } else if (it.t === 'group') out.push({ ...it, items: linksTo(it.items, marks) })
+    else out.push(it)
+  }
+  return out
+}
+
+/**
+ * Pages `which` (indexes) of a document's pages, its links into the document kept where they go to a page written
+ * (their page counted among those written), left out where they do not.
+ */
+export function pickPages(pages: Page[], which: number[]): Page[] {
+  const at = new Map<number, number>()
+  which.forEach((p, k) => at.has(p) || at.set(p, k))
+  const relink = (items: DrawItem[]): DrawItem[] =>
+    items.flatMap((it): DrawItem[] => {
+      if (it.t === 'link' && it.dest) {
+        const k = at.get(it.dest.page)
+        return k === undefined ? [] : [{ ...it, dest: { ...it.dest, page: k } }]
+      }
+      return it.t === 'group' ? [{ ...it, items: relink(it.items) }] : [it]
+    })
+  return which.map((i) => ({ ...pages[i], items: relink(pages[i].items) }))
 }

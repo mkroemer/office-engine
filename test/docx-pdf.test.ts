@@ -441,10 +441,13 @@ describe('headers, footers and fields', () => {
     const pages = await layout(toc + many(120) + target)
     expect(pages.length).toBe(3)
     expect(lines(pages[0])[0].text.endsWith('3')).toBe(true)
-    expect(pages[2].anchors?.map((a) => a.name)).toContain('_Toc1')
     expect(pages[2].outline?.[0].title).toBe('Chapter')
     const link = pages[0].items.find((i) => i.t === 'link')
-    expect(link).toMatchObject({ url: '#_Toc1' })
+    expect(link).toMatchObject({ url: '', dest: { page: 2, y: pages[2].outline![0].y } })
+    // the PDF of some pages: a link to a page not written is left out
+    const { pickPages } = await import('../src/core/docx/layout')
+    expect(pickPages(pages, [0, 2])[0].items.find((i) => i.t === 'link')).toMatchObject({ dest: { page: 1 } })
+    expect(pickPages(pages, [0, 1])[0].items.find((i) => i.t === 'link')).toBeUndefined()
     // in the PDF: a link to the page of the bookmark, and the heading in the outline
     const pdf = new TextDecoder('latin1').decode(await writePdf(pages))
     expect(pdf).toMatch(/\/S\/GoTo\/D\[\d+ 0 R\/XYZ/)

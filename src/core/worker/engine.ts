@@ -31,7 +31,7 @@ import type { Shaper } from '../font/text'
 import { checkedComment, type CommentStore } from '../comments'
 import { slidePage } from '../pptx/draw'
 import { writePdf } from '../pdf/writer'
-import { docxPages, readDocx } from '../docx/layout'
+import { docxPages, pickPages, readDocx } from '../docx/layout'
 import { pageToSvg } from '../draw/svg'
 import type { Page } from '../draw/types'
 import type { SlideModel } from '../pptx/types'
@@ -398,7 +398,7 @@ export class Engine {
     })
     // (pages the document does not have are the request's mistake: a RangeError)
     for (const i of opts.pages ?? []) if (!all[i]) throw new RangeError(`No page ${i + 1}: the document has ${all.length}`)
-    const pages = opts.pages ? opts.pages.map((i) => all[i]) : all
+    const pages = opts.pages ? pickPages(all, opts.pages) : all
     if (!pages.length) throw new RangeError('No pages were asked for')
     const bytes = await writePdf(pages, { ...(opts.title ? { title: opts.title } : {}), onWarning: (text) => this.warn(text) })
     return new Blob([bytes], { type: 'application/pdf' })
