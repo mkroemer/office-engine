@@ -148,6 +148,9 @@ describe('lines on the page', () => {
     expect(ab.x).toBeLessThan(cd.x)
     expect(cd.x + 32).toBeCloseTo(96 + 624, 1)
     expect(heb.clusters).toEqual([2, 1, 0])
+    // an alignment of its own stays as it is
+    const [left] = await layout(`<w:p><w:pPr><w:bidi/><w:jc w:val="left"/></w:pPr><w:r><w:t>ab</w:t></w:r></w:p>`)
+    expect(texts(left.items)[0].x).toBe(96)
   })
 
   test('alignment and justification: a justified line fills its width, the last line does not', async () => {
@@ -467,6 +470,10 @@ describe('headers, footers and fields', () => {
     const long = `<w:p><w:r><w:t>${Array.from({ length: 70 }, (_, i) => `L${i}`).join('\n').replace(/\n/g, '</w:t><w:br/><w:t>')}</w:t></w:r><w:r><w:t xml:space="preserve"> page </w:t></w:r>${fld('PAGE')}</w:p>`
     const pages = await layout(long)
     expect(pageText(pages[1])).toContain('page 2')
+    // a field before the text that breaks: the lines after the break are laid out again from where it broke
+    const both = `<w:p>${fld('PAGE')}<w:r><w:t>${Array.from({ length: 70 }, (_, i) => `M${i}`).join(' ')}</w:t></w:r><w:r><w:t xml:space="preserve"> at </w:t></w:r>${fld('PAGE')}</w:p>`
+    const bp = await layout(both, { sectPr: sect(4320, 15840) })
+    expect(pageText(bp[bp.length - 1])).toMatch(new RegExp(`at\\s+${bp.length}$`))
     const rows = Array.from({ length: 70 }, (_, i) => `<w:tr><w:tc><w:p><w:r><w:t xml:space="preserve">r${i} </w:t></w:r>${fld('PAGE')}</w:p></w:tc></w:tr>`).join('')
     const tpages = await layout(`<w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid>${rows}</w:tbl>`)
     expect(pageText(tpages[0])).toContain('r0 1')
@@ -513,6 +520,16 @@ describe('notes, floats, pictures', () => {
     const cell = `<w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>Cell</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p></w:tc></w:tr></w:tbl>`
     const [page] = await layout(cell, { files: { 'word/footnotes.xml': notes('foot') }, rels: `<Relationship Id="rN" Type="${R}/footnotes" Target="footnotes.xml"/>` })
     expect(pageText(page)).toContain('1 The note.')
+  })
+
+  test('a footnote called low in a row cut across pages is at the foot of the page that shows its line', async () => {
+    const lines80 = Array.from({ length: 100 }, (_, i) => `<w:p><w:r><w:t>R${i}</w:t></w:r>${i === 80 ? '<w:r><w:footnoteReference w:id="1"/></w:r>' : ''}</w:p>`).join('')
+    const tbl = `<w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc>${lines80}</w:tc></w:tr></w:tbl>`
+    const pages = await layout(tbl, { files: { 'word/footnotes.xml': notes('foot') }, rels: `<Relationship Id="rN" Type="${R}/footnotes" Target="footnotes.xml"/>` })
+    const at = pages.findIndex((p) => texts(p.items).some((t) => t.text === 'R80'))
+    expect(at).toBe(1)
+    expect(pageText(pages[0])).not.toContain('The note.')
+    expect(pageText(pages[1])).toContain('1 The note.')
   })
 
   test('endnotes after the body', async () => {

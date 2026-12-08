@@ -155,14 +155,14 @@ export interface Stack {
   cuts: number[]
   /** draws the stack with its top left at (x, y); `range`: only what lies between these heights of it (more may be drawn) */
   draw(x: number, y: number, sink: Sink, range?: [number, number]): void
-  /** the notes its text calls */
-  notes: NoteRef[]
+  /** the notes its text calls, with where their lines are (px from its top) */
+  notes: { ref: NoteRef; y: number }[]
 }
 
 /** blocks one below the other in a box `width` px wide: table cells, headers, footers, notes, text boxes */
 export async function stack(env: Env, blocks: Block[], width: number, f: FieldValues, depth = 0): Promise<Stack> {
   const parts: { y: number; h: number; draw: (x: number, y: number, sink: Sink, range?: [number, number]) => void; cuts: number[] }[] = []
-  const notes: NoteRef[] = []
+  const notes: { ref: NoteRef; y: number }[] = []
   let y = 0
   const shown = blocks.filter((b) => b.t !== 'sect')
   for (let i = 0; i < shown.length; i++) {
@@ -171,7 +171,7 @@ export async function stack(env: Env, blocks: Block[], width: number, f: FieldVa
       const pb = await paraBox(env, b, width, f, shown[i - 1], shown[i + 1])
       const h = partH(pb, 0, pb.lines.length)
       const cuts = pb.lines.map((l) => pb.before + pb.padT + l.top)
-      for (const l of pb.lines) notes.push(...l.notes)
+      for (const l of pb.lines) for (const ref of l.notes) notes.push({ ref, y: y + pb.before + pb.padT + l.top })
       const n = pb.lines.length
       const draw = (x: number, yy: number, sink: Sink, range?: [number, number]) => {
         if (!range || !n) return void drawPara(pb, 0, n, x, yy, sink)
@@ -193,7 +193,11 @@ export async function stack(env: Env, blocks: Block[], width: number, f: FieldVa
       const h = tb.rows.reduce((a, r) => a + r.h, 0)
       const cuts: number[] = []
       let ry = 0
-      for (const r of tb.rows) cuts.push(ry), (ry += r.h), notes.push(...r.cells.flatMap((c) => c.content.notes))
+      for (const r of tb.rows) {
+        cuts.push(ry)
+        for (const c of r.cells) for (const n of c.content.notes) notes.push({ ref: n.ref, y: y + ry + c.pad[0] + n.y })
+        ry += r.h
+      }
       parts.push({
         y, h, cuts,
         draw: (x, yy, sink, range) => {
@@ -360,6 +364,27 @@ export async function tableBox(env: Env, t: Table, width: number, f: FieldValues
     if (l0) sink.items.push(...borderLine(l0, cx, top, cx, top + h))
     if (r0) sink.items.push(...borderLine(r0, cx + c.w, top, cx + c.w, top + h))
   }
+  /** the cuts every cell of a row allows (between two of its lines, or past or before its content), in order: worked out once a row */
+  const legalOf = new Map<number, number[]>()
+  const legalCuts = (ri: number): number[] => {
+    let legal = legalOf.get(ri)
+    if (legal) return legal
+    const row = rows[ri]
+    const key = (v: number) => Math.round(v * 100)
+    const sets = row.cells.map((c) => new Set(c.content.cuts.map(key)))
+    const ok = (yy: number) =>
+      row.cells.every((c, k) => {
+        const at = yy - c.pad[0]
+        return at <= 0 || at >= c.content.h || sets[k].has(key(at))
+      })
+    const all = new Set<number>()
+    for (const c of row.cells) for (const k of c.content.cuts) {
+      const yy = k + c.pad[0]
+      if (yy > 0 && yy < row.h && ok(yy)) all.add(yy)
+    }
+    legalOf.set(ri, (legal = [...all].sort((a, b) => a - b)))
+    return legal
+  }
   const box: TBox = {
     x,
     w: total,
@@ -380,20 +405,16 @@ export async function tableBox(env: Env, t: Table, width: number, f: FieldValues
       for (const c of rows[ri].cells) drawCell(c, x0 + x + c.x, y, b - a, sink, true, [a, b])
     },
     cutIn(ri, room) {
-      const row = rows[ri]
-      // a cut every cell allows: between two of its lines, or past (or before) its content
-      const ok = (yy: number) =>
-        row.cells.every((c) => {
-          const at = yy - c.pad[0]
-          if (at <= 0 || at >= c.content.h) return true
-          return c.content.cuts.some((k) => Math.abs(k - at) < 0.01)
-        })
-      let best = 0
-      for (const c of row.cells) for (const k of c.content.cuts) {
-        const yy = k + c.pad[0]
-        if (yy > best && yy <= room + 0.01 && yy < row.h && ok(yy)) best = yy
+      const legal = legalCuts(ri)
+      // the highest at most `room` (by halving: the cuts are in order)
+      let lo = 0
+      let hi = legal.length
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1
+        if (legal[mid] <= room + 0.01) lo = mid + 1
+        else hi = mid
       }
-      return best
+      return lo ? legal[lo - 1] : 0
     },
   }
   return box

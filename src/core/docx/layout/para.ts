@@ -315,32 +315,39 @@ export function fieldText(x: Extract<Inline, { t: 'field' }>, f: FieldValues): s
 }
 
 /**
- * The text a run of a late field's result shows: a result in several runs (of several looks) is the field's whole text
- * in its first run, nothing in the others, once the field is worked out again; as it is when it is not.
+ * The text each run of a late field's result shows, by run index: a result in several runs (of several looks) is the
+ * field's whole text in its first run and nothing in the others once the field is worked out again; as it is when it
+ * is not. Each field is worked out once (a pass over the runs).
  */
-function lateText(p: Paragraph, i: number, f: FieldValues): string {
-  const x = p.runs[i] as Extract<Inline, { t: 'text' }>
-  const prev = p.runs[i - 1]
-  // (a run that goes on from the one before, a result of the same field)
-  const same = (y: Inline | undefined) => y?.t === 'text' && y.fld === x.fld && y.fn === x.fn
-  const cont = same(prev)
-  let first = i
-  while (first > 0 && same(p.runs[first - 1])) first--
-  let cached = ''
-  for (let k = first; k < p.runs.length && same(p.runs[k]); k++) cached += (p.runs[k] as typeof x).text
-  const value = f.late(x.fld!, cached)
-  if (value === undefined) return x.text
-  return cont ? '' : value
+function lateTexts(p: Paragraph, f: FieldValues): Map<number, string> {
+  const out = new Map<number, string>()
+  const runs = p.runs
+  for (let i = 0; i < runs.length; ) {
+    const x = runs[i]
+    if (x.t !== 'text' || !x.fld) {
+      i++
+      continue
+    }
+    let end = i + 1
+    while (end < runs.length && runs[end].t === 'text' && (runs[end] as typeof x).fld === x.fld && (runs[end] as typeof x).fn === x.fn) end++
+    const parts = runs.slice(i, end) as (typeof x)[]
+    const value = f.late(x.fld, parts.map((r) => r.text).join(''))
+    parts.forEach((r, k) => out.set(i + k, value === undefined ? r.text : k ? '' : value))
+    i = end
+  }
+  return out
 }
 
-/** the field values a paragraph's text depends on (measured again when they change) */
-function fieldKey(p: Paragraph, f: FieldValues): string {
+/** the field values a paragraph's text depends on (measured again when they change), and its late fields' texts */
+function fieldKey(p: Paragraph, f: FieldValues): { key: string; late: Map<number, string> } {
+  const late = lateTexts(p, f)
   let key = ''
   p.runs.forEach((x, i) => {
     if (x.t === 'field') key += fieldText(x, f) + '|'
-    else if ((x.t === 'text' || x.t === 'ref') && x.fld) key += (x.t === 'text' ? lateText(p, i, f) : (f.late(x.fld, x.text) ?? x.text)) + '|'
+    else if (x.t === 'text' && x.fld) key += late.get(i) + '|'
+    else if (x.t === 'ref' && x.fld) key += (f.late(x.fld, x.text) ?? x.text) + '|'
   })
-  return key
+  return { key, late }
 }
 
 /** measured paragraphs of a layout (its fonts): by paragraph and the field values they show */
@@ -348,7 +355,7 @@ const mcache = new WeakMap<Env, WeakMap<Paragraph, Map<string, MPara>>>()
 
 /** Measures a paragraph's runs (cached by paragraph, field values and the width text boxes are laid out in). */
 export async function measurePara(env: Env, p: Paragraph, f: FieldValues): Promise<MPara> {
-  const key = fieldKey(p, f)
+  const { key, late } = fieldKey(p, f)
   let byPara = mcache.get(env)
   if (!byPara) mcache.set(env, (byPara = new WeakMap()))
   let byKey = byPara.get(p)
@@ -366,7 +373,8 @@ export async function measurePara(env: Env, p: Paragraph, f: FieldValues): Promi
     switch (x.t) {
       case 'text': {
         if (!x.text) break
-        const text = x.fld ? lateText(p, ri, f) : x.text
+        const text = x.fld ? (late.get(ri) ?? x.text) : x.text
+        if (!text) break
         // a code block's text in the colors of its language (a tracked change keeps its author's)
         if (code && !x.tc && !x.fld) {
           for (const [a, b, c] of code(from, from + x.text.length)) segs.push(...(await measureText(env, text.slice(a - from, b - from), c ? { ...x.s, color: c } : x.s, { href: linkOf(x.href) })))
@@ -508,13 +516,14 @@ const before = (a: Pos, b: Pos) => a.s < b.s || (a.s === b.s && a.i < b.i)
  * Breaks a measured paragraph into lines `width` px wide (the text margins of its column or cell). `room(top, h)` says
  * where the line at `top` may go when floats take some of the width (default: all of it, from 0).
  */
-export function breakPara(m: MPara, width: number, room?: (top: number, h: number, first: boolean) => Room): Line[] {
+export function breakPara(m: MPara, width: number, room?: (top: number, h: number, first: boolean) => Room, from?: Pos): Line[] {
   const lines: Line[] = []
   const segs = m.segs
   const end: Pos = { s: segs.length, i: 0 }
   const lineH0 = lineHeight(m, { s: 0, i: 0 }, { s: Math.min(1, segs.length), i: 0 }, true).h
   let top = 0
-  let start: Pos = { s: 0, i: 0 }
+  // (from a place in the text: the lines after a page break, laid out again)
+  let start: Pos = from ?? { s: 0, i: 0 }
   // (a paragraph of nothing but objects that float is one empty line)
   if (!segs.length) {
     const r = room?.(0, lineH0, true) ?? { x: 0, w: width, top: 0 }
@@ -522,7 +531,7 @@ export function breakPara(m: MPara, width: number, room?: (top: number, h: numbe
     return [{ from: start, to: end, top: r.top, h, base, x: r.x, w: r.w, inked: 0, tabs: new Map(), last: true, notes: [] }]
   }
   for (let guard = 0; before(start, end) && guard < 1e6; guard++) {
-    const first = lines.length === 0
+    const first = lines.length === 0 && !from
     const indent = m.indL + (first ? m.indFirst : 0)
     const r0 = room ? room(top, lineH0, first) : { x: 0, w: width, top }
     top = r0.top
@@ -707,8 +716,8 @@ const cmp = (a: Pos, b: Pos) => a.s - b.s || a.i - b.i
 export function drawLine(m: MPara, ln: Line, x0: number, y0: number, out: DrawItem[]) {
   const rtl = !!m.p.ps.bidi
   const a0 = m.p.ps.align ?? 'left'
-  // (a right-to-left paragraph starts at the right: its 'left' is its start)
-  const align = rtl ? (a0 === 'left' ? 'right' : a0 === 'right' ? 'left' : a0) : a0
+  // (a right-to-left paragraph of no alignment of its own starts at the right)
+  const align = m.p.ps.align ?? (rtl ? 'right' : a0)
   const extra = Math.max(0, ln.w - ln.inked)
   let x = x0 + ln.x + (align === 'center' ? extra / 2 : align === 'right' ? extra : 0)
   const baseline = y0 + ln.top + ln.base
@@ -797,7 +806,8 @@ function emit(out: DrawItem[], s: TextSeg, a: number, b: number, x: number, base
     const flush = () => {
       if (!glyphs.length) return
       // right-to-left text: the same glyphs and widths, drawn from the last to the first
-      if (s.rtl) {
+      // (a shaper's glyphs are in drawing order already)
+      if (s.rtl && p.order === 'asc') {
         glyphs.reverse()
         advances.reverse()
         clusters.reverse()

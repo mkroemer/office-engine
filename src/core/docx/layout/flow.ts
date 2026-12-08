@@ -12,7 +12,7 @@ import type { Block, DocxMeta, Float, NoteRef, PageSetup, Paragraph, SectExtra, 
 import { borderLine, drawPara, paraBox, partH, stack, tableBox, type PBox, type Sink, type Stack, type TBox } from './blocks'
 import type { Env, FieldValues } from './env'
 import { formatDate } from './fields'
-import { PX, type FloatObj, type Room } from './para'
+import { breakPara, measurePara, PX, type FloatObj, type Room } from './para'
 
 export interface FlowInput {
   blocks: Block[]
@@ -566,11 +566,14 @@ class Flow {
       // a paragraph going on on a page of another number shows it there: laid out again with the page's fields (its
       // lines kept where they break the same)
       if (k > 0 && pb && p.runs.some((x) => x.t === 'field')) {
-        const again = await this.box(p, blocks, i, frame, null)
-        // (the part placed is the old lines': the new ones go on from the same place in the text, when one starts there)
-        const at = pb.lines[k].from
-        const kk = again.lines.findIndex((l) => l.from.s === at.s && l.from.i === at.i)
-        if (kk > 0) (pb = again), (k = kk)
+        // (the lines placed stay; the rest is broken again from where the page broke, in the text measured anew)
+        const m = await measurePara(this.env, p, this.fields(page))
+        if (m !== pb.m) {
+          const old: PBox = pb
+          const rest = breakPara(m, frame.w, undefined, old.lines[k].from)
+          const base: number = old.lines[k].top
+          pb = { ...old, m, lines: [...old.lines.slice(0, k), ...rest.map((l) => ({ ...l, top: l.top + base }))] }
+        }
       }
       if (k === 0) {
         // its floats first: they stand by the paragraph's top, and its own lines go around them
@@ -736,12 +739,16 @@ class Flow {
 
   private tables = new WeakMap<Table, Map<string, TBox>>()
   private paged = new WeakMap<Table, boolean>()
+  /** rows laid out for tables of page fields (laid out per page) */
+  private tableWork = 0
 
   /** the table laid out in the column (again on each page when its text shows page fields) */
   private async tableBox(t: Table): Promise<TBox> {
     const w = this.frame.w
     let paged = this.paged.get(t)
     if (paged === undefined) this.paged.set(t, (paged = hasPageField(t)))
+    // (laid out again per page while the work stays bounded: past it, a table's page fields keep the page before's)
+    if (paged && this.tableWork > 200_000) paged = false
     const key = paged ? `${w}|${this.page.number}` : String(w)
     let byW = this.tables.get(t)
     if (!byW) this.tables.set(t, (byW = new Map()))
@@ -749,7 +756,12 @@ class Flow {
     if (!tb) {
       // (one page's layout kept of a table of page fields: the next page's replaces it)
       if (paged && byW.size > 2) byW.clear()
-      byW.set(key, (tb = await tableBox(this.env, t, w, this.fields(this.page))))
+      // (an unpaged layout already made serves when the budget is spent)
+      tb = !paged ? [...byW.values()].pop() : undefined
+      if (!tb) {
+        this.tableWork += t.rows.length
+        byW.set(key, (tb = await tableBox(this.env, t, w, this.fields(this.page))))
+      }
     }
     return tb
   }
@@ -775,11 +787,11 @@ class Flow {
       continued = false
       if (off > 0) {
         // the rest of a row cut at the end of the page before
-        const rest = tb.rows[ri].h - off
-        const cut = rest > this.room + 0.01 ? tb.cutIn(ri, off + this.room) : tb.rows[ri].h
+        const cut = await this.partCut(tb, ri, off)
         const to = cut > off ? cut : this.atTop ? tb.rows[ri].h : off
         if (to > off) {
           page.y += this.placed(() => (tb.drawPart(ri, off, to, frame.x, page.y, sink), to - off))
+          await this.rowNotes(tb, ri, off, to)
           page.content = true
         }
         if (to >= tb.rows[ri].h - 0.01) {
@@ -798,7 +810,7 @@ class Flow {
       let notesH = 0
       const pending: NoteRef[] = []
       while (j < n) {
-        const refs = tb.rows[j].cells.flatMap((c) => c.content.notes)
+        const refs = tb.rows[j].cells.flatMap((c) => c.content.notes.map((x) => x.ref))
         const extra = refs.length ? await this.notesHeight(refs, pending) : 0
         if (page.y + h + tb.rows[j].h > this.bottom - notesH - extra + 0.01) break
         notesH += extra
@@ -818,10 +830,10 @@ class Flow {
         if (ri < n) {
           // the next row cut where Word cuts it: between two of its lines, at the foot of the page
           const row = tb.rows[ri]
-          const cut = row.cantSplit ? 0 : tb.cutIn(ri, this.room)
+          const cut = row.cantSplit ? 0 : await this.partCut(tb, ri, 0)
           if (cut > 0 && !(ri < tb.head)) {
             page.y += this.placed(() => (tb.drawPart(ri, 0, cut, frame.x, page.y, sink), cut))
-            await this.rowNotes(tb, ri)
+            await this.rowNotes(tb, ri, 0, cut)
             off = cut
           }
           continued = true
@@ -831,10 +843,10 @@ class Flow {
       }
       // no whole row fits: cut this one, or go to the next page
       const row = tb.rows[ri]
-      const cut = row.cantSplit ? 0 : tb.cutIn(ri, this.room)
+      const cut = row.cantSplit ? 0 : await this.partCut(tb, ri, 0)
       if (cut > 0) {
         page.y += this.placed(() => (tb.drawPart(ri, 0, cut, frame.x, page.y, sink), cut))
-        await this.rowNotes(tb, ri)
+        await this.rowNotes(tb, ri, 0, cut)
         off = cut
         page.content = true
         continued = true
@@ -859,8 +871,32 @@ class Flow {
   }
 
   /** the footnotes the cells of a row call: at the foot of the page the row starts on */
-  private async rowNotes(tb: TBox, ri: number) {
-    for (const c of tb.rows[ri].cells) for (const n of c.content.notes) await this.addNote(n)
+  private async rowNotes(tb: TBox, ri: number, a = 0, b = Infinity) {
+    for (const c of tb.rows[ri].cells) for (const n of c.content.notes) if (c.pad[0] + n.y >= a && c.pad[0] + n.y < b) await this.addNote(n.ref)
+  }
+
+  /**
+   * Where the part of row `ri` from `a` ends on this page: the whole rest when it fits with the footnotes it calls,
+   * else the last cut whose part and footnotes fit (0 or less than `a`: none)
+   */
+  private async partCut(tb: TBox, ri: number, a: number): Promise<number> {
+    const row = tb.rows[ri]
+    const notesIn = async (b: number) => {
+      const refs: NoteRef[] = []
+      for (const c of row.cells) for (const n of c.content.notes) if (c.pad[0] + n.y >= a && c.pad[0] + n.y < b) refs.push(n.ref)
+      return refs.length ? this.notesHeight(refs, []) : 0
+    }
+    if (row.h - a + (await notesIn(row.h)) <= this.room + 0.01) return row.h
+    let room = this.room
+    let cut = 0
+    for (let k = 0; k < 4; k++) {
+      cut = tb.cutIn(ri, a + room)
+      if (cut <= a) return 0
+      const h = await notesIn(cut)
+      if (cut - a + h <= this.room + 0.01) return cut
+      room = this.room - h
+    }
+    return cut - a + (await notesIn(cut)) <= this.room + 0.01 ? cut : 0
   }
 
   // ---- finishing a page -----------------------------------------------------------
