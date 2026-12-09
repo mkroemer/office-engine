@@ -358,7 +358,8 @@ class SlideDrawer {
     const lay = (scale: number, reduce: number) => layoutParagraphs(this.opts.fonts, t.paras.map((p) => scaled(this.para(p), scale, reduce)), colW, { wrap: t.wrap, onMissing: (f) => this.missing(f) })
     const flow = (out: LaidOut) => (cols ? columns(out, cols.n, colW + cols.spc, room) : { items: out.items, height: out.height })
     // text fits when its lines are no lower than the box, and (not wrapped) no wider
-    const fits = (o: LaidOut, f: { height: number }) => f.height <= room + 1 && (t.wrap || o.width <= colW + 1)
+    // (a word or a glyph wider than its line overflows it even when lines wrap)
+    const fits = (o: LaidOut, f: { height: number }) => f.height <= room + 1 && o.width <= colW + 1
     let out = await lay(1, 0)
     let laid = flow(out)
     if (t.autofit === 'norm' && !fits(out, laid) && room > 0 && colW > 0) {
@@ -631,16 +632,24 @@ function shadowMatrix(sh: Shadow, box: Box): Matrix {
   return multiply(m, translate(sh.dx, sh.dy))
 }
 
-/** what `items` cover, in one color: pictures as their boxes, links left out */
+/** how opaque a paint is: a gradient as its most opaque stop */
+const alphaOf = (p: Paint) => (p.t === 'color' ? p.color.a : Math.max(0, ...p.stops.map((s) => s.color.a)))
+
+/**
+ * what `items` cover, in one color, each part as transparent as it is (one that cannot be seen casts nothing):
+ * pictures as their boxes, links left out
+ */
 function silhouette(items: DrawItem[], c: Rgba): DrawItem[] {
   const out: DrawItem[] = []
+  const as = (a: number) => ({ t: 'color' as const, color: { ...c, a: c.a * a } })
   for (const it of items) {
     if (it.t === 'path') {
-      const fill = it.fill ? { t: 'color' as const, color: c } : undefined
-      const stroke = it.stroke ? { ...it.stroke, paint: { t: 'color' as const, color: c } } : undefined
+      const fill = it.fill && alphaOf(it.fill) > 0 ? as(alphaOf(it.fill)) : undefined
+      const stroke = it.stroke && it.stroke.width > 0 && alphaOf(it.stroke.paint) > 0 ? { ...it.stroke, paint: as(alphaOf(it.stroke.paint)) } : undefined
       if (fill || stroke) out.push({ t: 'path', d: it.d, ...(fill ? { fill } : {}), ...(it.rule ? { rule: it.rule } : {}), ...(stroke ? { stroke } : {}) })
-    } else if (it.t === 'text') out.push({ ...it, fill: c })
-    else if (it.t === 'image') out.push({ t: 'path', d: rectPath(it.x, it.y, it.w, it.h), fill: { t: 'color', color: c } })
+    } else if (it.t === 'text') {
+      if (it.fill.a > 0) out.push({ ...it, fill: { ...c, a: c.a * it.fill.a } })
+    } else if (it.t === 'image') out.push({ t: 'path', d: rectPath(it.x, it.y, it.w, it.h), fill: as(it.opacity ?? 1) })
     else if (it.t === 'group') {
       const inner = silhouette(it.items, c)
       if (!inner.length) continue
@@ -656,7 +665,11 @@ function silhouette(items: DrawItem[], c: Rgba): DrawItem[] {
 function rings(items: DrawItem[], c: Rgba, spread: number): DrawItem[] {
   const out: DrawItem[] = []
   for (const it of items) {
-    if (it.t === 'path') out.push({ t: 'path', d: it.d, ...(it.fill ? { fill: { t: 'color', color: c } } : {}), ...(it.rule ? { rule: it.rule } : {}), stroke: { paint: { t: 'color', color: c }, width: (it.stroke?.width ?? 0) + 2 * spread, join: 'round', cap: 'round' } })
+    if (it.t === 'path') {
+      // (as transparent as the part of the silhouette it grows)
+      const k = { ...c, a: c.a * Math.max(it.fill ? alphaOf(it.fill) : 0, it.stroke ? alphaOf(it.stroke.paint) : 0) }
+      out.push({ t: 'path', d: it.d, ...(it.fill ? { fill: { t: 'color', color: k } } : {}), ...(it.rule ? { rule: it.rule } : {}), stroke: { paint: { t: 'color', color: k }, width: (it.stroke?.width ?? 0) + 2 * spread, join: 'round', cap: 'round' } })
+    }
     else if (it.t === 'group') {
       const inner = rings(it.items, c, spread)
       if (inner.length) out.push({ ...it, items: inner })
@@ -745,13 +758,29 @@ export async function notesPage(slide: Page, notes: string | undefined, opts: No
     const missed = new Set<string>()
     const style: RunStyle = { font, size: 12 * PT, color: BLACK }
     const paras: ParaSpec[] = notes.split(/\r\n|\r|\n/).map((line) => ({ runs: [{ text: line, style }], align: 'left', marL: 0, indent: 0, before: 0, after: 0, emptySize: 12 * PT }))
-    const out = await layoutParagraphs(opts.fonts, paras, body.w, {
-      onMissing: (f) => {
-        const name = f.replace(/^"([^"]*)".*$/, '$1').split(',')[0].trim()
-        if (!missed.has(name)) missed.add(name), opts.onWarning?.(`No font file for ${name}: its text is set in Helvetica`)
-      },
-    })
-    items.push({ t: 'group', transform: translate(body.x, body.y), items: out.items })
+    const lay = (k: number) =>
+      layoutParagraphs(opts.fonts, paras.map((p) => scaled(p, k, 0)), body.w, {
+        onMissing: (f) => {
+          const name = f.replace(/^"([^"]*)".*$/, '$1').split(',')[0].trim()
+          if (!missed.has(name)) missed.add(name), opts.onWarning?.(`No font file for ${name}: its text is set in Helvetica`)
+        },
+      })
+    // notes longer than their place are made smaller until they fit (down to an eighth: past it, they are cut off)
+    let out = await lay(1)
+    if (out.height > body.h) {
+      let lo = 1 / 8
+      let hi = 1
+      out = await lay(lo)
+      if (out.height <= body.h) {
+        for (let k = 0; k < 8; k++) {
+          const mid = (lo + hi) / 2
+          const o = await lay(mid)
+          if (o.height <= body.h) (out = o), (lo = mid)
+          else hi = mid
+        }
+      }
+    }
+    items.push({ t: 'group', transform: translate(body.x, body.y), ...(out.height > body.h ? { clip: rectPath(0, 0, body.w, body.h) } : {}), items: out.items })
   }
   return { w: W, h: H, items, ...(slide.title ? { title: slide.title } : {}) }
 }

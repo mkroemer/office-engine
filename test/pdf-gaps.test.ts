@@ -191,6 +191,9 @@ describe('slides drawn', () => {
     const custom = await slidePage(slide([{ t: 'shape', box: { x: 0, y: 0, w: 100, h: 36 }, geom: 'custom', path: 'M0 0 L100 0 L100 36 L0 36 Z', fill: { t: 'solid', c: '#ff0000' }, text: body({ autofit: 'shape' }, ...lines) }]), opts)
     const outline = flat(custom.items).filter((i): i is Path => i.t === 'path')[1]
     expect(Math.max(...outline.d.map((s) => ('y' in s ? s.y : 0)))).toBeCloseTo(72)
+    // a glyph wider than its line (which cannot be broken) shrinks too, though lines wrap: 10 px in 5
+    const glyph = await texts({ t: 'shape', box: { x: 0, y: 0, w: 5, h: 200 }, geom: 'rect', text: body({ autofit: 'norm' }, para('a')) })
+    expect(glyph[0].size).toBeLessThanOrEqual(6)
     // a line that does not wrap shrinks to the box's width (16 characters of 10 px in 100 px)
     const wide = await texts({ t: 'shape', box: { x: 0, y: 0, w: 100, h: 200 }, geom: 'rect', text: body({ autofit: 'norm', wrap: false }, para('abcdefghijklmnop')) })
     expect(wide[0].size * 16).toBeLessThanOrEqual(101)
@@ -210,6 +213,12 @@ describe('slides drawn', () => {
     expect(rings.length).toBe(4)
     expect(rings[0].stroke!.width).toBe(8)
     expect((rings[0].fill as { color: { a: number } }).color.a).toBeLessThan((rings[3].fill as { color: { a: number } }).color.a)
+    // a shape that cannot be seen casts no shadow; a half transparent one half of it
+    const unseen = await slidePage(slide([{ t: 'shape', box: { x: 0, y: 0, w: 100, h: 50 }, geom: 'rect', fill: { t: 'solid', c: 'rgba(255,0,0,0)' }, shadow: { c: '#000000', blur: 4, dx: 3, dy: 4 } }]), opts)
+    expect(flat(unseen.items).filter((i) => i.t === 'path').length).toBe(2)
+    const halfSeen = await slidePage(slide([{ t: 'shape', box: { x: 0, y: 0, w: 100, h: 50 }, geom: 'rect', fill: { t: 'solid', c: 'rgba(255,0,0,0.5)' }, shadow: { c: '#000000', blur: 0, dx: 3, dy: 4 } }]), opts)
+    const castHalf = (((halfSeen.items[0] as Group).items[1] as Group).items[0] as Group).items
+    expect((flat(castHalf)[0] as Path).fill).toEqual({ t: 'color', color: { r: 0, g: 0, b: 0, a: 0.5 } })
     // the shape itself after its shadow, in its own color
     expect((flat([shape.items[1]])[0] as Path).fill).toEqual({ t: 'color', color: { r: 0x44, g: 0x72, b: 0xc4, a: 1 } })
     // a text box of no fill: its text is not drawn twice (it would be copied twice out of the PDF)
@@ -389,6 +398,12 @@ describe('slides drawn', () => {
       ['first', 16],
       ['second', 16],
     ])
+    // notes longer than their place are made smaller to fit it (under the slide, 0.45 of the page high)
+    const long = await notesPage(page, Array.from({ length: 60 }, (_, i) => `line ${i}`).join('\n'), { fonts: new FontBook([{ family: 'Calibri', src: EM }]) })
+    const set = flat(long.items).filter((i): i is Text => i.t === 'text')
+    expect(set.length).toBe(60)
+    expect(set[0].size).toBeLessThan(16)
+    expect(Math.max(...set.map((t) => t.y))).toBeLessThan(960 * 0.45 + 1)
   })
 })
 
