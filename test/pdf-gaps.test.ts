@@ -141,6 +141,9 @@ describe('the slide model: what the file says', () => {
       ['last', 4, undefined],
       ['web', undefined, 'https://example.com/'],
     ])
+    // a slide link looks like a link, as an address does
+    expect(runs.map((r) => [r.u, r.color])).toEqual(runs.map(() => [true, runs[3].color]))
+    expect(runs[3].color).toBeDefined()
     const info = (engine as unknown as { pptx: { meta: { notesW: number; notesH: number } } }).pptx.meta
     expect([info.notesW, info.notesH]).toEqual([720, 960])
   })

@@ -1063,8 +1063,10 @@ class SlideRenderer {
           runs.push({
             text,
             sz: (rp.sz ?? 18) * fontScale,
-            b: rp.b, i: rp.i, u: rp.u || !!link, strike: rp.strike,
-            color: rp.color ?? (link ? this.theme.colors.hlink : undefined),
+            // (a link, to an address or a slide, is underlined in the theme's link color unless its run says otherwise; a
+            // jump to the next or previous slide has no relationship)
+            b: rp.b, i: rp.i, u: rp.u || !!link || jump !== undefined, strike: rp.strike,
+            color: rp.color ?? (link || jump !== undefined ? this.theme.colors.hlink : undefined),
             font: rp.font, baseline: rp.baseline, caps: rp.caps, href, hl: rp.hl, src,
             ...(jump !== undefined ? { jump } : {}),
             ...(c.n === 'fld' ? { fld: true } : {}),
