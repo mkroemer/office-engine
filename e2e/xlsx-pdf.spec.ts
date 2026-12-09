@@ -72,8 +72,9 @@ describe('a sheet as a PDF page', () => {
       expect(Math.abs(a.right - b.right), `${w}: right ${a.right} / ${b.right}`).toBeLessThan(2)
       expect(Math.abs(a.top - b.top), `${w}: bottom ${a.top} / ${b.top}`).toBeLessThan(2.5)
     }
-    // the same size of text
-    expect(Math.abs(dom.Revenue.right - dom.Revenue.left - (pdf.Revenue.right - pdf.Revenue.left))).toBeLessThan(1)
+    // the same size of text (as close as the places above: Chromium on Linux puts each glyph of the grid's text on a
+    // whole pixel, 9 px for this font's 8.8, where the page keeps the font's own widths)
+    expect(Math.abs(dom.Revenue.right - dom.Revenue.left - (pdf.Revenue.right - pdf.Revenue.left))).toBeLessThan(2)
     expect(v.errors).toEqual([])
   })
 })
