@@ -11,6 +11,7 @@ import { renderChart } from '../xlsx/chart-svg'
 import type { DrawItem, ImageData, Matrix, Page, Paint, Rgba, Seg, StrokeStyle } from '../draw/types'
 import { safeHref } from '../url'
 import { geomPath, LINE_GEOMS } from './geometry'
+import { pictureShadow } from './shadow'
 import type { Box, EndSize, Fill, Shadow, SlideEl, SlideModel, Stroke, TCell, TextBody, Tiling } from './types'
 
 export interface SlideDrawOptions {
@@ -225,10 +226,17 @@ class SlideDrawer {
       let pic: DrawItem = await this.picItem(image, x, y, w, h)
       // the cropped picture flipped in its frame, as PowerPoint flips it (about the frame's centre, not the picture's)
       if (box.flipH || box.flipV) pic = { t: 'group', transform: [box.flipH ? -1 : 1, 0, 0, box.flipV ? -1 : 1, box.flipH ? box.w : 0, box.flipV ? box.h : 0], items: [pic] }
-      // the shadow of its frame: not of a picture that may be transparent, whose shadow is of its opaque pixels only
-      if (el.shadow && opaque(image)) {
-        const sh = shadowItem(el.shadow, [{ t: 'path', d: clip, fill: { t: 'color', color: BLACK } }], box)
-        if (sh) items.push(sh)
+      // the shadow of its frame; a picture transparent in places casts the shadow of what it shows (not when cropped:
+      // the shadow of the whole picture would show past its crop)
+      const tint = el.shadow && parseColor(el.shadow.c)
+      // (a PNG or GIF says whether it has transparent pixels once it is unpacked)
+      const cast = el.shadow && tint && tint.a > 0 && !el.crop && !opaque(image) && /^image\/(png|gif)$/.test(image.type) ? await pictureShadow(image, tint, el.shadow.blur, box.w, box.h) : null
+      if (el.shadow && (opaque(image) || cast === 'opaque')) {
+        const frame = shadowItem(el.shadow, [{ t: 'path', d: clip, fill: { t: 'color', color: BLACK } }], box)
+        if (frame) items.push(frame)
+      } else if (el.shadow && cast && cast !== 'opaque') {
+        const flip: Matrix = [box.flipH ? -1 : 1, 0, 0, box.flipV ? -1 : 1, box.flipH ? box.w : 0, box.flipV ? box.h : 0]
+        items.push({ t: 'group', transform: multiply(flip, shadowMatrix(el.shadow, box)), items: [{ t: 'image', image: cast.image, x: cast.x, y: cast.y, w: cast.w, h: cast.h }] })
       }
       items.push({ t: 'group', clip, items: [pic] })
     }
@@ -588,13 +596,17 @@ function shadowItem(sh: Shadow, items: DrawItem[], box: Box): DrawItem | null {
     }
   }
   out.push(...shape)
+  return { t: 'group', transform: shadowMatrix(sh, box), ...(c.a < 1 ? { opacity: c.a } : {}), items: out }
+}
+
+/** where a shadow is drawn, in its box's space: scaled about the point `algn` names, then moved */
+function shadowMatrix(sh: Shadow, box: Box): Matrix {
   const [ax, ay] = ALIGN[sh.algn ?? 'b'] ?? [0.5, 1]
   const px = ax * box.w
   const py = ay * box.h
   let m: Matrix = IDENTITY
   if ((sh.sx ?? 1) !== 1 || (sh.sy ?? 1) !== 1) m = multiply(multiply(translate(-px, -py), scale(sh.sx ?? 1, sh.sy ?? 1)), translate(px, py))
-  m = multiply(m, translate(sh.dx, sh.dy))
-  return { t: 'group', transform: m, ...(c.a < 1 ? { opacity: c.a } : {}), items: out }
+  return multiply(m, translate(sh.dx, sh.dy))
 }
 
 /** what `items` cover, in one color: pictures as their boxes, links left out */

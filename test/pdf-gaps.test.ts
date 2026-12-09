@@ -13,6 +13,10 @@ import { rectPath } from '../src/core/draw/path'
 import type { DrawItem, Page } from '../src/core/draw/types'
 import { writePdf } from '../src/core/pdf/writer'
 import { lineEnd, notesPage, slidePage } from '../src/core/pptx/draw'
+import { geomPath } from '../src/core/pptx/geometry'
+import { pictureShadow } from '../src/core/pptx/shadow'
+import { decodePng } from '../src/core/draw/image'
+import { parsePath } from '../src/core/draw/path'
 import type { SlideEl, SlideModel, TextBody } from '../src/core/pptx/types'
 import { Engine } from '../src/core/worker/engine'
 import { testFont } from './font-builder'
@@ -233,6 +237,75 @@ describe('slides drawn', () => {
     ])
     const patt = await slidePage(slide([{ t: 'shape', box: { x: 0, y: 0, w: 40, h: 20 }, geom: 'rect', fill: { t: 'solid', c: '#000000', patt: { prst: 'pct25', bg: '#ffffff' } } }]), opts)
     expect((flat(patt.items)[1] as Path).fill).toEqual({ t: 'color', color: { r: 191, g: 191, b: 191, a: 1 } })
+  })
+
+  test('presets that were rectangles: an arc is open (its line ends drawn), a pie and a chord closed, brackets and braces', () => {
+    // a quarter from the top (270°) to the right (0°) of a circle of 100
+    const arc = parsePath(geomPath('arc', 100, 100, undefined))
+    expect(arc[0]).toEqual({ k: 'M', x: 50, y: 0 })
+    expect(arc.at(-1)).toMatchObject({ x: 100, y: 50 })
+    expect(arc.some((s) => s.k === 'Z')).toBe(false)
+    // an ellipse's angles are seen from its centre: 45° on a 200 × 100 ellipse is on the diagonal
+    const chord = parsePath(geomPath('chord', 200, 100, { adj1: 2700000, adj2: 5400000 }))
+    expect((chord[0] as { x: number }).x - 100).toBeCloseTo((chord[0] as { y: number }).y - 50, 1)
+    expect(geomPath('pie', 100, 100, undefined)).toMatch(/^M50 50 L100 50 A50 50 0 1 1 50 0 Z$/)
+    expect(geomPath('frame', 100, 100, undefined)).toContain('M12.5 12.5')
+    for (const g of ['leftBracket', 'rightBracket', 'leftBrace', 'rightBrace', 'bracketPair', 'blockArc']) expect([g, geomPath(g, 40, 100, undefined)]).not.toEqual([g, geomPath('rect', 40, 100, undefined)])
+    // a right brace is a left one mirrored
+    const left = parsePath(geomPath('leftBrace', 40, 100, undefined)).filter((s): s is Extract<typeof s, { x: number }> => 'x' in s)
+    const right = parsePath(geomPath('rightBrace', 40, 100, undefined)).filter((s): s is Extract<typeof s, { x: number }> => 'x' in s)
+    expect(right.map((s) => [+(40 - s.x).toFixed(1), +s.y.toFixed(1)])).toEqual(left.map((s) => [+s.x.toFixed(1), +s.y.toFixed(1)]))
+  })
+
+  test('a transparent picture casts the shadow of what it shows, blurred; an opaque one that of its frame', async () => {
+    // 4 × 2 pixels: the left half opaque red, the right half transparent
+    const rgba = (px: number[][]) => {
+      const raw: number[] = []
+      for (const row of px) raw.push(0, ...row)
+      return new Uint8Array(raw)
+    }
+    const png = async (w: number, h: number, raw: Uint8Array) => {
+      const { crc32 } = await import('../src/core/zipwrite')
+      const z = new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new CompressionStream('deflate') as unknown as TransformStream<Uint8Array, Uint8Array>)).arrayBuffer())
+      const chunk = (t: string, d: Uint8Array) => {
+        const o = new Uint8Array(12 + d.length)
+        const v = new DataView(o.buffer)
+        v.setUint32(0, d.length)
+        for (let i = 0; i < 4; i++) o[4 + i] = t.charCodeAt(i)
+        o.set(d, 8)
+        v.setUint32(8 + d.length, crc32(o.subarray(4, 8 + d.length)))
+        return o
+      }
+      const head = new Uint8Array(13)
+      new DataView(head.buffer).setUint32(0, w)
+      new DataView(head.buffer).setUint32(4, h)
+      head.set([8, 6, 0, 0, 0], 8)
+      return new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, ...chunk('IHDR', head), ...chunk('IDAT', z), ...chunk('IEND', new Uint8Array(0))])
+    }
+    const red = [255, 0, 0, 255]
+    const none = [0, 0, 0, 0]
+    const half = await png(4, 2, rgba([[...red, ...red, ...none, ...none], [...red, ...red, ...none, ...none]]))
+    const sh = await pictureShadow({ bytes: half, type: 'image/png' }, { r: 0, g: 0, b: 0, a: 0.5 }, 0, 40, 20)
+    if (!sh || sh === 'opaque') throw new Error('no shadow')
+    expect(sh).toMatchObject({ x: 0, y: 0, w: 40, h: 20 })
+    const px = await decodePng(sh.image.bytes)
+    // black where the picture is, at half the alpha; nothing where it is transparent
+    expect([px.alpha![0], px.alpha![3]]).toEqual([128, 0])
+    // blurred: it spreads past the picture
+    const blurred = await pictureShadow({ bytes: half, type: 'image/png' }, { r: 0, g: 0, b: 0, a: 1 }, 10, 40, 20)
+    if (!blurred || blurred === 'opaque') throw new Error('no shadow')
+    expect(blurred.x).toBeLessThan(0)
+    expect(blurred.w).toBeGreaterThan(40)
+    const opaque = await png(1, 1, rgba([[...red]]))
+    expect(await pictureShadow({ bytes: opaque, type: 'image/png' }, { r: 0, g: 0, b: 0, a: 1 }, 4, 10, 10)).toBe('opaque')
+    // drawn: the opaque one's frame as rings under it, the transparent one's own shadow as a picture
+    const pic = (bytes: Uint8Array) => slidePage(slide([{ t: 'pic', box: { x: 0, y: 0, w: 40, h: 20 }, target: 'p.png', shadow: { c: '#000000', blur: 4, dx: 2, dy: 2 } }]), { fonts: book(), part: async () => bytes })
+    const framed = flat((await pic(opaque)).items)
+    expect(framed.filter((i) => i.t === 'image').length).toBe(1)
+    expect(framed.filter((i) => i.t === 'path' && !!i.stroke).length).toBeGreaterThan(0)
+    const cast = flat((await pic(half)).items).filter((i): i is Extract<DrawItem, { t: 'image' }> => i.t === 'image')
+    expect(cast.length).toBe(2)
+    expect(cast[0].image.type).toBe('image/png')
   })
 
   test('a notes page: the slide smaller, framed, its notes under it in 12 pt', async () => {
