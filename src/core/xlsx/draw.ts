@@ -408,9 +408,9 @@ export class SheetDrawer {
 
   /**
    * [first, last] of each page along one axis: as many rows (columns) as fit `room`, the repeated ones taking their room
-   * on the pages that do not hold them; a manual break starts a page.
+   * on the pages that do not hold them; a manual break starts a page. At most `limit` of them.
    */
-  private bands(axis: SizeAxis, a: number, b: number, room: number, titles: [number, number] | undefined, breaks: Set<number>): [number, number][] {
+  private bands(axis: SizeAxis, a: number, b: number, room: number, titles: [number, number] | undefined, breaks: Set<number>, limit: number): [number, number][] {
     const out: [number, number][] = []
     const titleSize = titles ? this.span(axis, titles[0], titles[1]) : 0
     let start = a
@@ -430,7 +430,7 @@ export class SheetDrawer {
       }
       out.push([start, end])
       start = end + 1
-      if (out.length > MAX_PAGES) break
+      if (out.length >= limit) break
     }
     return out
   }
@@ -445,24 +445,20 @@ export class SheetDrawer {
   private layout(name: string, setup: PageSetup, areas: Merge[], max: number, titleRows?: [number, number], titleCols?: [number, number]): SheetPlan {
     const headW = setup.headings ? this.headingWidth(areas) : 0
     const headH = setup.headings ? this.rowAxis.def : 0
-    const paginate = (s: number, manual: boolean) => {
-      const room = this.room(setup, s, headW, headH)
-      const rowBreaks = new Set(manual ? setup.rowBreaks : [])
-      const colBreaks = new Set(manual ? setup.colBreaks : [])
-      return areas.map((area) => ({
-        area,
-        rows: this.bands(this.rowAxis, area.r0, area.r1, room.h, titleRows, rowBreaks),
-        cols: this.bands(this.colAxis, area.c0, area.c1, room.w, titleCols, colBreaks),
-      }))
-    }
+    const noBreaks = new Set<number>()
     let s = setup.scale / 100
-    let laid
+    let manual = true
     if (setup.fit && (setup.fit.w || setup.fit.h)) {
       const fit = setup.fit
-      // the largest whole percent (at most 100 %) at which the cells fit the pages asked for; manual breaks are not kept
+      // the largest whole percent (at most 100 %) at which the cells fit the pages asked for; manual breaks are not
+      // kept. Each try counts no further than one page past those asked for.
       const fits = (x: number) => {
-        const l = paginate(x, false)
-        return l.every((p) => (!fit.w || p.cols.length <= fit.w) && (!fit.h || p.rows.length <= fit.h))
+        const room = this.room(setup, x, headW, headH)
+        return areas.every(
+          (a) =>
+            (!fit.w || this.bands(this.colAxis, a.c0, a.c1, room.w, titleCols, noBreaks, fit.w + 1).length <= fit.w) &&
+            (!fit.h || this.bands(this.rowAxis, a.r0, a.r1, room.h, titleRows, noBreaks, fit.h + 1).length <= fit.h),
+        )
       }
       const room = this.room(setup, 1, headW, headH)
       let guess = 1
@@ -475,11 +471,22 @@ export class SheetDrawer {
       let pct = Math.max(10, Math.min(100, Math.ceil(guess * 100)))
       while (pct > 10 && !fits(pct / 100)) pct--
       s = pct / 100
-      laid = paginate(s, false)
-    } else laid = paginate(s, true)
+      manual = false
+    }
+    const room = this.room(setup, s, headW, headH)
+    const rowBreaks = manual ? new Set(setup.rowBreaks) : noBreaks
+    const colBreaks = manual ? new Set(setup.colBreaks) : noBreaks
     const pages: PagePlan[] = []
     let cut = false
-    for (const { area, rows, cols } of laid) {
+    // the areas one by one, each split no further than the pages left (one more tells that there are more)
+    for (const area of areas) {
+      const left = max - pages.length
+      if (left <= 0) {
+        cut = true
+        break
+      }
+      const rows = this.bands(this.rowAxis, area.r0, area.r1, room.h, titleRows, rowBreaks, left + 1)
+      const cols = this.bands(this.colAxis, area.c0, area.c1, room.w, titleCols, colBreaks, left + 1)
       const one = (rb: [number, number], cb: [number, number]): PagePlan => ({
         area,
         body: { r0: rb[0], r1: rb[1], c0: cb[0], c1: cb[1] },

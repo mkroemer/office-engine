@@ -184,6 +184,13 @@ describe('pages of a sheet', () => {
     expect(d.plan.pages.length).toBe(5)
     expect(d.plan.cut).toBe(true)
     expect((await SheetDrawer.open(wb, 0, opts())).plan.cut).toBeUndefined()
+    // many print areas: split no further than the pages left
+    const areas = Array.from({ length: 50 }, () => 'N!$A$1:$A$1000').join(',')
+    const many = await open([numbers(1000)], `<definedName name="_xlnm.Print_Area" localSheetId="0">${areas}</definedName>`)
+    const m = await SheetDrawer.open(many.wb, 0, opts(), 5)
+    expect(m.plan.pages.length).toBe(5)
+    expect(m.plan.cut).toBe(true)
+    expect(nameAreas(Array.from({ length: 2000 }, () => '$A$1').join(',')).length).toBe(1000)
   })
 
   test('repeated columns outside the print area keep their text; hidden text runs over nothing', async () => {

@@ -169,10 +169,17 @@ export interface PrintNames {
   titleCols?: [number, number]
 }
 
-/** a defined name's areas: `'Sheet 1'!$A$1:$D$9,Sheet1!$F:$G,$3:$4` (whole columns and rows reach the sheet's edge) */
+/** areas of a print area read, at most: each is printed on pages of its own */
+export const MAX_PRINT_AREAS = 1000
+
+/**
+ * A defined name's areas: `'Sheet 1'!$A$1:$D$9,Sheet1!$F:$G,$3:$4` (whole columns and rows reach the sheet's edge), the
+ * first `MAX_PRINT_AREAS` of them
+ */
 export function nameAreas(text: string): Merge[] {
   const out: Merge[] = []
   for (const part of splitTop(text)) {
+    if (out.length >= MAX_PRINT_AREAS) break
     // the sheet's name before the last "!" outside quotes
     const ref = part.replace(/^.*!/, '').replace(/\$/g, '').trim()
     const a = areaOf(ref)
