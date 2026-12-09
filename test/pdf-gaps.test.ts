@@ -187,6 +187,11 @@ describe('slides drawn', () => {
     }
     expect(await fill('t')).toEqual({ y: 100, h: 72 })
     expect(await fill('b')).toEqual({ y: 64, h: 72 })
+    // turned a quarter, a shape grows along its own height: its anchored top edge (on the right of the page) stays
+    const turned = await slidePage(slide([{ t: 'shape', box: { x: 0, y: 100, w: 100, h: 36, rot: 90 }, geom: 'rect', fill: { t: 'solid', c: '#ff0000' }, text: body({ autofit: 'shape' }, ...lines) }]), opts)
+    const tm = ((turned.items[0] as Group).items[1] as Group).transform!
+    // the top edge's middle, (50, 0) in the shape, before growing at (50 + 18, 100 + 18) on the page
+    expect([tm[0] * 50 + tm[2] * 0 + tm[4], tm[1] * 50 + tm[3] * 0 + tm[5]].map((v) => Math.round(v))).toEqual([68, 118])
     // a custom outline grows with it
     const custom = await slidePage(slide([{ t: 'shape', box: { x: 0, y: 0, w: 100, h: 36 }, geom: 'custom', path: 'M0 0 L100 0 L100 36 L0 36 Z', fill: { t: 'solid', c: '#ff0000' }, text: body({ autofit: 'shape' }, ...lines) }]), opts)
     const outline = flat(custom.items).filter((i): i is Path => i.t === 'path')[1]
@@ -263,6 +268,9 @@ describe('slides drawn', () => {
       [1, 0, 0, 1, 0, 10],
       [-1, 0, 0, 1, 40, 10],
     ])
+    // an offset far away is whole periods away: the same tiles, at once
+    const far = await slidePage(slide([{ t: 'shape', box: { x: 0, y: 0, w: 40, h: 20 }, geom: 'rect', fill: { t: 'img', target: 'a.png', tile: true, tiling: { tx: 1e18, ty: -1e18, sx: 1, sy: 1 } } }]), { fonts: book(), part: async () => png })
+    expect(flat(far.items).filter((i) => i.t === 'image').length).toBeLessThanOrEqual(9)
     const patt = await slidePage(slide([{ t: 'shape', box: { x: 0, y: 0, w: 40, h: 20 }, geom: 'rect', fill: { t: 'solid', c: '#000000', patt: { prst: 'pct25', bg: '#ffffff' } } }]), opts)
     expect((flat(patt.items)[1] as Path).fill).toEqual({ t: 'color', color: { r: 191, g: 191, b: 191, a: 1 } })
   })

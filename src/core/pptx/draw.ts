@@ -149,8 +149,17 @@ class SlideDrawer {
     const th = size[1] * Math.abs(t?.sy ?? 1)
     if (!(tw >= 0.5 && th >= 0.5)) return null
     const [ax, ay] = ALIGN[t?.algn ?? 'tl'] ?? [0, 0]
-    const ox = box.x + ax * box.w - ax * tw + (t?.tx ?? 0)
-    const oy = box.y + ay * box.h - ay * th + (t?.ty ?? 0)
+    const fx = t?.flip === 'x' || t?.flip === 'xy'
+    const fy = t?.flip === 'y' || t?.flip === 'xy'
+    let ox = box.x + ax * box.w - ax * tw + (t?.tx ?? 0)
+    let oy = box.y + ay * box.h - ay * th + (t?.ty ?? 0)
+    // the origin moved by whole periods (two tiles where they are mirrored) to just before the shape: a far offset is
+    // no longer a count of tiles to step through
+    const px = fx ? 2 * tw : tw
+    const py = fy ? 2 * th : th
+    ox += Math.floor((b[0] - ox) / px) * px
+    oy += Math.floor((b[1] - oy) / py) * py
+    if (!Number.isFinite(ox) || !Number.isFinite(oy)) return null
     const i0 = Math.floor((b[0] - ox) / tw)
     const i1 = Math.ceil((b[2] - ox) / tw)
     const j0 = Math.floor((b[1] - oy) / th)
@@ -159,9 +168,8 @@ class SlideDrawer {
       this.warn('A tiled picture of too many tiles is stretched over its shape')
       return null
     }
+    if (![i0, i1, j0, j1].every(Number.isSafeInteger)) return null
     const items: DrawItem[] = []
-    const fx = t?.flip === 'x' || t?.flip === 'xy'
-    const fy = t?.flip === 'y' || t?.flip === 'xy'
     for (let j = j0; j < j1; j++) {
       for (let i = i0; i < i1; i++) {
         const x = ox + i * tw
@@ -188,7 +196,12 @@ class SlideDrawer {
         // the top stays where it is, unless the text is anchored at the bottom (it grows up) or the middle (both ways)
         const grow = laid.needed - box.h
         const up = el.text.anchor === 'b' ? grow : el.text.anchor === 'ctr' ? grow / 2 : 0
-        box = { ...box, y: box.y - up, h: laid.needed }
+        // the centre moves down the shape's own (turned) height by what it grows below its anchored edge
+        const d = grow / 2 - up
+        const a = ((box.rot ?? 0) * Math.PI) / 180
+        const cx = box.x + box.w / 2 - Math.sin(a) * d
+        const cy = box.y + box.h / 2 + Math.cos(a) * d
+        box = { ...box, x: cx - box.w / 2, y: cy - laid.needed / 2, h: laid.needed }
         text = (await this.text(el.text, box.w, box.h)).items
       }
     }
