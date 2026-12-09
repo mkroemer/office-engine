@@ -588,6 +588,8 @@ function columns(out: LaidOut, n: number, step: number, room: number): { items: 
     if (part.length) items.push({ t: 'group', transform: translate(dx, dy), items: part })
     height = Math.max(height, ln.bottom - colTop)
   }
+  // (the last paragraph's space after is the last column's)
+  height = Math.max(height, out.height - colTop)
   return { items, height }
 }
 

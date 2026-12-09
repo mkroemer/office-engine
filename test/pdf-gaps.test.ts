@@ -170,6 +170,11 @@ describe('slides drawn', () => {
     const one = placed((await slidePage(slide([{ t: 'shape', box: { x: 0, y: 0, w: 100, h: 200 }, geom: 'rect', text: body({ cols: { n: 2, spc: 20 } }, spaced) }]), opts)).items)
     const plain = placed((await slidePage(slide([{ t: 'shape', box: { x: 0, y: 0, w: 100, h: 200 }, geom: 'rect', text: body({}, spaced) }]), opts)).items)
     expect(one[0].y).toBeCloseTo(plain[0].y)
+    // and its space after stays at the bottom: anchored at the bottom, columns move nothing
+    const after = { ...para('a'), spcAft: 24 }
+    const bottomCols = placed((await slidePage(slide([{ t: 'shape', box: { x: 0, y: 0, w: 100, h: 200 }, geom: 'rect', text: body({ anchor: 'b', cols: { n: 2, spc: 20 } }, after) }]), opts)).items)
+    const bottomOne = placed((await slidePage(slide([{ t: 'shape', box: { x: 0, y: 0, w: 100, h: 200 }, geom: 'rect', text: body({ anchor: 'b' }, after) }]), opts)).items)
+    expect(bottomCols[0].y).toBeCloseTo(bottomOne[0].y)
   })
 
   test('autofit: text that overflows shrinks to fit; a shape that grows to its text grows', async () => {
