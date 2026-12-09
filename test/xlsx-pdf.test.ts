@@ -178,6 +178,23 @@ describe('pages of a sheet', () => {
     expect(texts(page).find((t) => t.text === '29')!.size).toBeCloseTo(14.67 * 0.35, 1)
   })
 
+  test('pages are laid out no further than the room left for them', async () => {
+    const { wb } = await open([numbers(1000)])
+    const d = await SheetDrawer.open(wb, 0, opts(), 5)
+    expect(d.plan.pages.length).toBe(5)
+    expect(d.plan.cut).toBe(true)
+    expect((await SheetDrawer.open(wb, 0, opts())).plan.cut).toBeUndefined()
+  })
+
+  test('repeated columns outside the print area keep their text; hidden text runs over nothing', async () => {
+    const { wb } = await open([{ name: 'T', rows: row(1, ['title', 'b', 'c']) + row(2, ['x'.repeat(80)], ' hidden="1"') }], '<definedName name="_xlnm.Print_Area" localSheetId="0">T!$B$1:$C$1</definedName><definedName name="_xlnm.Print_Titles" localSheetId="0">T!$A:$A</definedName>')
+    const d = await SheetDrawer.open(wb, 0, opts())
+    expect(d.plan.pages.length).toBe(1)
+    expect(textOf(await d.page(0, { number: 1, total: 1, nth: 0 }))).toBe('titlebc')
+    const { wb: wb2 } = await open([{ name: 'H', rows: row(1, ['a']) + row(2, ['x'.repeat(200)], ' hidden="1"') }])
+    expect((await SheetDrawer.open(wb2, 0, opts())).plan.pages[0].area.c1).toBe(0)
+  })
+
   test('a print area of whole columns prints as far as the cells go; hidden rows and columns are left out', async () => {
     const rows = Array.from({ length: 8 }, (_, i) => row(i + 1, ['a', 'b', 'c', 'd'], i === 2 ? ' hidden="1"' : '')).join('')
     const { wb } = await open([{ name: 'P', rows, head: '<cols><col min="2" max="2" width="9" hidden="1"/></cols>' }], '<definedName name="_xlnm.Print_Area" localSheetId="0">P!$B:$C</definedName>')
@@ -357,6 +374,7 @@ describe('PDF of a workbook', () => {
     expect(engine.call('pdf', [{ sheets: [1] }])).rejects.toThrow(/hidden/)
     expect(engine.call('pdf', [{ sheets: [7] }])).rejects.toThrow(/No sheet #7/)
     expect(engine.call('pdf', [{ pages: [9] }])).rejects.toThrow(/No page 10/)
+    for (const pages of [[-1], [0.5], []]) expect(engine.call('pdf', [{ pages }])).rejects.toThrow(/No page/)
   })
 
   test('the SVG backend draws the same page', async () => {

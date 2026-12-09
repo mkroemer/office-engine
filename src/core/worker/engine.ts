@@ -394,11 +394,15 @@ export class Engine {
     // hidden sheets only when asked for, even when named, as hidden slides
     const which = asked === 'active' ? [wb.active ?? all.findIndex((s) => !s.hidden)] : (asked === 'all' ? all.map((s) => s.index) : asked).filter((i) => i >= 0 && (opts.hidden || !all[i].hidden))
     if (!which.length || which[0] < 0) throw new Error(Array.isArray(asked) && asked.length ? 'Every sheet asked for is hidden: ask for them with `hidden: true`' : Array.isArray(asked) ? 'No sheets were asked for' : 'Every sheet is hidden: ask for them with `hidden: true`')
+    if (opts.pages) {
+      if (!opts.pages.length) throw new Error('No pages were asked for')
+      for (const p of opts.pages) if (!Number.isInteger(p) || p < 0) throw new Error(`No page ${p}: pages are counted from 0`)
+    }
     const wanted = opts.pages ? new Set(opts.pages) : undefined
     const { pages, count } = await workbookPages(wb, [...new Set(which)], this.sheetDrawOptions(), wanted ? (i) => wanted.has(i) : undefined)
     if (wanted) for (const p of wanted) if (p >= count) throw new Error(`No page ${p + 1}: the sheets are printed on ${count}`)
     // nothing to print (empty sheets): one empty page, as a printer gives
-    if (!pages.length) {
+    if (!count) {
       this.warn('The sheets have nothing to print: the PDF has one empty page')
       pages.push({ w: 816, h: 1056, items: [] })
     }

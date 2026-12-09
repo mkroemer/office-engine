@@ -136,6 +136,8 @@ export interface SheetPlan {
   /** the scale the pages are drawn at, 0.1-4 */
   scale: number
   pages: PagePlan[]
+  /** more pages than it was given room for: the first of them only */
+  cut?: boolean
 }
 
 /** what a page's header or footer fills in: its number, the number of pages, the first page of its sheet or not */
@@ -154,12 +156,14 @@ export async function workbookPages(wb: XlsxWorkbook, sheets: number[], opts: Sh
   const drawers: SheetDrawer[] = []
   let count = 0
   for (const s of sheets) {
-    const d = await SheetDrawer.open(wb, s, opts)
     const left = MAX_PAGES - count
-    if (d.plan.pages.length > left) {
+    if (left <= 0) {
       opts.onWarning?.(`Only the first ${MAX_PAGES} pages are written`)
-      d.plan.pages.length = Math.max(0, left)
+      break
     }
+    // (laid out no further than the pages left: a small file cannot ask for millions)
+    const d = await SheetDrawer.open(wb, s, opts, left)
+    if (d.plan.cut) opts.onWarning?.(`Only the first ${MAX_PAGES} pages are written`)
     count += d.plan.pages.length
     drawers.push(d)
   }
@@ -224,7 +228,7 @@ export class SheetDrawer {
   }
 
   /** reads the sheet (loading it when it is not yet), its print setup, and lays out its pages */
-  static async open(wb: XlsxWorkbook, sheet: number, opts: SheetDrawOptions): Promise<SheetDrawer> {
+  static async open(wb: XlsxWorkbook, sheet: number, opts: SheetDrawOptions, max = MAX_PAGES): Promise<SheetDrawer> {
     const info = wb.sheets[sheet]
     if (!info) throw new Error(`No sheet #${sheet}`)
     await wb.loadSheet(sheet, () => {})
@@ -249,7 +253,7 @@ export class SheetDrawer {
         areas.push({ r0: a.r0, c0: a.c0, r1, c1 })
       }
     } else if (used) areas = [used]
-    dr.plan = dr.layout(info.name, setup, areas, names.titleRows, names.titleCols)
+    dr.plan = dr.layout(info.name, setup, areas, max, names.titleRows, names.titleCols)
     return dr
   }
 
@@ -329,7 +333,8 @@ export class SheetDrawer {
           if (c[1] !== '' || this.shows(c[2])) add(row.r, c[0])
           if (c[1] !== '') tail = c
         }
-        if (tail && tail[3] === 0 && this.runsRight(tail)) tails.push({ r: row.r, cell: tail })
+        // (text not shown, in a hidden row or column, runs over nothing)
+        if (tail && tail[3] === 0 && this.runsRight(tail) && this.rowAxis.size(row.r) > 0 && this.colAxis.size(tail[0]) > 0) tails.push({ r: row.r, cell: tail })
       }
     }
     for (const m of this.merges) {
@@ -437,7 +442,7 @@ export class SheetDrawer {
     return Math.ceil(String(last).length * this.basePx * 0.55 + 10)
   }
 
-  private layout(name: string, setup: PageSetup, areas: Merge[], titleRows?: [number, number], titleCols?: [number, number]): SheetPlan {
+  private layout(name: string, setup: PageSetup, areas: Merge[], max: number, titleRows?: [number, number], titleCols?: [number, number]): SheetPlan {
     const headW = setup.headings ? this.headingWidth(areas) : 0
     const headH = setup.headings ? this.rowAxis.def : 0
     const paginate = (s: number, manual: boolean) => {
@@ -473,6 +478,7 @@ export class SheetDrawer {
       laid = paginate(s, false)
     } else laid = paginate(s, true)
     const pages: PagePlan[] = []
+    let cut = false
     for (const { area, rows, cols } of laid) {
       const one = (rb: [number, number], cb: [number, number]): PagePlan => ({
         area,
@@ -480,10 +486,21 @@ export class SheetDrawer {
         ...(titleRows && rb[0] > titleRows[1] ? { titleRows } : {}),
         ...(titleCols && cb[0] > titleCols[1] ? { titleCols } : {}),
       })
-      if (setup.order === 'down') for (const cb of cols) for (const rb of rows) pages.push(one(rb, cb))
-      else for (const rb of rows) for (const cb of cols) pages.push(one(rb, cb))
+      const across = setup.order === 'down' ? cols : rows
+      const down = setup.order === 'down' ? rows : cols
+      for (const a of across) {
+        for (const b of down) {
+          if (pages.length >= max) {
+            cut = true
+            break
+          }
+          pages.push(setup.order === 'down' ? one(b, a) : one(a, b))
+        }
+        if (cut) break
+      }
+      if (cut) break
     }
-    return { sheet: this.sheet, name, setup, scale: s, pages }
+    return { sheet: this.sheet, name, setup, scale: s, pages, ...(cut ? { cut } : {}) }
   }
 
   /** page `i` of the sheet, drawn */
@@ -650,8 +667,9 @@ export class SheetDrawer {
         borders.push(...this.diagonals(css, x, y, w, h))
       }
       // the row's text: its cells in the region, and those beside it that run over it
-      const lo = Math.max(spill[0], b.c0 - SPILL_COLS)
-      const hi = Math.min(spill[1], b.c1 + SPILL_COLS)
+      // (the region's own cells always, those beside it within `spill`: repeated columns may lie outside the print area)
+      const lo = Math.min(b.c0, Math.max(spill[0], b.c0 - SPILL_COLS))
+      const hi = Math.max(b.c1, Math.min(spill[1], b.c1 + SPILL_COLS))
       const filled = row.filled.filter((c) => c >= lo && c <= hi && !covered.has(key(r, c)))
       for (let k = 0; k < filled.length; k++) {
         const c = filled[k]
