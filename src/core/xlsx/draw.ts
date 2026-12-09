@@ -44,6 +44,8 @@ const GRID: Rgba = { r: 166, g: 166, b: 166, a: 1 }
 const PAD_X = 3
 const PAD_B = 1
 const LINE = 1.2
+/** rows of a sheet kept read while its pages are drawn */
+const MAX_CACHED_ROWS = 20_000
 /** columns looked at beside a page for text running over it from a cell off it */
 const SPILL_COLS = 64
 
@@ -510,6 +512,8 @@ export class SheetDrawer {
     const need: [number, number][] = [[p.body.r0, p.body.r1]]
     if (tr) need.push(tr)
     for (const mg of this.merges) if (mg.r0 < p.body.r0 && mg.r1 >= p.body.r0) need.push([mg.r0, mg.r0])
+    // (the rows of the pages before are let go: a long sheet is not held whole)
+    if (this.rowCache.size > MAX_CACHED_ROWS) this.rowCache.clear()
     for (const [a, b] of need) await this.load(a, b)
 
     const spill: [number, number] = [p.area.c0, p.area.c1]
