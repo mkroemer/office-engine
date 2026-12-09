@@ -231,12 +231,13 @@ class SlideDrawer {
       // the shadow of the whole picture would show past its crop)
       const tint = el.shadow && parseColor(el.shadow.c)
       // (a PNG or GIF says whether it has transparent pixels once it is unpacked)
-      const inside = el.geom === 'ellipse' ? (u: number, v: number) => (u - 0.5) ** 2 + (v - 0.5) ** 2 <= 0.25 : el.geom === 'roundRect' ? inRoundRect(box.w, box.h, Math.min(box.w, box.h) * 0.1667) : undefined
-      const cast = el.shadow && tint && tint.a > 0 && !el.crop && !opaque(image) && /^image\/(png|gif)$/.test(image.type) ? await pictureShadow(image, tint, el.shadow.blur, box.w, box.h, inside) : null
+      const cut = el.geom === 'ellipse' ? { name: 'ellipse', inside: (u: number, v: number) => (u - 0.5) ** 2 + (v - 0.5) ** 2 <= 0.25 } : el.geom === 'roundRect' ? { name: 'roundRect', inside: inRoundRect(box.w, box.h, Math.min(box.w, box.h) * 0.1667) } : undefined
+      // (unpacked also when cropped: whether it is opaque decides between its frame's shadow and none)
+      const cast = el.shadow && tint && tint.a > 0 && !opaque(image) && /^image\/(png|gif)$/.test(image.type) ? await pictureShadow(image, tint, el.shadow.blur, box.w, box.h, cut) : null
       if (el.shadow && (opaque(image) || cast === 'opaque')) {
         const frame = shadowItem(el.shadow, [{ t: 'path', d: clip, fill: { t: 'color', color: BLACK } }], box)
         if (frame) items.push(frame)
-      } else if (el.shadow && cast && cast !== 'opaque') {
+      } else if (el.shadow && cast && cast !== 'opaque' && !el.crop) {
         const flip: Matrix = [box.flipH ? -1 : 1, 0, 0, box.flipV ? -1 : 1, box.flipH ? box.w : 0, box.flipV ? box.h : 0]
         items.push({ t: 'group', transform: multiply(flip, shadowMatrix(el.shadow, box)), items: [{ t: 'image', image: cast.image, x: cast.x, y: cast.y, w: cast.w, h: cast.h }] })
       }
@@ -635,7 +636,10 @@ function silhouette(items: DrawItem[], c: Rgba): DrawItem[] {
     else if (it.t === 'image') out.push({ t: 'path', d: rectPath(it.x, it.y, it.w, it.h), fill: { t: 'color', color: c } })
     else if (it.t === 'group') {
       const inner = silhouette(it.items, c)
-      if (inner.length) out.push({ ...it, opacity: undefined, items: inner })
+      if (!inner.length) continue
+      // what a clip shows (a picture fill) casts its clip's shape: a path, which the blur's rings can grow past
+      if (it.clip) out.push({ t: 'group', ...(it.transform ? { transform: it.transform } : {}), items: [{ t: 'path', d: it.clip, fill: { t: 'color', color: c }, ...(it.clipRule ? { rule: it.clipRule } : {}) }] })
+      else out.push({ ...it, opacity: undefined, items: inner })
     }
   }
   return out

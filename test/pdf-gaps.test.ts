@@ -292,8 +292,9 @@ describe('slides drawn', () => {
     if (!sh || sh === 'opaque') throw new Error('no shadow')
     expect(sh).toMatchObject({ x: 0, y: 0, w: 40, h: 20 })
     const px = await decodePng(sh.image.bytes)
-    // black where the picture is, at half the alpha; nothing where it is transparent
-    expect([px.alpha![0], px.alpha![3]]).toEqual([128, 0])
+    // black where the picture is, at half the alpha; nothing where it is transparent (drawn 40 × 20: a pixel a px)
+    expect([px.w, px.h]).toEqual([40, 20])
+    expect([px.alpha![0], px.alpha![39]]).toEqual([128, 0])
     // blurred: it spreads past the picture
     const blurred = await pictureShadow({ bytes: half, type: 'image/png' }, { r: 0, g: 0, b: 0, a: 1 }, 10, 40, 20)
     if (!blurred || blurred === 'opaque') throw new Error('no shadow')
@@ -311,10 +312,20 @@ describe('slides drawn', () => {
     // cut to an ellipse: its corners cast nothing
     // (one pixel transparent: an opaque picture casts its frame's shadow, cut as the frame is)
     const full = await png(4, 4, rgba([0, 1, 2, 3].map((r) => (r === 3 ? [...red, ...red, ...red, ...none] : [...red, ...red, ...red, ...red]))))
-    const round = await pictureShadow({ bytes: full, type: 'image/png' }, { r: 0, g: 0, b: 0, a: 1 }, 0, 4, 4, (u, v) => (u - 0.5) ** 2 + (v - 0.5) ** 2 <= 0.25)
+    const ellipse = { name: 'ellipse', inside: (u: number, v: number) => (u - 0.5) ** 2 + (v - 0.5) ** 2 <= 0.25 }
+    const round = await pictureShadow({ bytes: full, type: 'image/png', key: 'f' }, { r: 0, g: 0, b: 0, a: 1 }, 0, 4, 4, ellipse)
     if (!round || round === 'opaque') throw new Error('no shadow')
     const rp = await decodePng(round.image.bytes)
     expect([rp.alpha![0], rp.alpha![5]]).toEqual([0, 255])
+    // another cut, another key
+    const square = await pictureShadow({ bytes: full, type: 'image/png', key: 'f' }, { r: 0, g: 0, b: 0, a: 1 }, 0, 4, 4, { name: 'roundRect', inside: () => true })
+    if (!square || square === 'opaque') throw new Error('no shadow')
+    expect(square.image.key).not.toBe(round.image.key)
+    // stretched to 80 × 8: as far past the picture down as across
+    const stretched = await pictureShadow({ bytes: half, type: 'image/png' }, { r: 0, g: 0, b: 0, a: 1 }, 10, 80, 8)
+    if (!stretched || stretched === 'opaque') throw new Error('no shadow')
+    expect(stretched.x).toBeCloseTo(-10, 0)
+    expect(stretched.y).toBeCloseTo(-10, 0)
     const opaque = await png(1, 1, rgba([[...red]]))
     expect(await pictureShadow({ bytes: opaque, type: 'image/png' }, { r: 0, g: 0, b: 0, a: 1 }, 4, 10, 10)).toBe('opaque')
     // drawn: the opaque one's frame as rings under it, the transparent one's own shadow as a picture
@@ -325,6 +336,16 @@ describe('slides drawn', () => {
     const cast = flat((await pic(half)).items).filter((i): i is Extract<DrawItem, { t: 'image' }> => i.t === 'image')
     expect(cast.length).toBe(2)
     expect(cast[0].image.type).toBe('image/png')
+    // cropped: an RGBA picture whose pixels are all opaque still casts its frame's shadow
+    const rgbaOpaque = await png(1, 1, rgba([[...red]]))
+    const cropped = flat((await slidePage(slide([{ t: 'pic', box: { x: 0, y: 0, w: 40, h: 20 }, target: 'p.png', crop: [0.1, 0, 0, 0], shadow: { c: '#000000', blur: 4, dx: 2, dy: 2 } }]), { fonts: book(), part: async () => rgbaOpaque })).items)
+    expect(cropped.filter((i) => i.t === 'path' && !!i.stroke).length).toBeGreaterThan(0)
+    // a shape filled with a picture: its shadow's rings grow past its outline (not clipped to it)
+    const filled = await slidePage(slide([{ t: 'shape', box: { x: 0, y: 0, w: 40, h: 20 }, geom: 'ellipse', fill: { t: 'img', target: 'p.png' }, shadow: { c: '#000000', blur: 8, dx: 0, dy: 0 } }]), { fonts: book(), part: async () => rgbaOpaque })
+    const shadowGroup = ((filled.items[0] as Group).items[1] as Group).items[0] as Group
+    const clipped = (items: DrawItem[]): boolean => items.some((i) => i.t === 'group' && (!!i.clip || clipped(i.items)))
+    expect(clipped(shadowGroup.items)).toBe(false)
+    expect(flat(shadowGroup.items).some((i) => i.t === 'path' && (i.stroke?.width ?? 0) > 0)).toBe(true)
   })
 
   test('a notes page: the slide smaller, framed, its notes under it in 12 pt', async () => {
