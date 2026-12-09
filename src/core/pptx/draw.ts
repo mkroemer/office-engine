@@ -199,8 +199,9 @@ class SlideDrawer {
     if (!isLine && el.fill) shapeItems.push(...(await this.fill(el.fill, d, { x: 0, y: 0, w: box.w, h: box.h }, 'evenodd')))
     if (el.stroke) shapeItems.push(...strokeItems(d, el.stroke))
     if (shapeItems.length) items.push(box.flipH || box.flipV ? { t: 'group', transform: flip, items: shapeItems } : { t: 'group', items: shapeItems })
-    // a shape of no fill nor outline casts the shadow of its text
-    const shadow = el.shadow ? shadowItem(el.shadow, shapeItems.length ? [items[0]] : text, box) : null
+    // (a shape of no fill nor outline casts its text's shadow in PowerPoint: not drawn, as text drawn twice would be
+    // copied twice out of the PDF)
+    const shadow = el.shadow && shapeItems.length ? shadowItem(el.shadow, [items[0]], box) : null
     items.push(...text)
     return [{ t: 'group', transform: boxMatrix(box), items: shadow ? [shadow, ...items] : items }]
   }
@@ -230,7 +231,8 @@ class SlideDrawer {
       // the shadow of the whole picture would show past its crop)
       const tint = el.shadow && parseColor(el.shadow.c)
       // (a PNG or GIF says whether it has transparent pixels once it is unpacked)
-      const cast = el.shadow && tint && tint.a > 0 && !el.crop && !opaque(image) && /^image\/(png|gif)$/.test(image.type) ? await pictureShadow(image, tint, el.shadow.blur, box.w, box.h) : null
+      const inside = el.geom === 'ellipse' ? (u: number, v: number) => (u - 0.5) ** 2 + (v - 0.5) ** 2 <= 0.25 : el.geom === 'roundRect' ? inRoundRect(box.w, box.h, Math.min(box.w, box.h) * 0.1667) : undefined
+      const cast = el.shadow && tint && tint.a > 0 && !el.crop && !opaque(image) && /^image\/(png|gif)$/.test(image.type) ? await pictureShadow(image, tint, el.shadow.blur, box.w, box.h, inside) : null
       if (el.shadow && (opaque(image) || cast === 'opaque')) {
         const frame = shadowItem(el.shadow, [{ t: 'path', d: clip, fill: { t: 'color', color: BLACK } }], box)
         if (frame) items.push(frame)
@@ -549,7 +551,8 @@ function columns(out: LaidOut, n: number, step: number, room: number): { items: 
   if (!lines.length) return { items: out.items, height: out.height }
   const items: DrawItem[] = []
   let col = 0
-  let colTop = lines[0].top
+  // (the first column from the text's top: the first paragraph's space before stays)
+  let colTop = 0
   let height = 0
   for (let i = 0; i < lines.length; i++) {
     const ln = lines[i]
@@ -564,6 +567,17 @@ function columns(out: LaidOut, n: number, step: number, room: number): { items: 
     height = Math.max(height, ln.bottom - colTop)
   }
   return { items, height }
+}
+
+/** whether (u, v), 0-1 across and down a w × h box, is inside its rounding of radius r */
+function inRoundRect(w: number, h: number, r: number): (u: number, v: number) => boolean {
+  return (u, v) => {
+    const x = u * w
+    const y = v * h
+    const dx = Math.max(0, r - x, x - (w - r))
+    const dy = Math.max(0, r - y, y - (h - r))
+    return dx * dx + dy * dy <= r * r
+  }
 }
 
 /** where a shadow is scaled about, as fractions of the box */

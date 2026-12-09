@@ -21,9 +21,10 @@ export interface PictureShadow {
 
 /**
  * The shadow of `image` drawn over `w` × `h` px, blurred by `blur` px, in `color` (its alpha too); `opaque` for a
- * picture with no transparent pixels (its frame's shadow is its shadow), null for one that cannot be read
+ * picture with no transparent pixels (its frame's shadow is its shadow), null for one that cannot be read. `inside`
+ * (0-1 across and down the picture) is the shape it is cut to: what it leaves out casts no shadow.
  */
-export async function pictureShadow(image: ImageData, color: Rgba, blur: number, w: number, h: number): Promise<PictureShadow | 'opaque' | null> {
+export async function pictureShadow(image: ImageData, color: Rgba, blur: number, w: number, h: number, inside?: (u: number, v: number) => boolean): Promise<PictureShadow | 'opaque' | null> {
   const kind = sniffImage(image.bytes)
   let px: Pixels
   try {
@@ -53,11 +54,12 @@ export async function pictureShadow(image: ImageData, color: Rgba, blur: number,
       const x1 = Math.max(x0 + 1, Math.floor(((x + 1) * px.w) / sw))
       let sum = 0
       for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) sum += px.alpha[yy * px.w + xx]
-      a[(y + pad) * W + x + pad] = sum / ((y1 - y0) * (x1 - x0) * 255)
+      a[(y + pad) * W + x + pad] = inside && !inside((x + 0.5) / sw, (y + 0.5) / sh) ? 0 : sum / ((y1 - y0) * (x1 - x0) * 255)
     }
   }
   // a Gaussian of half the radius as its deviation, as three box blurs each way
-  const box = Math.round(r / 2)
+  // (a radius past the picture spreads it no further than its whole width: the work stays bounded)
+  const box = Math.min(Math.max(W, H), Math.round(r / 2))
   if (box > 0) for (let pass = 0; pass < 3; pass++) boxBlur(a, W, H, box)
   // RGBA rows of the shadow's color, its alpha the blurred one times the color's
   const raw = new Uint8Array(H * (1 + W * 4))
@@ -75,7 +77,8 @@ export async function pictureShadow(image: ImageData, color: Rgba, blur: number,
   const sx = w / sw
   const sy = h / sh
   return {
-    image: { bytes, type: 'image/png', ...(image.key ? { key: `${image.key}#shadow:${blur.toFixed(2)}:${color.r},${color.g},${color.b},${color.a}` } : {}) },
+    // (keyed by all that makes it: the same picture at another size is blurred by other pixels)
+    image: { bytes, type: 'image/png', ...(image.key ? { key: `${image.key}#shadow:${W}x${H}:${box}:${inside ? 'cut' : 'all'}:${color.r},${color.g},${color.b},${color.a}` } : {}) },
     x: pad ? -pad * sx : 0,
     y: pad ? -pad * sy : 0,
     w: W * sx,
@@ -89,7 +92,7 @@ function boxBlur(a: Float32Array, W: number, H: number, r: number) {
   const run = (n: number, get: (i: number) => number, set: (i: number, v: number) => void) => {
     for (let i = 0; i < n; i++) line[i] = get(i)
     let sum = 0
-    for (let i = -r; i <= r; i++) sum += i >= 0 && i < n ? line[i] : 0
+    for (let i = 0; i <= Math.min(r, n - 1); i++) sum += line[i]
     for (let i = 0; i < n; i++) {
       set(i, sum / (2 * r + 1))
       const out = i - r

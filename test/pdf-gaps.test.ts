@@ -156,6 +156,11 @@ describe('slides drawn', () => {
     expect(at.map((t) => t.text)).toEqual(['a', 'b', 'c', 'd'])
     expect(at.map((t) => t.x)).toEqual([0, 0, 60, 60])
     expect(at[2].y).toBeCloseTo(at[0].y)
+    // the first paragraph's space before stays at the top of the first column
+    const spaced = { ...para('a'), spcBef: 20 }
+    const one = placed((await slidePage(slide([{ t: 'shape', box: { x: 0, y: 0, w: 100, h: 200 }, geom: 'rect', text: body({ cols: { n: 2, spc: 20 } }, spaced) }]), opts)).items)
+    const plain = placed((await slidePage(slide([{ t: 'shape', box: { x: 0, y: 0, w: 100, h: 200 }, geom: 'rect', text: body({}, spaced) }]), opts)).items)
+    expect(one[0].y).toBeCloseTo(plain[0].y)
   })
 
   test('autofit: text that overflows shrinks to fit; a shape that grows to its text grows', async () => {
@@ -191,12 +196,10 @@ describe('slides drawn', () => {
     expect((rings[0].fill as { color: { a: number } }).color.a).toBeLessThan((rings[3].fill as { color: { a: number } }).color.a)
     // the shape itself after its shadow, in its own color
     expect((flat([shape.items[1]])[0] as Path).fill).toEqual({ t: 'color', color: { r: 0x44, g: 0x72, b: 0xc4, a: 1 } })
-    // a text box of no fill casts its text's shadow; both backends draw it
+    // a text box of no fill: its text is not drawn twice (it would be copied twice out of the PDF)
     const text = await slidePage(slide([{ t: 'shape', box: { x: 0, y: 0, w: 100, h: 50 }, geom: 'rect', text: body({}, para('ab')), shadow: { c: '#ff0000', blur: 0, dx: 2, dy: 2 } }]), opts)
-    const all = flat(text.items).filter((i): i is Text => i.t === 'text')
-    expect(all.map((t) => t.fill.r)).toEqual([255, 0])
-    expect(pageToSvg(text)).toContain('fill="rgb(255,0,0)"')
-    expect(latin1(await writePdf([text]))).toContain('%PDF-1.7')
+    expect(flat(text.items).filter((i): i is Text => i.t === 'text').map((t) => t.fill.r)).toEqual([0])
+    expect(pageToSvg(text)).not.toContain('fill="rgb(255,0,0)"')
   })
 
   test('line ends: their kinds and sizes; the line stops under a pointed one', () => {
@@ -296,6 +299,22 @@ describe('slides drawn', () => {
     if (!blurred || blurred === 'opaque') throw new Error('no shadow')
     expect(blurred.x).toBeLessThan(0)
     expect(blurred.w).toBeGreaterThan(40)
+    // the same picture at another size: another shadow, under another key
+    const wide = await pictureShadow({ bytes: half, type: 'image/png', key: 'p' }, { r: 0, g: 0, b: 0, a: 1 }, 10, 80, 20)
+    const narrow = await pictureShadow({ bytes: half, type: 'image/png', key: 'p' }, { r: 0, g: 0, b: 0, a: 1 }, 10, 8, 4)
+    if (!wide || wide === 'opaque' || !narrow || narrow === 'opaque') throw new Error('no shadow')
+    expect(wide.image.key).not.toBe(narrow.image.key)
+    // a blur far past the picture is bounded work
+    const t0 = performance.now()
+    expect(await pictureShadow({ bytes: half, type: 'image/png' }, { r: 0, g: 0, b: 0, a: 1 }, 1e9, 0.001, 0.001)).not.toBeNull()
+    expect(performance.now() - t0).toBeLessThan(2000)
+    // cut to an ellipse: its corners cast nothing
+    // (one pixel transparent: an opaque picture casts its frame's shadow, cut as the frame is)
+    const full = await png(4, 4, rgba([0, 1, 2, 3].map((r) => (r === 3 ? [...red, ...red, ...red, ...none] : [...red, ...red, ...red, ...red]))))
+    const round = await pictureShadow({ bytes: full, type: 'image/png' }, { r: 0, g: 0, b: 0, a: 1 }, 0, 4, 4, (u, v) => (u - 0.5) ** 2 + (v - 0.5) ** 2 <= 0.25)
+    if (!round || round === 'opaque') throw new Error('no shadow')
+    const rp = await decodePng(round.image.bytes)
+    expect([rp.alpha![0], rp.alpha![5]]).toEqual([0, 255])
     const opaque = await png(1, 1, rgba([[...red]]))
     expect(await pictureShadow({ bytes: opaque, type: 'image/png' }, { r: 0, g: 0, b: 0, a: 1 }, 4, 10, 10)).toBe('opaque')
     // drawn: the opaque one's frame as rings under it, the transparent one's own shadow as a picture
