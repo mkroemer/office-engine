@@ -1265,7 +1265,14 @@ class SlideRenderer {
     const frame = readXfrm(x)!
     const turns = !!(frame.rot || frame.flipH || frame.flipV)
     const local: Xform = (b) => {
-      const placed = { ...b, x: ox + (b.x - cx) * sx, y: oy + (b.y - cy) * sy, w: b.w * sx, h: b.h * sy }
+      // a child turned in a group scaled more one way than the other: its sides scaled along their own directions (exact
+      // for quarter turns; a box cannot be sheared, so between them it is the nearest box)
+      const th = ((b.rot ?? 0) * Math.PI) / 180
+      const kw = b.rot ? Math.hypot(sx * Math.cos(th), sy * Math.sin(th)) : sx
+      const kh = b.rot ? Math.hypot(sx * Math.sin(th), sy * Math.cos(th)) : sy
+      const mcx = ox + (b.x + b.w / 2 - cx) * sx
+      const mcy = oy + (b.y + b.h / 2 - cy) * sy
+      const placed: Box = { ...b, w: b.w * kw, h: b.h * kh, x: mcx - (b.w * kw) / 2, y: mcy - (b.h * kh) / 2 }
       return xf(turns ? turnedWith(placed, frame) : placed)
     }
     // a group of the slide itself (not one inside another): the frame the editor moves and sizes

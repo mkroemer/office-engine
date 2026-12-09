@@ -76,6 +76,12 @@ describe('the slide model: what the file says', () => {
     const flipped = (await (await open(deck(grp(' flipH="1"')))).slide(0)).els.find((e) => e.top === 10)!
     expect(flipped.box.x).toBeCloseTo(200)
     expect(flipped.box.flipH).toBe(true)
+    // a child turned a quarter in a group stretched twice as wide: its sides scaled along their own directions
+    const turnedChild = sp(13, 0, 0, 100, 50, '<a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>', '', ' rot="5400000"')
+    const stretched = `<p:grpSp><p:nvGrpSpPr><p:cNvPr id="12" name="G"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${emu(200)}" cy="${emu(50)}"/><a:chOff x="0" y="0"/><a:chExt cx="${emu(100)}" cy="${emu(50)}"/></a:xfrm></p:grpSpPr>${turnedChild}</p:grpSp>`
+    const inner = (await (await open(deck(stretched))).slide(0)).els.find((e) => e.top === 12)!
+    expect([inner.box.w, inner.box.h, inner.box.rot]).toEqual([100, 100, 90])
+    expect(inner.box.x + inner.box.w / 2).toBeCloseTo(100)
   })
 
   test('shadows: the shape\'s own, the theme\'s by its style, none from an empty list; one that does not turn is turned back', async () => {
@@ -252,7 +258,7 @@ describe('slides drawn', () => {
     expect((flat(patt.items)[1] as Path).fill).toEqual({ t: 'color', color: { r: 191, g: 191, b: 191, a: 1 } })
   })
 
-  test('presets that were rectangles: an arc is open (its line ends drawn), a pie and a chord closed, brackets and braces', () => {
+  test('presets that were rectangles: an arc is open (its line ends drawn), a pie and a chord closed, brackets and braces', async () => {
     // a quarter from the top (270°) to the right (0°) of a circle of 100
     const arc = parsePath(geomPath('arc', 100, 100, undefined))
     expect(arc[0]).toEqual({ k: 'M', x: 50, y: 0 })
@@ -263,6 +269,12 @@ describe('slides drawn', () => {
     expect((chord[0] as { x: number }).x - 100).toBeCloseTo((chord[0] as { y: number }).y - 50, 1)
     expect(geomPath('pie', 100, 100, undefined)).toMatch(/^M50 50 L100 50 A50 50 0 1 1 50 0 Z$/)
     expect(geomPath('frame', 100, 100, undefined)).toContain('M12.5 12.5')
+    // an arc filled: its pie, under its open outline
+    const filledArc = await slidePage(slide([{ t: 'shape', box: { x: 0, y: 0, w: 100, h: 100 }, geom: 'arc', fill: { t: 'solid', c: '#ff0000' }, stroke: { c: '#000000', w: 1 } }]), opts)
+    const [, pie, line] = flat(filledArc.items).filter((i): i is Path => i.t === 'path')
+    expect(pie.d[0]).toEqual({ k: 'M', x: 50, y: 50 })
+    expect(pie.fill).toBeDefined()
+    expect(line.d.some((s) => s.k === 'Z')).toBe(false)
     for (const g of ['leftBracket', 'rightBracket', 'leftBrace', 'rightBrace', 'bracketPair', 'blockArc']) expect([g, geomPath(g, 40, 100, undefined)]).not.toEqual([g, geomPath('rect', 40, 100, undefined)])
     // a right brace is a left one mirrored
     const left = parsePath(geomPath('leftBrace', 40, 100, undefined)).filter((s): s is Extract<typeof s, { x: number }> => 'x' in s)
@@ -315,6 +327,11 @@ describe('slides drawn', () => {
     const narrow = await pictureShadow({ bytes: half, type: 'image/png', key: 'p' }, { r: 0, g: 0, b: 0, a: 1 }, 10, 8, 4)
     if (!wide || wide === 'opaque' || !narrow || narrow === 'opaque') throw new Error('no shadow')
     expect(wide.image.key).not.toBe(narrow.image.key)
+    // sizes and blurs that pad to the same pixels are other shadows all the same
+    const a1 = await pictureShadow({ bytes: half, type: 'image/png', key: 'p' }, { r: 0, g: 0, b: 0, a: 1 }, 10, 40, 20)
+    const a2 = await pictureShadow({ bytes: half, type: 'image/png', key: 'p' }, { r: 0, g: 0, b: 0, a: 1 }, 9, 42, 22)
+    if (!a1 || a1 === 'opaque' || !a2 || a2 === 'opaque') throw new Error('no shadow')
+    expect(a1.image.key).not.toBe(a2.image.key)
     // a blur far past the picture is bounded work
     const t0 = performance.now()
     expect(await pictureShadow({ bytes: half, type: 'image/png' }, { r: 0, g: 0, b: 0, a: 1 }, 1e9, 0.001, 0.001)).not.toBeNull()

@@ -84,6 +84,16 @@ function bracket(w: number, h: number, r: number, right: boolean): string {
   return `M${X(w)} ${f(h)} A${f(w)} ${f(r)} 0 0 ${sw} ${X(0)} ${f(h - r)} V${f(r)} A${f(w)} ${f(r)} 0 0 ${sw} ${X(w)} 0`
 }
 
+/**
+ * The area an open preset fills, where it is not the outline closed by a straight line (as its own fill path is for
+ * brackets and braces): an arc fills its pie, a pair of brackets the rounded box between them; null otherwise
+ */
+export function geomFillPath(geom: string, w: number, h: number, adj: Adj): string | null {
+  if (geom === 'arc') return `M${f(w / 2)} ${f(h / 2)} ` + arcPath(w, h, ang(adj, 'adj1', 16200000), ang(adj, 'adj2', 0), false) + ' Z'
+  if (geom === 'bracketPair') return roundRect(w, h, Math.min(w / 2, h / 2, Math.min(w, h) * a(adj, 'adj', 16667)))
+  return null
+}
+
 export const LINE_GEOMS = new Set(['line', 'straightConnector1', 'bentConnector2', 'bentConnector3', 'bentConnector4', 'curvedConnector3', 'curvedConnector2', 'curvedConnector4'])
 
 export function geomPath(geom: string, w: number, h: number, adj: Adj): string {

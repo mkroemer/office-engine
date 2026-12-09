@@ -6,7 +6,7 @@ import type { DocumentClient } from '../../core/worker/client'
 import { chartUrl } from '../common/chart'
 import { useMediaUrl } from '../common/hooks'
 import { useStrings } from '../strings'
-import { geomPath, LINE_GEOMS } from '../../core/pptx/geometry'
+import { geomFillPath, geomPath, LINE_GEOMS } from '../../core/pptx/geometry'
 
 function boxStyle(b: Box): CSSProperties {
   const t: string[] = []
@@ -192,6 +192,8 @@ function ShapeView({ el, client, live, editing }: { el: Extract<SlideEl, { t: 's
   const isLine = LINE_GEOMS.has(el.geom)
   const fillCss = useFillCss(client, el.fill, live)
   const d = el.path ?? geomPath(el.geom, box.w, box.h, el.adj)
+  // (an open preset whose area is not its outline closed: an arc fills its pie)
+  const fillD = el.path ? null : geomFillPath(el.geom, box.w, box.h, el.adj)
   const flipped = box.flipH || box.flipV
   const flip = flipped ? `translate(${box.flipH ? box.w : 0} ${box.flipV ? box.h : 0}) scale(${box.flipH ? -1 : 1} ${box.flipV ? -1 : 1})` : undefined
   const isRect = !isLine && !el.path && (el.geom === 'rect' || el.geom === 'flowChartProcess')
@@ -214,7 +216,7 @@ function ShapeView({ el, client, live, editing }: { el: Extract<SlideEl, { t: 's
                 inset: 0,
                 ...css,
                 // quoted into the value: path data and nothing that could end the quote
-                clipPath: isRect || !/^[\sA-Za-z0-9.,+-]*$/.test(d) ? undefined : `path("${d}")`,
+                clipPath: isRect || !/^[\sA-Za-z0-9.,+-]*$/.test(fillD ?? d) ? undefined : `path("${fillD ?? d}")`,
                 transform: flipped ? `scale(${box.flipH ? -1 : 1}, ${box.flipV ? -1 : 1})` : undefined,
               }}
             />
@@ -227,10 +229,11 @@ function ShapeView({ el, client, live, editing }: { el: Extract<SlideEl, { t: 's
                   {s.tail && <Marker id={`t${id}`} s={s} end="tail" />}
                 </defs>
               )}
+              {fillD && solid && <path d={fillD} transform={flip} fill={solid} fillRule="evenodd" stroke="none" />}
               <path
                 d={d}
                 transform={flip}
-                fill={solid ?? 'none'}
+                fill={fillD ? 'none' : (solid ?? 'none')}
                 fillRule="evenodd"
                 stroke={cssColor(s?.c) ?? 'none'}
                 strokeWidth={s?.w}

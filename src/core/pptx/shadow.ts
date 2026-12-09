@@ -84,7 +84,7 @@ export async function pictureShadow(image: ImageData, color: Rgba, blur: number,
   const sy = h / sh
   return {
     // (keyed by all that makes it: the same picture at another size is blurred by other pixels)
-    image: { bytes, type: 'image/png', ...(image.key ? { key: `${image.key}#shadow:${W}x${H}:${bx},${by}:${cut?.name ?? 'all'}:${color.r},${color.g},${color.b},${color.a}` } : {}) },
+    image: { bytes, type: 'image/png', ...(image.key ? { key: `${image.key}#shadow:${w}x${h}:${blur}:${cut?.name ?? 'all'}:${color.r},${color.g},${color.b},${color.a}` } : {}) },
     x: padX ? -padX * sx : 0,
     y: padY ? -padY * sy : 0,
     w: W * sx,

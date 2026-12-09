@@ -10,7 +10,7 @@ import { layoutParagraphs, type LaidOut, type ParaSpec, type RunStyle } from '..
 import { renderChart } from '../xlsx/chart-svg'
 import type { DrawItem, ImageData, Matrix, Page, Paint, Rgba, Seg, StrokeStyle } from '../draw/types'
 import { safeHref } from '../url'
-import { geomPath, LINE_GEOMS } from './geometry'
+import { geomFillPath, geomPath, LINE_GEOMS } from './geometry'
 import { pictureShadow } from './shadow'
 import type { Box, EndSize, Fill, Shadow, SlideEl, SlideModel, Stroke, TCell, TextBody, Tiling } from './types'
 
@@ -197,7 +197,8 @@ class SlideDrawer {
     // the outline flips with the shape, its text does not
     const flip: Matrix = [box.flipH ? -1 : 1, 0, 0, box.flipV ? -1 : 1, box.flipH ? box.w : 0, box.flipV ? box.h : 0]
     const shapeItems: DrawItem[] = []
-    if (!isLine && el.fill) shapeItems.push(...(await this.fill(el.fill, d, { x: 0, y: 0, w: box.w, h: box.h }, 'evenodd')))
+    const fillD = el.path ? null : geomFillPath(el.geom, box.w, box.h, el.adj)
+    if (!isLine && el.fill) shapeItems.push(...(await this.fill(el.fill, fillD ? parsePath(fillD) : d, { x: 0, y: 0, w: box.w, h: box.h }, 'evenodd')))
     if (el.stroke) shapeItems.push(...strokeItems(d, el.stroke))
     if (shapeItems.length) items.push(box.flipH || box.flipV ? { t: 'group', transform: flip, items: shapeItems } : { t: 'group', items: shapeItems })
     // (a shape of no fill nor outline casts its text's shadow in PowerPoint: not drawn, as text drawn twice would be
