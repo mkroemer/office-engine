@@ -3,7 +3,7 @@
  * (`SlideView`), text laid out in the host's font files. A PDF or SVG backend paints the page.
  */
 import type { FontBook } from '../font/book'
-import { bounds, ellipsePath, multiply, parseColor, parsePath, rectPath, rotate, roundRectPath, scale, translate, IDENTITY } from '../draw/path'
+import { bounds, ellipsePath, multiply, parseColor, parsePath, rectPath, rotate, roundRectPath, scale, transformPath, translate, IDENTITY } from '../draw/path'
 import { jpegInfo, sniffImage } from '../draw/image'
 import { svgItems } from '../draw/svg-in'
 import { layoutParagraphs, type LaidOut, type ParaSpec, type RunStyle } from '../draw/text'
@@ -192,7 +192,8 @@ class SlideDrawer {
         text = (await this.text(el.text, box.w, box.h)).items
       }
     }
-    const d = parsePath(el.path ?? geomPath(el.geom, box.w, box.h, el.adj))
+    // (a custom outline is in the file's own size: grown with the box when it grows to its text)
+    const d = el.path ? (box.h !== el.box.h && el.box.h > 0 ? transformPath(parsePath(el.path), scale(1, box.h / el.box.h)) : parsePath(el.path)) : parsePath(geomPath(el.geom, box.w, box.h, el.adj))
     // the outline flips with the shape, its text does not
     const flip: Matrix = [box.flipH ? -1 : 1, 0, 0, box.flipV ? -1 : 1, box.flipH ? box.w : 0, box.flipV ? box.h : 0]
     const shapeItems: DrawItem[] = []
@@ -355,29 +356,34 @@ class SlideDrawer {
     const colW = cols ? Math.max(0, (bw - l - r - (cols.n - 1) * cols.spc) / cols.n) : Math.max(0, bw - l - r)
     const lay = (scale: number, reduce: number) => layoutParagraphs(this.opts.fonts, t.paras.map((p) => scaled(this.para(p), scale, reduce)), colW, { wrap: t.wrap, onMissing: (f) => this.missing(f) })
     const flow = (out: LaidOut) => (cols ? columns(out, cols.n, colW + cols.spc, room) : { items: out.items, height: out.height })
+    // text fits when its lines are no lower than the box, and (not wrapped) no wider
+    const fits = (o: LaidOut, f: { height: number }) => f.height <= room + 1 && (t.wrap || o.width <= colW + 1)
     let out = await lay(1, 0)
     let laid = flow(out)
-    if (t.autofit === 'norm' && laid.height > room + 1 && room > 0) {
+    if (t.autofit === 'norm' && !fits(out, laid) && room > 0 && colW > 0) {
       // as PowerPoint shrinks text: lines closer first (by up to a fifth), then the text smaller, as little as fits
       for (const reduce of [0.1, 0.2]) {
         out = await lay(1, reduce)
         laid = flow(out)
-        if (laid.height <= room + 1) break
+        if (fits(out, laid)) break
       }
-      if (laid.height > room + 1) {
-        let lo = 0.25
+      if (!fits(out, laid)) {
+        // the largest scale that fits, down to 1/64 (text that does not fit even then is left at it)
+        let lo = 1 / 64
         let hi = 1
         let best: { out: LaidOut; laid: { items: DrawItem[]; height: number } } | null = null
-        for (let k = 0; k < 7; k++) {
-          const mid = (lo + hi) / 2
-          const o = await lay(mid, 0.2)
-          const f = flow(o)
-          if (f.height <= room + 1) (best = { out: o, laid: f }), (lo = mid)
-          else hi = mid
-        }
-        if (!best) {
-          const o = await lay(lo, 0.2)
-          best = { out: o, laid: flow(o) }
+        const floor = await lay(lo, 0.2)
+        const floorLaid = flow(floor)
+        if (!fits(floor, floorLaid)) best = { out: floor, laid: floorLaid }
+        else {
+          best = { out: floor, laid: floorLaid }
+          for (let k = 0; k < 10; k++) {
+            const mid = (lo + hi) / 2
+            const o = await lay(mid, 0.2)
+            const f = flow(o)
+            if (fits(o, f)) (best = { out: o, laid: f }), (lo = mid)
+            else hi = mid
+          }
         }
         out = best.out
         laid = best.laid

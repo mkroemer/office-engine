@@ -181,6 +181,16 @@ describe('slides drawn', () => {
     }
     expect(await fill('t')).toEqual({ y: 100, h: 72 })
     expect(await fill('b')).toEqual({ y: 64, h: 72 })
+    // a custom outline grows with it
+    const custom = await slidePage(slide([{ t: 'shape', box: { x: 0, y: 0, w: 100, h: 36 }, geom: 'custom', path: 'M0 0 L100 0 L100 36 L0 36 Z', fill: { t: 'solid', c: '#ff0000' }, text: body({ autofit: 'shape' }, ...lines) }]), opts)
+    const outline = flat(custom.items).filter((i): i is Path => i.t === 'path')[1]
+    expect(Math.max(...outline.d.map((s) => ('y' in s ? s.y : 0)))).toBeCloseTo(72)
+    // a line that does not wrap shrinks to the box's width (16 characters of 10 px in 100 px)
+    const wide = await texts({ t: 'shape', box: { x: 0, y: 0, w: 100, h: 200 }, geom: 'rect', text: body({ autofit: 'norm', wrap: false }, para('abcdefghijklmnop')) })
+    expect(wide[0].size * 16).toBeLessThanOrEqual(101)
+    // far too much text: shrunk past a quarter as far as it takes
+    const many = await texts({ t: 'shape', box: { x: 0, y: 0, w: 100, h: 50 }, geom: 'rect', text: body({ autofit: 'norm' }, ...Array.from({ length: 20 }, () => para('a', 15))) })
+    expect(many[0].size).toBeLessThan(20 * 0.25)
   })
 
   test('a shadow is drawn under its shape: moved, made transparent, its blur as rings', async () => {
