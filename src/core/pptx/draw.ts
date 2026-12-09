@@ -683,7 +683,7 @@ function rings(items: DrawItem[], c: Rgba, spread: number): DrawItem[] {
     if (it.t === 'path') {
       // (as transparent as the part of the silhouette it grows)
       const k = { ...c, a: c.a * Math.max(it.fill ? alphaOf(it.fill) : 0, it.stroke ? alphaOf(it.stroke.paint) : 0) }
-      out.push({ t: 'path', d: it.d, ...(it.fill ? { fill: { t: 'color', color: k } } : {}), ...(it.rule ? { rule: it.rule } : {}), stroke: { paint: { t: 'color', color: k }, width: (it.stroke?.width ?? 0) + 2 * spread, join: 'round', cap: 'round' } })
+      out.push({ t: 'path', d: it.d, ...(it.fill ? { fill: { t: 'color', color: k } } : {}), ...(it.rule ? { rule: it.rule } : {}), stroke: { paint: { t: 'color', color: k }, width: (it.stroke?.width ?? 0) + 2 * spread, join: 'round', cap: 'round', ...(it.stroke?.dash && !it.fill ? { dash: it.stroke.dash } : {}) } })
     }
     else if (it.t === 'group') {
       const inner = rings(it.items, c, spread)
