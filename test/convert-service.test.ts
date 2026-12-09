@@ -442,6 +442,7 @@ describe('PDF: review', () => {
     expect(await pages({ exportNotesPages: 'true', exportOnlyNotesPages: 'true' })).toBe(5)
     // (only with the first, as LibreOffice reads them)
     expect(await pages({ exportOnlyNotesPages: 'true' })).toBe(5)
+    expect(await pages({ exportOnlyNotesPages: 'maybe' })).toBe(400)
     expect(await pages({ exportNotesPages: 'true', nativePageRanges: '2' })).toBe(2)
     expect(await pages({ to: 'pdf', notes: 'true' }, '/convert')).toBe(10)
     expect(await pages({ to: 'pdf', notes: 'only', slides: '1-2' }, '/convert')).toBe(2)

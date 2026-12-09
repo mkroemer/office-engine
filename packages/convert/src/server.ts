@@ -297,7 +297,12 @@ async function zipResponse(results: Converted[], outName?: string): Promise<Resp
  * with the first, as LibreOffice reads them); /convert's `notes`: true or `only`
  */
 function notesOf(gotenberg: boolean, fields: Map<string, string>): { notes?: true | 'only' } {
-  if (gotenberg) return flag(fields, 'exportNotesPages') ? (flag(fields, 'exportOnlyNotesPages') ? { notes: 'only' } : { notes: true }) : {}
+  if (gotenberg) {
+    // (both read, so a value that is no boolean is refused whichever is given)
+    const pages = flag(fields, 'exportNotesPages')
+    const only = flag(fields, 'exportOnlyNotesPages')
+    return pages ? (only ? { notes: 'only' } : { notes: true }) : {}
+  }
   const v = fields.get('notes')?.trim()
   if (!v) return {}
   if (/^only$/i.test(v)) return { notes: 'only' }
