@@ -33,8 +33,11 @@ let shared: Shared | null = null
 let server: ViteDevServer | null = null
 const open = new Set<BrowserContext>()
 
-/** Starts the fixture server and the browser for the current test file. */
-export function useBrowser() {
+/**
+ * Starts the fixture server and the browser for the current test file. `args`: Chromium's command line flags for this
+ * file only.
+ */
+export function useBrowser(opts: { args?: string[] } = {}) {
   // per file: the setting does not carry over to the files that run next
   setDefaultTimeout(90_000)
   beforeAll(async () => {
@@ -42,7 +45,7 @@ export function useBrowser() {
     await server.listen()
     // PLAYWRIGHT_CHANNEL=chrome / msedge: an installed browser instead of Playwright's own Chromium
     const engine = process.env.E2E_BROWSER === 'firefox' ? firefox : process.env.E2E_BROWSER === 'webkit' ? webkit : chromium
-    const browser = await engine.launch({ channel: (engine === chromium && process.env.PLAYWRIGHT_CHANNEL) || undefined })
+    const browser = await engine.launch({ channel: (engine === chromium && process.env.PLAYWRIGHT_CHANNEL) || undefined, ...(engine === chromium && opts.args ? { args: opts.args } : {}) })
     shared = { base: server.resolvedUrls!.local[0], browser }
   })
   afterEach(async () => {

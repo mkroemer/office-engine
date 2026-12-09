@@ -9,7 +9,9 @@ import { Engine } from '../src/core/worker/engine'
 import { testFont } from '../test/font-builder'
 import { SAMPLES, useBrowser, viewer, type Viewer } from './harness'
 
-useBrowser()
+// glyphs at their own widths: headless Chromium on Linux hints fonts fully and so sets each glyph on a whole pixel, an
+// error that adds up along a line; without hinting it places them as on macOS, as the PDF does
+useBrowser({ args: ['--font-render-hinting=none'] })
 
 /** one font for every text: printable ASCII 0.45 em wide (no text overflows its box, so none is shrunk to fit), the space 0.25 (the sample's theme names Calibri) */
 const FONT = testFont({ family: 'Box Sans', advance: 450, space: 250 })
