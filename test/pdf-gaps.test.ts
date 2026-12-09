@@ -266,7 +266,7 @@ describe('slides drawn', () => {
     }
     const png = async (w: number, h: number, raw: Uint8Array) => {
       const { crc32 } = await import('../src/core/zipwrite')
-      const z = new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new CompressionStream('deflate') as unknown as TransformStream<Uint8Array, Uint8Array>)).arrayBuffer())
+      const z = new Uint8Array(await new Response(new Blob([raw as Uint8Array<ArrayBuffer>]).stream().pipeThrough(new CompressionStream('deflate') as unknown as TransformStream<Uint8Array, Uint8Array>)).arrayBuffer())
       const chunk = (t: string, d: Uint8Array) => {
         const o = new Uint8Array(12 + d.length)
         const v = new DataView(o.buffer)

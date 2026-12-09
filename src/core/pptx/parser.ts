@@ -828,7 +828,8 @@ class SlideRenderer {
   /** the slide a link goes to: one named by its relationship, or the first, last, next or previous */
   private jumpOf(action: string | undefined, rel: { target: string; external?: boolean } | undefined): number | undefined {
     const slides = this.pres.meta.slides
-    if (action?.startsWith('ppaction://hlinksldjump')) {
+    // (a slide of the package named by its relationship, also without PowerPoint's action, as converters write it)
+    if (action?.startsWith('ppaction://hlinksldjump') || (rel && !rel.external && !action)) {
       if (!rel || rel.external) return undefined
       const i = slides.findIndex((s) => s.path === rel.target)
       return i >= 0 ? i : undefined
