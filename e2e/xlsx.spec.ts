@@ -1252,6 +1252,14 @@ describe('xlsx numbers typed in a locale (#17)', () => {
     await v.page.waitForTimeout(300)
   }
   const stylesXml = async (v: Viewer) => (await unzip(new Blob([(await v.save()).bytes]))).text('xl/styles.xml')
+  /** the box shows a size typed once the worker has set it: until then the size the cell had (a fixed wait read that) */
+  const sizeShows = async (v: Viewer, text: string) => {
+    await v.page
+      .waitForFunction((t) => (document.querySelector('input[aria-label="Font size"]') as HTMLInputElement | null)?.value === t, text, { timeout: 10_000 })
+      // (not in time: the comparison below says what is there)
+      .catch(() => {})
+    expect(await sizeBox(v).inputValue()).toBe(text)
+  }
 
   test('de-DE: 1,5 and 1.234,5 are numbers, 1.5 is text; the formula bar shows 1,5 and an edit of it stays 1.5', async () => {
     const v = await openIn('de-DE')
@@ -1302,7 +1310,7 @@ describe('xlsx numbers typed in a locale (#17)', () => {
     await typeSize(de, '12.5')
     expect(await sizeBox(de).inputValue()).toBe(was)
     await typeSize(de, '12,5')
-    expect(await sizeBox(de).inputValue()).toBe('12,5')
+    await sizeShows(de, '12,5')
     expect(await stylesXml(de)).toContain('<sz val="12.5"/>')
     expect(de.errors).toEqual([])
 
@@ -1316,10 +1324,10 @@ describe('xlsx numbers typed in a locale (#17)', () => {
     expect(await stylesXml(none)).not.toContain('<sz val="12.5"/>')
     // without a locale the size box alone reads a decimal comma (#17): a size has no grouping
     await typeSize(none, '12,5')
-    expect(await sizeBox(none).inputValue()).toBe('12.5')
+    await sizeShows(none, '12.5')
     expect(await stylesXml(none)).toContain('<sz val="12.5"/>')
     await typeSize(none, '14.5')
-    expect(await sizeBox(none).inputValue()).toBe('14.5')
+    await sizeShows(none, '14.5')
     expect(await stylesXml(none)).toContain('<sz val="14.5"/>')
     expect(none.errors).toEqual([])
   })
