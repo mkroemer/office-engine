@@ -492,8 +492,13 @@ export class RichInput {
   private attachedRoot: HTMLElement | null = null
   private commandSelection: Sel | null = null
   formatting = false
-  /** select all: the model selection covers every paragraph, the DOM one only what is rendered */
-  private override: { model: Sel; dom: Sel } | null = null
+  /** select all: the model selection covers every paragraph, the DOM one only what is rendered (`acts`: when it was made) */
+  private override: { model: Sel; dom: Sel; acts: number } | null = null
+  /** keys and presses in the text so far: what the reader does to the selection comes with one */
+  private acts = 0
+  private onAct = () => {
+    this.acts++
+  }
   /**
    * The caret an edit asked for, until the DOM shows it: the next key press can come before the view is rebuilt, and
    * the DOM caret is then still where the edit was made (typing without a pause across a paragraph break).
@@ -523,6 +528,7 @@ export class RichInput {
     root.addEventListener('compositionend', this.onCompEnd)
     root.addEventListener('keydown', this.onKeyDown)
     root.addEventListener('mousedown', this.onMouseDown)
+    root.addEventListener('pointerdown', this.onAct)
     root.addEventListener('focus', this.onFocus)
     root.addEventListener('copy', this.onCopy)
     root.addEventListener('cut', this.onCopy)
@@ -543,6 +549,7 @@ export class RichInput {
     r.removeEventListener('compositionend', this.onCompEnd)
     r.removeEventListener('keydown', this.onKeyDown)
     r.removeEventListener('mousedown', this.onMouseDown)
+    r.removeEventListener('pointerdown', this.onAct)
     r.removeEventListener('focus', this.onFocus)
     r.removeEventListener('copy', this.onCopy)
     r.removeEventListener('cut', this.onCopy)
@@ -673,7 +680,7 @@ export class RichInput {
     // (the first and last elements may be parts of paragraphs split across pages: what they show)
     const dom: Sel = first && last ? { a: { pa: first.dataset.pa!, o: partOf(first)[0] }, f: { pa: last.dataset.pa!, o: Math.min(partOf(last)[1], plen(this.host.para(last.dataset.pa!)!.runs)) } } : all
     this.restore(dom)
-    this.override = { model: all, dom: this.readSel() ?? dom }
+    this.override = { model: all, dom: this.readSel() ?? dom, acts: this.acts }
     this.host.onSelection?.(all)
     return true
   }
@@ -851,6 +858,7 @@ export class RichInput {
   }
 
   private onKeyDown = (e: KeyboardEvent) => {
+    this.acts++
     if (e.isComposing || this.composing) return
     const mod = e.metaKey || e.ctrlKey
     const k = e.key.toLowerCase()
@@ -941,6 +949,7 @@ export class RichInput {
   private pressed = -1e9
 
   private onMouseDown = () => {
+    this.acts++
     this.expected = null
     this.pressed = performance.now()
   }
@@ -973,6 +982,13 @@ export class RichInput {
       if (ov && ((control && !!this.formatTarget) || (dom ? sameSel(dom, ov.dom) : this.root === active))) {
         this.formatTarget = ov.model
         this.host.onSelection?.(ov.model)
+        return
+      }
+      // nor to pages drawn again while it is held (the layout going on after a long paste): the DOM range, its nodes
+      // replaced, is left collapsed somewhere in the text. With no key and no press since the select-all that is not
+      // the reader's doing: it is drawn again over the pages shown. (Else a format right after it went to that caret.)
+      if (ov && dom && collapsed(dom) && this.acts === ov.acts && this.root === active) {
+        this.selectAll()
         return
       }
       this.override = null
