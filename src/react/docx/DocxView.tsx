@@ -1012,20 +1012,36 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
   const jumped = curPage && jumpBi >= curPage.start && jumpBi < curPage.end ? jumpBi : -1
   const atBlock = Math.max(topBlock, caretBi, jumped)
   const activeHeading = headings.reduce((acc, h, i) => (h.bi <= atBlock ? i : acc), -1)
-  const gotoBlock = (bi: number) => {
+  // A block past what is laid out yet (a long document still being measured, a slow machine) is gone to once its page is
+  // there, unless something else has happened meanwhile (`dropJump`, a newer jump): the click was not lost.
+  const waiting = useRef<{ bi: number; id: number; from: ReturnType<typeof jumpFrom> } | null>(null)
+  // (the caret goes to the start of the block: only which block it is matters)
+  const gotoBlock = (bi: number, from = jumpFrom(stampOf(st.blocks[bi], false))) => {
     const sc = scrollRef.current
     const pi = pagesOf(pages, bi)[0]
-    if (!sc || pi < 0) return
+    waiting.current = null
+    if (!sc || !st.blocks[bi]) return
+    if (pi < 0) {
+      const id = jump.current.id + 1
+      jump.current = { id, at: performance.now() }
+      waiting.current = { bi, id, from }
+      return
+    }
     setJumpBi(bi)
     scrollToY(tops[pi] - 16)
-    // (the caret goes to the start of the block: only which block it is matters)
-    const from = jumpFrom(stampOf(st.blocks[bi], false))
     afterScroll(() => {
       const el = pagesRef.current?.querySelector(`[data-pa="${bi}"]`)
       if (el) scrollByY(el.getBoundingClientRect().top - sc.getBoundingClientRect().top - 24)
       if (jumpLands(from, stampOf(st.blocks[bi], false))) editor.input.restore({ a: { pa: String(bi), o: 0 }, f: { pa: String(bi), o: 0 } })
     })
   }
+  useEffect(() => {
+    const w = waiting.current
+    if (!w) return
+    if (w.id !== jump.current.id) waiting.current = null
+    else if (pagesOf(pages, w.bi)[0] >= 0) gotoBlock(w.bi, w.from)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pages])
 
   // ---- controller: zoom, page, headings, undo ----
   const { ctl, headless } = viewer
