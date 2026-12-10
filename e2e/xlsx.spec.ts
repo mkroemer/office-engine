@@ -55,6 +55,47 @@ describe('xlsx editing', () => {
     expect(v.errors).toEqual([])
   })
 
+  test('F2, then keys typed before the worker has said what the cell holds: they go after its value, not in its place', async () => {
+    type Held = { hold: boolean; held: (() => void)[] }
+    const v = await viewer({ editable: true, onSave: true }, { wait: false })
+    await v.page.waitForFunction(() => !!window.__setProps)
+    await v.page.evaluate(() =>
+      window.__setProps({
+        src: 'samples/sample.xlsx',
+        onLoad: (client) => {
+          const w = window as unknown as { __cell: Held }
+          w.__cell = { hold: false, held: [] }
+          const call = client.call.bind(client)
+          client.call = async (method, ...args) => {
+            const result = await call(method, ...args)
+            if (method === 'xlsx.cell' && w.__cell.hold) await new Promise<void>((ok) => w.__cell.held.push(ok))
+            return result
+          }
+        },
+      }),
+    )
+    await v.page.locator('.de-ebar').waitFor()
+    await v.typeCell('J10', 'keep')
+    // what the cell holds is asked of the worker as it is selected, and again by F2: both answers are held
+    await v.page.evaluate(() => { (window as unknown as { __cell: Held }).__cell.hold = true })
+    await v.clickCell('J10')
+    await v.page.keyboard.press('F2')
+    await v.page.keyboard.type('abc')
+    const editor = v.page.locator('textarea.de-cell-edit')
+    expect(await editor.count()).toBe(0)
+    expect(await v.shown('J10')).toBe('keep')
+    await v.page.evaluate(() => {
+      const c = (window as unknown as { __cell: Held }).__cell
+      c.hold = false
+      for (const ok of c.held.splice(0)) ok()
+    })
+    await v.page.waitForFunction(() => (document.querySelector('textarea.de-cell-edit') as HTMLTextAreaElement | null)?.value === 'keepabc', null, { timeout: 10_000 })
+    await v.page.keyboard.type('d')
+    await v.page.keyboard.press('Enter')
+    await v.waitShown('J10', 'keepabcd')
+    expect(v.errors).toEqual([])
+  })
+
   test('Escape discards the edit: a new value, a changed value, and a formula', async () => {
     const v = await open()
     await v.typeCell('J10', 'keep')
@@ -1225,6 +1266,8 @@ describe('xlsx numbers typed in a locale (#17)', () => {
     await v.clickCell('J10')
     await v.page.keyboard.press('F2')
     await v.page.keyboard.type('0')
+    // (the edit opens once the worker has said what the cell holds: an Enter before that goes to the grid)
+    await v.page.waitForFunction(() => (document.querySelector('textarea.de-cell-edit') as HTMLTextAreaElement | null)?.value === '1,50', null, { timeout: 10_000 })
     await v.page.keyboard.press('Enter')
     await v.page.waitForTimeout(200)
     expect(await v.formula('J10')).toBe('1,5')

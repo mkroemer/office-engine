@@ -1567,6 +1567,9 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
     return d.type === 'number' && locale && d.value !== '' && Number.isFinite(Number(d.value)) ? numberText(Number(d.value), locale) : d.value
   }
 
+  // F2 on a cell whose value is still being asked of the worker: what is typed meanwhile goes after that value once it
+  // is there, as it would a moment later, instead of starting an edit that replaces it (a busy worker, quick fingers)
+  const opening = useRef<{ typed: string } | null>(null)
   const startEdit = async (initial?: string, bar = false) => {
     // (a sheet still being read cannot be typed in yet: said, where the keys would otherwise go nowhere without a word)
     if (editable && !s.done && !edit) setToast(str.xlsx.sheetLoading)
@@ -1575,10 +1578,23 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
     const begin = (value: string, initialText: string, mode: EditState['mode']) =>
       setEdit({ sheet, r: ar, c: ac, value, initial: initialText, bar, mode, caret: value.length, caretEnd: value.length, sync: bar ? 0 : 1 })
     // typing replaces the content: no need to know the current value
-    if (initial !== undefined) return begin(initial, '\u0000', 'enter')
-    const d = detailState && detailState.r === ar && detailState.c === ac ? detailState.d : await client.call('xlsx.cell', sheet, ar, ac).catch(() => undefined)
+    if (initial !== undefined) {
+      opening.current = null
+      return begin(initial, '\u0000', 'enter')
+    }
+    let d = detailState && detailState.r === ar && detailState.c === ac ? detailState.d : undefined
+    let typed = ''
+    if (!detailState || detailState.r !== ar || detailState.c !== ac) {
+      const wait = { typed: '' }
+      opening.current = wait
+      d = await client.call('xlsx.cell', sheet, ar, ac).catch(() => undefined)
+      // (another edit begun meanwhile comes first)
+      if (opening.current !== wait) return
+      opening.current = null
+      typed = wait.typed
+    }
     const current = shown(d, ar, ac)
-    begin(current, current, 'edit')
+    begin(current + typed, current, 'edit')
   }
 
   /** what was typed, written; a value the cell's list does not take is back in its cell, to be put right (Escape lets it go) */
@@ -1661,8 +1677,18 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
       setToast(str.xlsx.sheetLoading)
     }
     if (!v || !editable || !s.done) return
+    if (opening.current) {
+      opening.current.typed += v
+      el.value = ''
+      return
+    }
     scrollIntoView(act.r, act.c)
-    setEdit({ sheet, r: act.r, c: act.c, value: v, initial: '\u0000', bar: false, mode: 'enter', caret: el.selectionStart ?? v.length, caretEnd: el.selectionEnd ?? v.length, sync: 0 })
+    // (an edit begun by F2 that is not drawn yet: the text goes at its caret)
+    setEdit((p) =>
+      p
+        ? { ...p, value: p.value.slice(0, p.caret) + v + p.value.slice(p.caretEnd), caret: p.caret + v.length, caretEnd: p.caret + v.length, sync: p.sync + 1 }
+        : { sheet, r: act.r, c: act.c, value: v, initial: '\u0000', bar: false, mode: 'enter', caret: el.selectionStart ?? v.length, caretEnd: el.selectionEnd ?? v.length, sync: 0 },
+    )
   }
 
   /** F4: the reference at the caret goes relative → $A$1 → A$1 → $A1 → relative, both ends of a range alike */
