@@ -15,6 +15,12 @@ import { Engine } from '../src/core/worker/engine'
 
 export const SAMPLES = `${import.meta.dir}/../playground/public/samples`
 
+/**
+ * E2E_CPU=4: Chromium runs the page four times slower (CPU throttling), as a busy CI runner may: a look for tests that
+ * read the page after a fixed wait, or once while it is being drawn again.
+ */
+const SLOW = process.env.E2E_BROWSER ? 0 : Number(process.env.E2E_CPU) || 0
+
 /** the last harness failure, in full: a terminal may trim bun's failure block */
 export const FAILURE_LOG = join(tmpdir(), 'docs-engine-e2e-last-failure.log')
 const dumped = new WeakSet<Error>()
@@ -33,17 +39,20 @@ let shared: Shared | null = null
 let server: ViteDevServer | null = null
 const open = new Set<BrowserContext>()
 
+function launch() {
+  // PLAYWRIGHT_CHANNEL=chrome / msedge: an installed browser instead of Playwright's own Chromium
+  const engine = process.env.E2E_BROWSER === 'firefox' ? firefox : process.env.E2E_BROWSER === 'webkit' ? webkit : chromium
+  return engine.launch({ channel: (engine === chromium && process.env.PLAYWRIGHT_CHANNEL) || undefined })
+}
+
 /** Starts the fixture server and the browser for the current test file. */
 export function useBrowser() {
-  // per file: the setting does not carry over to the files that run next
-  setDefaultTimeout(90_000)
+  // per file: the setting does not carry over to the files that run next. A page made slower (E2E_CPU) has more time.
+  setDefaultTimeout(90_000 * Math.max(1, SLOW))
   beforeAll(async () => {
     server = await createServer({ configFile: 'vite.e2e.config.ts', server: { port: 0, strictPort: false } })
     await server.listen()
-    // PLAYWRIGHT_CHANNEL=chrome / msedge: an installed browser instead of Playwright's own Chromium
-    const engine = process.env.E2E_BROWSER === 'firefox' ? firefox : process.env.E2E_BROWSER === 'webkit' ? webkit : chromium
-    const browser = await engine.launch({ channel: (engine === chromium && process.env.PLAYWRIGHT_CHANNEL) || undefined })
-    shared = { base: server.resolvedUrls!.local[0], browser }
+    shared = { base: server.resolvedUrls!.local[0], browser: await launch() }
   })
   afterEach(async () => {
     for (const c of open) await c.close().catch(() => {})
@@ -62,9 +71,13 @@ export type Params = Record<string, string | number | boolean>
 /** Opens the fixture with DocViewer props from `params` and waits for the document; `setup` runs before the page loads (routes, init scripts). */
 export async function viewer(params: Params, opts: { wait?: boolean; page?: string; viewport?: { width: number; height: number }; locale?: string; setup?: (v: Viewer) => Promise<unknown> } = {}) {
   if (!shared) throw new Error('useBrowser() missing')
+  // a test past its time has its processes killed by bun, the browser of the file with them: the next test, or the same
+  // one run again (--retry), starts another instead of failing at once
+  if (!shared.browser.isConnected()) shared.browser = await launch()
   const ctx = await shared.browser.newContext({ viewport: opts.viewport ?? { width: 1600, height: 1000 }, acceptDownloads: true, locale: opts.locale })
   open.add(ctx)
   const page = await ctx.newPage()
+  if (SLOW > 1) await (await ctx.newCDPSession(page)).send('Emulation.setCPUThrottlingRate', { rate: SLOW })
   const v = new Viewer(page, ctx)
   await opts.setup?.(v)
   // a missing sample is served as the fixture's index.html and fails later as "not a ZIP": say so (tests of a bad file pass wait: false)
