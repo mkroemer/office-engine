@@ -242,9 +242,16 @@ export class Viewer {
   async cellPoint(ref: string) {
     const [, col, row] = /^([A-Z]+)(\d+)$/.exec(ref)!
     const head = async (sel: string, text: string) => {
-      const b = await this.page.locator(sel).filter({ hasText: new RegExp(`^${text}$`) }).first().boundingBox()
-      if (!b) throw new Error(`header ${text} not visible`)
-      return b
+      const at = this.page.locator(sel).filter({ hasText: new RegExp(`^${text}$`) }).first()
+      // another sheet shown replaces the grid: a header found in the old one has no box once that one is gone, so it
+      // is looked for again, in the new one
+      for (const until = Date.now() + 5000; ; ) {
+        const b = await at.boundingBox()
+        if (b) return b
+        const left = until - Date.now()
+        if (left <= 0) throw new Error(`header ${text} not visible`)
+        await at.waitFor({ state: 'visible', timeout: left }).catch(() => {})
+      }
     }
     const c = await head('.de-head-c', col)
     const r = await head('.de-head-r', row)
