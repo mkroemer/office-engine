@@ -1573,6 +1573,8 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
   const opening = useRef<{ typed: string; sheet: number; r: number; c: number } | null>(null)
   const here = useRef({ sheet, r: act.r, c: act.c })
   here.current = { sheet, r: act.r, c: act.c }
+  // (another cell, or another sheet: this grid is then gone, and what it asked comes back to nothing)
+  useLayoutEffect(() => () => void (opening.current = null), [act.r, act.c])
   /** the edit F2 is opening, when it is still for the cell the reader is in */
   const pendingEdit = () => {
     const w = opening.current
@@ -1593,10 +1595,12 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
       return begin(initial, '\u0000', 'enter')
     }
     let d = detailState && detailState.r === ar && detailState.c === ac ? detailState.d : undefined
-    let typed = ''
+    // (asked again for the same cell, F2 twice or the formula bar after it: what was typed so far goes on to this one,
+    // and the first is not called back)
+    let typed = pendingEdit()?.typed ?? ''
+    opening.current = null
     if (!detailState || detailState.r !== ar || detailState.c !== ac) {
-      // (asked again for the same cell, F2 twice or the formula bar after it: what was typed so far goes on to this one)
-      const wait = { typed: pendingEdit()?.typed ?? '', sheet, r: ar, c: ac }
+      const wait = { typed, sheet, r: ar, c: ac }
       opening.current = wait
       d = await client.call('xlsx.cell', sheet, ar, ac).catch(() => undefined)
       // (another edit begun meanwhile comes first; the reader gone elsewhere or out by Escape is not called back)
@@ -1689,7 +1693,8 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
     }
     if (!v || !editable || !s.done) return
     const wait = pendingEdit()
-    // (text being composed is not taken out of the field under the IME: the edit starts with it, as without F2)
+    // (text being composed is not taken out of the field under the IME: the edit starts with it, as without F2, and
+    // the keys kept so far are let go with the edit that was being opened)
     if (wait && composing) opening.current = null
     else if (wait) {
       wait.typed += v
@@ -2138,6 +2143,8 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
   }
 
   const onKeyDown = (e: React.KeyboardEvent) => {
+    // (an edit F2 asked for and the worker has not answered yet is let go, whatever else Escape closes)
+    if (e.key === 'Escape') opening.current = null
     if (edit) return
     const mod = e.metaKey || e.ctrlKey
     const k = e.key.toLowerCase()
@@ -2235,8 +2242,6 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
       return
     }
     if (e.key === 'Escape' && linkCard) setLinkOff(true)
-    // (an edit F2 asked for and the worker has not answered yet is let go)
-    if (e.key === 'Escape') opening.current = null
     const pageRows = Math.max(1, Math.floor(mainH / rowAxis.def) - 1)
     const moves: Record<string, [number, number]> = {
       ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1],
