@@ -63,6 +63,8 @@ describe('collab docx', () => {
       const a = await open(hub, 'Ann', () => Math.floor(rand() * 6))
       const b = await open(hub, 'Bob', () => Math.floor(rand() * 6))
       await settle([a.collab, b.collab])
+      // the steps taken, said when the copies differ: the interleaving comes from the timers and is not replayed
+      const steps: string[] = []
       for (let i = 0; i < 120; i++) {
         const who = rand() < 0.5 ? a : b
         const paras = editable(who.st)
@@ -72,6 +74,7 @@ describe('collab docx', () => {
         const n = plen(p.runs as RRun[])
         const o = Math.floor(rand() * (n + 1))
         const x = rand()
+        steps.push(`${i} ${who === a ? 'Ann' : 'Bob'} x=${x.toFixed(3)} ${p.pid}@${o}/${n} block ${bi}`)
         const at = (o: number) => ({ a: { pa, o }, f: { pa, o } })
         if (x < 0.45) opInsert(who.editor, at(o), who === a ? 'a' + i : 'B' + i)
         else if (x < 0.6 && n > 0) opDelete(who.editor, { a: { pa, o: Math.max(0, o - 2) }, f: { pa, o } })
@@ -99,6 +102,12 @@ describe('collab docx', () => {
       const ta = text(a.st.blocks).map((x) => x.replace(/\|[^|]*\|/, '||'))
       const tb = text(b.st.blocks).map((x) => x.replace(/\|[^|]*\|/, '||'))
       expect(ta.join('\n')).toMatch(/[aB]\d+/)
+      if (ta.join('\n') !== tb.join('\n')) {
+        console.log(`seed ${start}: the copies differ. The last steps (x: insert < 0.45 < delete < 0.6 < Enter < 0.7 < join < 0.77 < bold < 0.85 < link < 0.87 < table < 0.89 < cell < 0.92 < undo < 0.96 < redo):`)
+        console.log(steps.slice(-40).join('\n'))
+        console.log("the room's last batches:")
+        for (const bt of hub.rooms.get('d')!.log.slice(-16)) console.log(JSON.stringify(bt).slice(0, 800))
+      }
       expect(ta).toEqual(tb)
 
       // the saved files hold the same text
