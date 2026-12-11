@@ -67,7 +67,7 @@ interface Home {
  */
 type Step =
   | { t: 'paras'; before: Paragraph[]; next: Paragraph[]; prev?: { pid: number; k: number }; after?: { pid: number; k: number }; home?: Home }
-  | { t: 'blocks'; before: Block[]; next: Block[]; prev: BKey | null }
+  | { t: 'blocks'; before: Block[]; next: Block[]; prev: BKey | null; at: number }
 /** the steps of an op, undone in reverse order */
 type Undo = Step[] | null
 
@@ -517,7 +517,7 @@ export class DocxCollab implements Adapter<DocxOp> {
     const prev = c.bi > 0 ? bkey(this.st.blocks[c.bi - 1]) : null
     this.push(
       { t: 'blocks', before: c.before.map(bkey).filter((k): k is BKey => !!k), prev, next: c.next.map((b) => this.tag(b)) },
-      [{ t: 'blocks', before: c.before, next: c.next, prev }],
+      [{ t: 'blocks', before: c.before, next: c.next, prev, at: c.bi }],
     )
   }
 
@@ -712,7 +712,7 @@ export class DocxCollab implements Adapter<DocxOp> {
       // table between its blocks, the collaborator's undo of it then did nothing, their redo does the same)
       next = notElsewhere(this.st.blocks, bi, count, next)
       ed.replaceBlocks(bi, count, next, null, false)
-      return [{ t: 'blocks', before, next, prev: bi > 0 ? bkey(this.st.blocks[bi - 1]) : null }]
+      return [{ t: 'blocks', before, next, prev: bi > 0 ? bkey(this.st.blocks[bi - 1]) : null, at: bi }]
     }
     return null
   }
@@ -755,7 +755,10 @@ export class DocxCollab implements Adapter<DocxOp> {
       return
     }
     const k = u.next.length ? bkey(u.next[0]) : null
-    const bi = k ? this.topIndex(k) : u.prev ? this.topIndex(u.prev) + 1 : 0
+    const prev = !k && u.prev ? this.topIndex(u.prev) : -1
+    // (nothing with an id to find the place by, a section break before it or what was put there filtered away: where
+    // the step was made, the steps after it being undone already)
+    const bi = k ? this.topIndex(k) : prev >= 0 ? prev + 1 : u.at
     if (bi < 0) return
     const cur = new Map(this.st.blocks.slice(bi, bi + u.next.length).flatMap((b) => (b.t === 'p' && b.pid !== undefined ? [[b.pid, b] as const] : [])))
     ed.replaceBlocks(bi, u.next.length, u.before.map((b) => (b.t === 'p' && b.pid !== undefined && cur.has(b.pid) ? cur.get(b.pid)! : b)), null, false)

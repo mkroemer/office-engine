@@ -833,6 +833,25 @@ export class DocxEditor implements RichHost<Paragraph> {
   }
 
   /**
+   * where the blocks of `list` stand now: the block they start at and how many of them follow in a row (`runOf`).
+   * A paragraph cut in parts by page breaks has its id on every part: the part the others follow is the one. Nothing:
+   * the first of them is gone (a collaborator removed it). `empty`: where an empty list stood.
+   */
+  private placeOf(list: Block[], empty: number): { bi: number; n: number } | undefined {
+    const first = list[0]
+    if (!first) return { bi: empty, n: 0 }
+    let best: { bi: number; n: number } | undefined
+    this.st.blocks.forEach((x, i) => {
+      if (x !== first && !sameBlock(first, x)) return
+      const n = this.runOf(list, i)
+      // (as many after one part as after another: the part itself, when it is still the block the list has)
+      if (!best || n > best.n || (n === best.n && x === first)) best = { bi: i, n }
+    })
+    // (a block without an id that is no longer the same object: where it was)
+    return best ?? (first.t === 'p' || first.t === 'tbl' ? undefined : { bi: empty, n: this.runOf(list, empty) })
+  }
+
+  /**
    * how many blocks from `bi` on are blocks of `list`: as many as it holds, unless a collaborator's edit took some away
    * or put others between them (those stay)
    */
@@ -850,12 +869,14 @@ export class DocxEditor implements RichHost<Paragraph> {
   }
 
   /**
-   * table undo / redo: paragraphs still in place keep their current text (edited since, maybe by collaborators), and a
-   * block the document holds elsewhere is not put in again
+   * table undo / redo, `list` taking the place of the blocks of `from`: a paragraph still in place that was edited since
+   * (maybe by a collaborator) keeps its current text; one that is as the entry left it becomes what `list` has (a
+   * paragraph a pasted table split in two is whole again); a block the document holds elsewhere is not put in again
    */
-  private keepCurrent(list: Block[], bi: number, count: number): Block[] {
+  private keepCurrent(list: Block[], from: Block[], bi: number, count: number): Block[] {
     const cur = new Map(this.st.blocks.slice(bi, bi + count).flatMap((b) => (b.t === 'p' && b.pid !== undefined ? [[b.pid, b] as const] : [])))
-    return notElsewhere(this.st.blocks, bi, count, list.map((b) => (b.t === 'p' && b.pid !== undefined && cur.has(b.pid) ? cur.get(b.pid)! : b)))
+    const kept = list.map((b) => (b.t === 'p' && b.pid !== undefined && cur.has(b.pid) && !from.includes(cur.get(b.pid)!) ? cur.get(b.pid)! : b))
+    return notElsewhere(this.st.blocks, bi, count, kept)
   }
 
   /** counts the edits of paragraphs, here and by collaborators, to tell which came first */
@@ -920,11 +941,10 @@ export class DocxEditor implements RichHost<Paragraph> {
     if (e.page) this.repage(e.page.undo)
     if (e.hf) this.rehf(e.hf.undo)
     if (e.blocks) {
-      const bi = this.whereNow(e.blocks.after, String(e.blocks.bi))
+      const at = this.placeOf(e.blocks.after, e.blocks.bi)
       // the blocks were removed by a collaborator: nothing left to undo
-      if (bi === undefined) return
-      const n = this.runOf(e.blocks.after, Number(bi))
-      this.replaceBlocks(Number(bi), n, this.keepCurrent(e.blocks.before, Number(bi), n), e.selBefore, false)
+      if (!at) return
+      this.replaceBlocks(at.bi, at.n, this.keepCurrent(e.blocks.before, e.blocks.after, at.bi, at.n), e.selBefore, false)
       this.future.push(e)
       return
     }
@@ -963,10 +983,9 @@ export class DocxEditor implements RichHost<Paragraph> {
     if (e.page) this.repage(e.page.redo)
     if (e.hf) this.rehf(e.hf.redo)
     if (e.blocks) {
-      const bi = this.whereNow(e.blocks.before, String(e.blocks.bi))
-      if (bi === undefined) return
-      const n = this.runOf(e.blocks.before, Number(bi))
-      this.replaceBlocks(Number(bi), n, this.keepCurrent(e.blocks.after, Number(bi), n), e.selAfter, false)
+      const at = this.placeOf(e.blocks.before, e.blocks.bi)
+      if (!at) return
+      this.replaceBlocks(at.bi, at.n, this.keepCurrent(e.blocks.after, e.blocks.before, at.bi, at.n), e.selAfter, false)
       this.history.push(e)
       return
     }
@@ -1247,8 +1266,9 @@ export class DocxEditor implements RichHost<Paragraph> {
     } else if (!anchorP && (added.length || removed.length)) {
       // no paragraph of the range stays (a table and the empty paragraph after it, taken away or brought back by a
       // collaborator's edit or the undo of it): those going are taken out on their own, those coming are written after
-      // the paragraph before the range (the tables of the range, written next, go right after that paragraph, in front
-      // of them), else before the one after it
+      // the paragraph before the range, else before the one after it. The tables of the range that are new to the file
+      // are written next and go right after that paragraph, in front of them. (As everywhere a table is written: one
+      // that stays between that paragraph and the range is not stepped over, the file has the new blocks before it.)
       if (removed.length) this.sendParas(removed[0].pid!, [], removed.slice(1).map((p) => p.pid!))
       if (added.length) {
         const near = (from: number, step: number) => {
