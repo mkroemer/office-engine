@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { ViewerController, ViewerState } from '../src'
-import { docxBlocks, docxParas, paraText, runsOf, fromB64, useBrowser, viewer, xlsxSheet, type Viewer } from './harness'
+import { docxBlocks, docxParas, paraText, runsOf, fromB64, testTime, useBrowser, viewer, xlsxSheet, type Viewer } from './harness'
 
 useBrowser()
 
@@ -107,7 +107,8 @@ describe('controller and headless mode', () => {
       await v.page.waitForFunction(() => !!window.__setProps)
       await v.page.evaluate(() => window.__setProps({ src: 'samples/slow-old.docx' }))
       await v.page.waitForFunction(() => window.__ctl.snapshot().loading)
-      for (let i = 0; !oldRequest && i < 50; i++) await v.page.waitForTimeout(10)
+      // (asked for some time after the loading begins: half a second was too short on a slow machine)
+      for (const until = Date.now() + 15_000; !oldRequest && Date.now() < until; ) await v.page.waitForTimeout(20)
       expect(oldRequest).toBeDefined()
       await v.page.evaluate((kind) => window.__overlap(1, { src: `samples/sample.${kind}` }), kind)
       await v.waitEvent('load')
@@ -309,6 +310,7 @@ describe('controller and headless mode', () => {
     expect(v.errors).toEqual([])
   })
 
+  // (150 lines typed, a key at a time: half a minute here, more than the usual 90 s on a busy machine)
   test('docx: select all, then a host control: formatting reaches the whole document, not only the pages shown', async () => {
     const v = await viewer({ controller: true, src: 'samples/sample.docx', headless: true, editable: true, onSave: true, hostControls: true })
     const { page } = v
@@ -339,7 +341,7 @@ describe('controller and headless mode', () => {
     const notBold = paras.filter((p) => !runsOf(p).every((r) => r.s.b)).map((p) => JSON.stringify(runsOf(p).map((r) => [r.text, r.s.b ?? null])))
     expect(notBold).toEqual([])
     expect(v.errors).toEqual([])
-  })
+  }, testTime(240_000))
 
   test("xlsx: the active cell's format through the controller", async () => {
     const v = await viewer({ controller: true, src: 'samples/sample.xlsx', editable: true, onSave: true, headless: true })
