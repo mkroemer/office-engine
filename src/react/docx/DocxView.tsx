@@ -1014,7 +1014,7 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
   const activeHeading = headings.reduce((acc, h, i) => (h.bi <= atBlock ? i : acc), -1)
   // A block past what is laid out yet (a long document still being measured, a slow machine) is gone to once its page is
   // there, unless something else has happened meanwhile (`dropJump`, a newer jump): the click was not lost.
-  const waiting = useRef<{ bi: number; id: number; from: ReturnType<typeof jumpFrom> } | null>(null)
+  const waiting = useRef<{ block: Block; id: number; from: ReturnType<typeof jumpFrom> } | null>(null)
   // (the caret goes to the start of the block: only which block it is matters)
   const gotoBlock = (bi: number, from = jumpFrom(stampOf(st.blocks[bi], false))) => {
     const sc = scrollRef.current
@@ -1024,7 +1024,7 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
     if (pi < 0) {
       const id = jump.current.id + 1
       jump.current = { id, at: performance.now() }
-      waiting.current = { bi, id, from }
+      waiting.current = { block: st.blocks[bi], id, from }
       return
     }
     setJumpBi(bi)
@@ -1038,8 +1038,11 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
   useEffect(() => {
     const w = waiting.current
     if (!w) return
-    if (w.id !== jump.current.id) waiting.current = null
-    else if (pagesOf(pages, w.bi)[0] >= 0) gotoBlock(w.bi, w.from)
+    // (the block itself is looked for: blocks put in or taken out before it meanwhile change where it is, and one
+    // rewritten or gone is no longer what was clicked)
+    const bi = w.id === jump.current.id ? st.blocks.indexOf(w.block) : -1
+    if (bi < 0) waiting.current = null
+    else if (pagesOf(pages, bi)[0] >= 0) gotoBlock(bi, w.from)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pages])
 

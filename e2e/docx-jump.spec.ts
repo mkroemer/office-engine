@@ -10,7 +10,8 @@ useBrowser()
 
 const TARGET = 'alpha TARGETWORD omega'
 
-async function open(fillers = 300): Promise<Viewer> {
+/** `cpu`: the page that many times slower, from before the document is read */
+async function open(fillers = 300, cpu = 0): Promise<Viewer> {
   const blob = await parasToDocx([
     { runs: [{ text: 'Start here' }] },
     { runs: [{ text: TARGET }] },
@@ -20,6 +21,7 @@ async function open(fillers = 300): Promise<Viewer> {
     { runs: [{ text: 'After the heading' }] },
   ])
   const v = await viewer({ editable: true })
+  if (cpu) await (await v.ctx.newCDPSession(v.page)).send('Emulation.setCPUThrottlingRate', { rate: cpu })
   await v.page.evaluate((bytes) => window.__setProps({ src: new Uint8Array(bytes), name: 'jump.docx' }), [...new Uint8Array(await blob.arrayBuffer())])
   await v.ready('docx')
   return v
@@ -154,10 +156,9 @@ test('a field gone to while the outline is on its way keeps the keys typed', asy
 })
 
 test('a heading not laid out yet when it is clicked in the outline (a long document, a slow machine) is gone to once it is', async () => {
-  const v = await open(600)
-  // the pages are cut as the blocks are measured, a batch per render: slowed, the far heading is not on a page yet when
-  // it is clicked, and the click was lost
-  await (await v.ctx.newCDPSession(v.page)).send('Emulation.setCPUThrottlingRate', { rate: 6 })
+  // the pages are cut as the blocks are measured, a batch per render: slowed from the start, the far heading is not on a
+  // page yet when it is clicked, and the click was lost
+  const v = await open(600, 6)
   await v.selectText('Start here', 'start')
   await v.btn('Document outline').click()
   await v.page.locator('.de-outline-item', { hasText: 'Far heading' }).click()

@@ -11,4 +11,9 @@ retried=$(grep -E '^\(pass\) .* \(attempt [0-9]+\)' "$log" | sed -E 's/^\(pass\)
   echo
   echo "$retried" | sed 's/^/- /'
 } >> "${GITHUB_STEP_SUMMARY:-/dev/stdout}"
-echo "$retried" | while IFS= read -r t; do echo "::warning title=Flaky test::$t"; done
+# (a workflow command takes its message with % and line ends escaped)
+echo "$retried" | while IFS= read -r t; do
+  t=${t//'%'/'%25'}
+  t=${t//$'\r'/'%0D'}
+  echo "::warning title=Flaky test::$t"
+done

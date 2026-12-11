@@ -1568,8 +1568,18 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
   }
 
   // F2 on a cell whose value is still being asked of the worker: what is typed meanwhile goes after that value once it
-  // is there, as it would a moment later, instead of starting an edit that replaces it (a busy worker, quick fingers)
-  const opening = useRef<{ typed: string } | null>(null)
+  // is there, as it would a moment later, instead of starting an edit that replaces it (a busy worker, quick fingers).
+  // Only while the reader stays in that cell: Escape, another cell or another sheet let it go.
+  const opening = useRef<{ typed: string; sheet: number; r: number; c: number } | null>(null)
+  const here = useRef({ sheet, r: act.r, c: act.c })
+  here.current = { sheet, r: act.r, c: act.c }
+  /** the edit F2 is opening, when it is still for the cell the reader is in */
+  const pendingEdit = () => {
+    const w = opening.current
+    const at = here.current
+    if (w && (w.sheet !== at.sheet || w.r !== at.r || w.c !== at.c)) opening.current = null
+    return opening.current
+  }
   const startEdit = async (initial?: string, bar = false) => {
     // (a sheet still being read cannot be typed in yet: said, where the keys would otherwise go nowhere without a word)
     if (editable && !s.done && !edit) setToast(str.xlsx.sheetLoading)
@@ -1585,11 +1595,12 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
     let d = detailState && detailState.r === ar && detailState.c === ac ? detailState.d : undefined
     let typed = ''
     if (!detailState || detailState.r !== ar || detailState.c !== ac) {
-      const wait = { typed: '' }
+      // (asked again for the same cell, F2 twice or the formula bar after it: what was typed so far goes on to this one)
+      const wait = { typed: pendingEdit()?.typed ?? '', sheet, r: ar, c: ac }
       opening.current = wait
       d = await client.call('xlsx.cell', sheet, ar, ac).catch(() => undefined)
-      // (another edit begun meanwhile comes first)
-      if (opening.current !== wait) return
+      // (another edit begun meanwhile comes first; the reader gone elsewhere or out by Escape is not called back)
+      if (pendingEdit() !== wait) return
       opening.current = null
       typed = wait.typed
     }
@@ -1669,7 +1680,7 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
   }
 
   /** text arrived in the hidden field of the selected cell (an IME, a virtual keyboard, an emoji picker, a key): the edit starts with it */
-  const sinkStart = (el: HTMLTextAreaElement) => {
+  const sinkStart = (el: HTMLTextAreaElement, composing = false) => {
     const v = el.value
     if (v && editable && !s.done) {
       // not kept for later: it would be entered, unseen, with the first key after the sheet is ready
@@ -1677,15 +1688,18 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
       setToast(str.xlsx.sheetLoading)
     }
     if (!v || !editable || !s.done) return
-    if (opening.current) {
-      opening.current.typed += v
+    const wait = pendingEdit()
+    // (text being composed is not taken out of the field under the IME: the edit starts with it, as without F2)
+    if (wait && composing) opening.current = null
+    else if (wait) {
+      wait.typed += v
       el.value = ''
       return
     }
     scrollIntoView(act.r, act.c)
-    // (an edit begun by F2 that is not drawn yet: the text goes at its caret)
+    // (an edit begun by F2 that is not drawn yet, the field emptied for it above: the text goes at its caret)
     setEdit((p) =>
-      p
+      p && p.mode === 'edit'
         ? { ...p, value: p.value.slice(0, p.caret) + v + p.value.slice(p.caretEnd), caret: p.caret + v.length, caretEnd: p.caret + v.length, sync: p.sync + 1 }
         : { sheet, r: act.r, c: act.c, value: v, initial: '\u0000', bar: false, mode: 'enter', caret: el.selectionStart ?? v.length, caretEnd: el.selectionEnd ?? v.length, sync: 0 },
     )
@@ -2221,6 +2235,8 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
       return
     }
     if (e.key === 'Escape' && linkCard) setLinkOff(true)
+    // (an edit F2 asked for and the worker has not answered yet is let go)
+    if (e.key === 'Escape') opening.current = null
     const pageRows = Math.max(1, Math.floor(mainH / rowAxis.def) - 1)
     const moves: Record<string, [number, number]> = {
       ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1],
@@ -3152,7 +3168,7 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
                 value={editing ? edit.value : ''}
                 style={editing ? edStyle : SINK_STYLE}
                 onMouseDown={(e) => e.stopPropagation()}
-                onChange={(e) => (edit ? onInput(e.target) : sinkStart(e.target))}
+                onChange={(e) => (edit ? onInput(e.target) : sinkStart(e.target, (e.nativeEvent as InputEvent).isComposing))}
                 onSelect={(e) => readCaret(e.currentTarget)}
                 onScroll={(e) => {
                   if (hlRef.current) hlRef.current.scrollTop = e.currentTarget.scrollTop

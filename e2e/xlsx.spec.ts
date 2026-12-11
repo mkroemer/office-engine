@@ -55,8 +55,9 @@ describe('xlsx editing', () => {
     expect(v.errors).toEqual([])
   })
 
-  test('F2, then keys typed before the worker has said what the cell holds: they go after its value, not in its place', async () => {
-    type Held = { hold: boolean; held: (() => void)[] }
+  type Held = { hold: boolean; held: (() => void)[] }
+  /** the sample, with the worker's answers about a cell held back on demand (`hold`, until `release`) */
+  async function openHeld() {
     const v = await viewer({ editable: true, onSave: true }, { wait: false })
     await v.page.waitForFunction(() => !!window.__setProps)
     await v.page.evaluate(() =>
@@ -75,24 +76,75 @@ describe('xlsx editing', () => {
       }),
     )
     await v.page.locator('.de-ebar').waitFor()
+    const hold = () => v.page.evaluate(() => { (window as unknown as { __cell: Held }).__cell.hold = true })
+    const release = () =>
+      v.page.evaluate(() => {
+        const c = (window as unknown as { __cell: Held }).__cell
+        c.hold = false
+        for (const ok of c.held.splice(0)) ok()
+      })
+    return { v, hold, release }
+  }
+
+  test('F2, then keys typed before the worker has said what the cell holds: they go after its value, not in its place', async () => {
+    const { v, hold, release } = await openHeld()
     await v.typeCell('J10', 'keep')
     // what the cell holds is asked of the worker as it is selected, and again by F2: both answers are held
-    await v.page.evaluate(() => { (window as unknown as { __cell: Held }).__cell.hold = true })
+    await hold()
     await v.clickCell('J10')
     await v.page.keyboard.press('F2')
     await v.page.keyboard.type('abc')
     const editor = v.page.locator('textarea.de-cell-edit')
     expect(await editor.count()).toBe(0)
     expect(await v.shown('J10')).toBe('keep')
-    await v.page.evaluate(() => {
-      const c = (window as unknown as { __cell: Held }).__cell
-      c.hold = false
-      for (const ok of c.held.splice(0)) ok()
-    })
+    await release()
     await v.page.waitForFunction(() => (document.querySelector('textarea.de-cell-edit') as HTMLTextAreaElement | null)?.value === 'keepabc', null, { timeout: 10_000 })
     await v.page.keyboard.type('d')
     await v.page.keyboard.press('Enter')
     await v.waitShown('J10', 'keepabcd')
+    expect(v.errors).toEqual([])
+  })
+
+  test('F2, then another cell, Escape or F2 again before the worker has answered: the keys go where the reader is, the edit asked for is let go', async () => {
+    const { v, hold, release } = await openHeld()
+    const editorIs = (text: string) =>
+      v.page.waitForFunction((t) => (document.querySelector('textarea.de-cell-edit') as HTMLTextAreaElement | null)?.value === t, text, { timeout: 10_000 })
+    await v.typeCell('J10', 'keep')
+    // F2, then down a cell and a key: the key starts an edit there, at once
+    await hold()
+    await v.clickCell('J10')
+    await v.page.keyboard.press('F2')
+    await v.page.keyboard.press('ArrowDown')
+    await v.page.keyboard.type('x')
+    await editorIs('x')
+    // the answer about the cell left behind opens nothing there and leaves this edit alone
+    await release()
+    await v.page.waitForTimeout(300)
+    await editorIs('x')
+    await v.page.keyboard.press('Enter')
+    await v.waitShown('J11', 'x')
+    expect(await v.shown('J10')).toBe('keep')
+    // F2, then Escape: no editor once the answer is there (the formula bar on another cell first: F2 has to ask)
+    await v.formula('J11')
+    await hold()
+    await v.clickCell('J10')
+    await v.page.keyboard.press('F2')
+    await v.page.keyboard.press('Escape')
+    await release()
+    await v.page.waitForTimeout(300)
+    expect(await v.page.locator('textarea.de-cell-edit').count()).toBe(0)
+    // F2 twice with a key between: the key is kept for the edit the second one opens
+    await v.formula('J11')
+    await hold()
+    await v.clickCell('J10')
+    await v.page.keyboard.press('F2')
+    await v.page.keyboard.type('a')
+    await v.page.keyboard.press('F2')
+    await v.page.keyboard.type('b')
+    await release()
+    await editorIs('keepab')
+    await v.page.keyboard.press('Enter')
+    await v.waitShown('J10', 'keepab')
     expect(v.errors).toEqual([])
   })
 
