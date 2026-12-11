@@ -401,12 +401,24 @@
   margin: 0;
   white-space: pre-wrap;
   overflow-wrap: break-word;
-  tab-size: 36pt;
-  -moz-tab-size: 36pt;
+  /* where a tab goes without a tab stop set: the document's default tab stop, half an inch when it sets none */
+  tab-size: var(--docx-tab, 36pt);
+  -moz-tab-size: var(--docx-tab, 36pt);
+  /* The lines under and through text are drawn under the spaces a line starts with, and not under those it ends
+     with, as Word draws them; under those too in a document that says so (--docx-ul-trail: none, Word's "draw underline
+     on trailing spaces"). Left to itself a browser that knows the property skips both ends, the others neither. */
+  text-decoration-skip-spaces: var(--docx-ul-trail, end);
 }
 .de-p > span { white-space: inherit; }
-/* a tab laid out to a tab stop (docx/tabs.ts): no width of its own, the gap to the stop before it, filled where the stop says */
-.de-tabchar[data-on] { tab-size: 0; -moz-tab-size: 0; }
+/* (the tabs of a code block are those of an editor of code: every 8 characters from where the line starts) */
+.de-p.de-code { tab-size: 8; -moz-tab-size: 8; }
+/* A tab laid out to a tab stop (docx/tabs.ts): no width of its own. The gap to the stop stands before it: a no-break
+   space made as wide as the gap (--docx-gap: what is added to its own width), so that the lines under and through the
+   text of the run go on across the gap (a browser draws none under a tab, nor under padding), and what fills the gap
+   where the stop says. What follows the tab ends the spaces before it: they are not the spaces the line ends with. */
+.de-tabchar[data-on] { tab-size: 0; -moz-tab-size: 0; letter-spacing: 0; }
+.de-tabchar[data-on]::before { content: '\a0'; letter-spacing: var(--docx-gap, 0px); text-decoration-skip-spaces: none; }
+.de-tabchar[data-on]::after { content: '\200b'; }
 .de-tabchar[data-on][data-ld="dot"] { background: radial-gradient(circle, currentColor 0.55px, transparent 0.75px) left bottom 0.22em / 4px 2px repeat-x; }
 .de-tabchar[data-on][data-ld="middleDot"] { background: radial-gradient(circle, currentColor 0.55px, transparent 0.75px) left center / 4px 2px repeat-x; }
 .de-tabchar[data-on][data-ld="hyphen"] { background: linear-gradient(90deg, currentColor 60%, transparent 60%) left bottom 0.42em / 5px 1px repeat-x; }
