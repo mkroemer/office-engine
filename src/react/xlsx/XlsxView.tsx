@@ -1567,6 +1567,21 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
     return d.type === 'number' && locale && d.value !== '' && Number.isFinite(Number(d.value)) ? numberText(Number(d.value), locale) : d.value
   }
 
+  // F2 on a cell whose value is still being asked of the worker: what is typed meanwhile goes after that value once it
+  // is there, as it would a moment later, instead of starting an edit that replaces it (a busy worker, quick fingers).
+  // Only while the reader stays in that cell: Escape, another cell or another sheet let it go.
+  const opening = useRef<{ typed: string; sheet: number; r: number; c: number } | null>(null)
+  const here = useRef({ sheet, r: act.r, c: act.c })
+  here.current = { sheet, r: act.r, c: act.c }
+  // (another cell, or another sheet: this grid is then gone, and what it asked comes back to nothing)
+  useLayoutEffect(() => () => void (opening.current = null), [act.r, act.c])
+  /** the edit F2 is opening, when it is still for the cell the reader is in */
+  const pendingEdit = () => {
+    const w = opening.current
+    const at = here.current
+    if (w && (w.sheet !== at.sheet || w.r !== at.r || w.c !== at.c)) opening.current = null
+    return opening.current
+  }
   const startEdit = async (initial?: string, bar = false) => {
     // (a sheet still being read cannot be typed in yet: said, where the keys would otherwise go nowhere without a word)
     if (editable && !s.done && !edit) setToast(str.xlsx.sheetLoading)
@@ -1575,10 +1590,26 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
     const begin = (value: string, initialText: string, mode: EditState['mode']) =>
       setEdit({ sheet, r: ar, c: ac, value, initial: initialText, bar, mode, caret: value.length, caretEnd: value.length, sync: bar ? 0 : 1 })
     // typing replaces the content: no need to know the current value
-    if (initial !== undefined) return begin(initial, '\u0000', 'enter')
-    const d = detailState && detailState.r === ar && detailState.c === ac ? detailState.d : await client.call('xlsx.cell', sheet, ar, ac).catch(() => undefined)
+    if (initial !== undefined) {
+      opening.current = null
+      return begin(initial, '\u0000', 'enter')
+    }
+    let d = detailState && detailState.r === ar && detailState.c === ac ? detailState.d : undefined
+    // (asked again for the same cell, F2 twice or the formula bar after it: what was typed so far goes on to this one,
+    // and the first is not called back)
+    let typed = pendingEdit()?.typed ?? ''
+    opening.current = null
+    if (!detailState || detailState.r !== ar || detailState.c !== ac) {
+      const wait = { typed, sheet, r: ar, c: ac }
+      opening.current = wait
+      d = await client.call('xlsx.cell', sheet, ar, ac).catch(() => undefined)
+      // (another edit begun meanwhile comes first; the reader gone elsewhere or out by Escape is not called back)
+      if (pendingEdit() !== wait) return
+      opening.current = null
+      typed = wait.typed
+    }
     const current = shown(d, ar, ac)
-    begin(current, current, 'edit')
+    begin(current + typed, current, 'edit')
   }
 
   /** what was typed, written; a value the cell's list does not take is back in its cell, to be put right (Escape lets it go) */
@@ -1653,7 +1684,7 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
   }
 
   /** text arrived in the hidden field of the selected cell (an IME, a virtual keyboard, an emoji picker, a key): the edit starts with it */
-  const sinkStart = (el: HTMLTextAreaElement) => {
+  const sinkStart = (el: HTMLTextAreaElement, composing = false) => {
     const v = el.value
     if (v && editable && !s.done) {
       // not kept for later: it would be entered, unseen, with the first key after the sheet is ready
@@ -1661,8 +1692,22 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
       setToast(str.xlsx.sheetLoading)
     }
     if (!v || !editable || !s.done) return
+    const wait = pendingEdit()
+    // (text being composed is not taken out of the field under the IME: the edit starts with it, as without F2, and
+    // the keys kept so far are let go with the edit that was being opened)
+    if (wait && composing) opening.current = null
+    else if (wait) {
+      wait.typed += v
+      el.value = ''
+      return
+    }
     scrollIntoView(act.r, act.c)
-    setEdit({ sheet, r: act.r, c: act.c, value: v, initial: '\u0000', bar: false, mode: 'enter', caret: el.selectionStart ?? v.length, caretEnd: el.selectionEnd ?? v.length, sync: 0 })
+    // (an edit begun by F2 that is not drawn yet, the field emptied for it above: the text goes at its caret)
+    setEdit((p) =>
+      p && p.mode === 'edit'
+        ? { ...p, value: p.value.slice(0, p.caret) + v + p.value.slice(p.caretEnd), caret: p.caret + v.length, caretEnd: p.caret + v.length, sync: p.sync + 1 }
+        : { sheet, r: act.r, c: act.c, value: v, initial: '\u0000', bar: false, mode: 'enter', caret: el.selectionStart ?? v.length, caretEnd: el.selectionEnd ?? v.length, sync: 0 },
+    )
   }
 
   /** F4: the reference at the caret goes relative → $A$1 → A$1 → $A1 → relative, both ends of a range alike */
@@ -2098,6 +2143,8 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
   }
 
   const onKeyDown = (e: React.KeyboardEvent) => {
+    // (an edit F2 asked for and the worker has not answered yet is let go, whatever else Escape closes)
+    if (e.key === 'Escape') opening.current = null
     if (edit) return
     const mod = e.metaKey || e.ctrlKey
     const k = e.key.toLowerCase()
@@ -3126,7 +3173,7 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
                 value={editing ? edit.value : ''}
                 style={editing ? edStyle : SINK_STYLE}
                 onMouseDown={(e) => e.stopPropagation()}
-                onChange={(e) => (edit ? onInput(e.target) : sinkStart(e.target))}
+                onChange={(e) => (edit ? onInput(e.target) : sinkStart(e.target, (e.nativeEvent as InputEvent).isComposing))}
                 onSelect={(e) => readCaret(e.currentTarget)}
                 onScroll={(e) => {
                   if (hlRef.current) hlRef.current.scrollTop = e.currentTarget.scrollTop

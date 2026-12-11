@@ -117,6 +117,12 @@ The `*-built.spec.ts` files run against `dist/`: `bun run build` first (they ref
 
 `E2E_BROWSER=firefox bun run test:e2e` (or `webkit`) runs the suite in Playwright's Firefox / WebKit (`bunx playwright install firefox`): a look at another engine. The suite is kept green in Chromium; what differs elsewhere is listed in [Features](features.md#browsers).
 
+`E2E_CPU=4 bun run test:e2e` has Chromium run the page four times slower (CPU throttling), as a busy CI runner may, and gives each test four times as long: a look for tests that read the page after a fixed wait or too short a one, and for what a slow machine does differently (a click before the layout has reached its target, keys typed before the worker has answered). The whole suite takes about 2.5 times as long.
+
+Docker containers started or stopped while the suite runs make Chromium drop the requests in flight (`net::ERR_NETWORK_CHANGED`): documents then fail to load after 30 s, many tests in a row. On Linux, run the suite in a network namespace of its own (`sudo unshare -n`, then `ip link set lo up` and the suite as your user).
+
+CI runs a test that fails once more (`--retry=1`, unit and browser tests). One that passes then is listed in the run's summary and as a warning (`scripts/retried.sh`): a flaky test, to fix.
+
 `bun test` only runs `test/` (`bunfig.toml`); `bun run test:e2e` runs `e2e/`.
 
 ## Site (GitHub Pages)
