@@ -18,6 +18,8 @@ export interface DocxParts {
   rPrDefault?: string
   /** the body's section properties (page size, margins): a letter page with 1 inch margins when absent */
   sectPr?: string
+  /** the inside of <w:settings>: the document has a settings part when given */
+  settings?: string
 }
 
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -48,11 +50,12 @@ export function bareDocx(body: string, parts: DocxParts = {}): Promise<Blob> {
   return writeZip(
     new Map(
       Object.entries({
-        '[Content_Types].xml': `${XML}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>`,
+        '[Content_Types].xml': `${XML}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>${parts.settings === undefined ? '' : '<Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>'}</Types>`,
         '_rels/.rels': `${XML}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${R}/officeDocument" Target="word/document.xml"/></Relationships>`,
-        'word/_rels/document.xml.rels': `${XML}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${R}/styles" Target="styles.xml"/></Relationships>`,
+        'word/_rels/document.xml.rels': `${XML}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${R}/styles" Target="styles.xml"/>${parts.settings === undefined ? '' : `<Relationship Id="rId2" Type="${R}/settings" Target="settings.xml"/>`}</Relationships>`,
         'word/styles.xml': `${XML}<w:styles xmlns:w="${W}">${defaults}${normal}${parts.styles ?? ''}</w:styles>`,
         'word/document.xml': `${XML}<w:document xmlns:w="${W}" xmlns:r="${R}"><w:body>${body}<w:sectPr>${parts.sectPr ?? LETTER}</w:sectPr></w:body></w:document>`,
+        ...(parts.settings === undefined ? {} : { 'word/settings.xml': `${XML}<w:settings xmlns:w="${W}">${parts.settings}</w:settings>` }),
       }),
     ),
     DOCX,

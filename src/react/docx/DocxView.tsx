@@ -167,7 +167,7 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
   /** the pages are laid out again before this render is painted: what depends on where things are waits for that */
   const relayout = useRef(false)
   const measureRef = useRef<HTMLDivElement>(null)
-  const widthKey = `${contentW}|${meta?.font}|${meta?.sz}`
+  const widthKey = `${contentW}|${meta?.font}|${meta?.sz}|${meta?.tab}`
   const lastKey = useRef(widthKey)
   if (lastKey.current !== widthKey) {
     lastKey.current = widthKey
@@ -663,7 +663,13 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
 
   const replaceMatch = (m: Match, text: string) => opInsert(editor, { a: { pa: m.pa, o: m.a }, f: { pa: m.pa, o: m.b } }, text)
 
-  const docStyle: CSSProperties = { fontFamily: meta?.font, fontSize: meta ? `${meta.sz}pt` : undefined }
+  // (the document's default tab stop, and its lines under the spaces a line ends with: read by `.de-p`)
+  const docStyle = {
+    fontFamily: meta?.font,
+    fontSize: meta ? `${meta.sz}pt` : undefined,
+    '--docx-tab': meta?.tab ? `${meta.tab}pt` : undefined,
+    '--docx-ul-trail': meta?.ulTrail ? 'none' : undefined,
+  } as CSSProperties
 
   // ---- File → Download as / Print: the pages as laid out on screen ----
   useFileOps({

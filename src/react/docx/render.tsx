@@ -216,6 +216,29 @@ function codePieces(c: CodeTokens, a: number, b: number): ReactNode[] {
   return out
 }
 
+/** the text of the run has a line under or through it (its own, or a tracked change's): a browser draws none under a tab */
+const lined = (x: Inline) => (x.t === 'text' || x.t === 'ref') && (!!x.tc || (!!x.s.u && x.s.u !== 'none') || !!x.s.strike || !!x.s.dstrike)
+
+/**
+ * The tabs of the paragraph are laid out (see tabs.ts), each an element of its own: it holds a tab to a place of the
+ * page, or tabs the browser would not put or draw as Word does. It sets tab stops; it is indented (the default tab
+ * stops count from the text margin, the browser's from where the text starts, and a hanging indent is a stop); or a
+ * tab has a line under or through it. (The tabs of a code block stay the browser's, as in an editor of code: its
+ * colored text is not cut at its tabs.)
+ */
+function tabsLaidOut(p: Paragraph): boolean {
+  let tab = false
+  let line = false
+  for (const x of p.runs) {
+    if (x.t === 'ref' && x.ptab) return true
+    if ((x.t !== 'text' && x.t !== 'ref') || !x.text.includes('\t')) continue
+    tab = true
+    line ||= lined(x)
+  }
+  if (!tab) return false
+  return !!p.ps.tabs?.length || (p.code === undefined && (line || !!p.ps.indL || (p.ps.indFirst ?? 0) < 0))
+}
+
 /** text with each of its tabs an element of its own: given its width by `layoutTabs` (the first one of an absolute position tab says where it goes) */
 function tabPieces(text: string, ptab?: PTab): ReactNode {
   if (!text.includes('\t')) return text
@@ -347,8 +370,7 @@ function ParaView({ p, ctx, pa, sp, from = 0, to, height }: { p: Paragraph; ctx:
   const editable = ctx.editable && pa !== undefined
   // a code block: its text colored by its language (not while measuring: colors do not change the layout)
   const code = p.code !== undefined && !ctx.measuring ? codeTokens(p) : null
-  // the paragraph sets tab stops, or holds a tab to a place of the page: its tabs are laid out (see tabs.ts)
-  const tabs = !!p.ps.tabs?.length || p.runs.some((x) => x.t === 'ref' && x.ptab)
+  const tabs = tabsLaidOut(p)
   let o = 0
   const runs: ReactNode[] = []
   p.runs.forEach((x, i) => {
