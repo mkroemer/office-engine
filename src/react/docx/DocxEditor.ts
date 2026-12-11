@@ -869,13 +869,19 @@ export class DocxEditor implements RichHost<Paragraph> {
   }
 
   /**
-   * table undo / redo, `list` taking the place of the blocks of `from`: a paragraph still in place that was edited since
-   * (maybe by a collaborator) keeps its current text; one that is as the entry left it becomes what `list` has (a
-   * paragraph a pasted table split in two is whole again); a block the document holds elsewhere is not put in again
+   * table undo / redo, `list` taking the place of the blocks of `from`. A paragraph still in place keeps what it holds
+   * now (edited since, maybe by a collaborator, or shown anew). Unless the entry itself wrote it (a pasted table split
+   * it: `from` has its first half) and nobody edited it since: it becomes what `list` has, whole again. A block the
+   * document holds elsewhere is not put in again.
    */
   private keepCurrent(list: Block[], from: Block[], bi: number, count: number): Block[] {
     const cur = new Map(this.st.blocks.slice(bi, bi + count).flatMap((b) => (b.t === 'p' && b.pid !== undefined ? [[b.pid, b] as const] : [])))
-    const kept = list.map((b) => (b.t === 'p' && b.pid !== undefined && cur.has(b.pid) && !from.includes(cur.get(b.pid)!) ? cur.get(b.pid)! : b))
+    const kept = list.map((b) => {
+      const now = b.t === 'p' && b.pid !== undefined ? cur.get(b.pid) : undefined
+      if (!now) return b
+      const was = from.find((x) => x.t === 'p' && x.pid === now.pid)
+      return was && was !== b && this.sameNow(was, now) ? b : now
+    })
     return notElsewhere(this.st.blocks, bi, count, kept)
   }
 
@@ -1706,6 +1712,11 @@ export class DocxEditor implements RichHost<Paragraph> {
   private latest(p: Paragraph): Paragraph {
     for (let n = this.heir.get(p); n; n = this.heir.get(p)) p = n
     return p
+  }
+
+  /** whether `now` is the block `was`, as it was put in the document: nobody edited it since (converted again, at most) */
+  sameNow(was: Block, now: Block): boolean {
+    return was === now || (was.t === 'p' && this.latest(was) === now)
   }
 
   /** takes in the answer of a style call: the picker's list and, when styles look different now, what shows them */

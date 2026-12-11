@@ -34,7 +34,11 @@ export type DocxOp =
   | { t: 'text'; pid: number; at: number; del: number; ins: Inline[] }
   /** `base`: the text of each paragraph of `before` as the op found it, by which a concurrent edit of their text is carried into `next` */
   | { t: 'paras'; before: number[]; next: Paragraph[]; base?: string[] }
-  | { t: 'blocks'; before: BKey[]; prev: BKey | null; next: Block[] }
+  /**
+   * `set`: the paragraphs of `before` the op wrote anew (a table pasted into a paragraph leaves its first half under
+   * its id): they come as `next` has them. The other paragraphs it keeps stay as each editor has them.
+   */
+  | { t: 'blocks'; before: BKey[]; prev: BKey | null; next: Block[]; set?: number[] }
   | { t: 'image'; key: string; bytes: Uint8Array; ext: string }
   | { t: 'link'; key: string; url: string }
   | { t: 'call'; method: string; args: unknown[] }
@@ -515,8 +519,10 @@ export class DocxCollab implements Adapter<DocxOp> {
       return
     }
     const prev = c.bi > 0 ? bkey(this.st.blocks[c.bi - 1]) : null
+    // (a paragraph that is in both and is another object: the edit wrote it, the others it only kept in place)
+    const set = c.next.flatMap((b) => (b.t === 'p' && b.pid !== undefined && c.before.some((x) => x.t === 'p' && x.pid === b.pid && x !== b) ? [b.pid] : []))
     this.push(
-      { t: 'blocks', before: c.before.map(bkey).filter((k): k is BKey => !!k), prev, next: c.next.map((b) => this.tag(b)) },
+      { t: 'blocks', before: c.before.map(bkey).filter((k): k is BKey => !!k), prev, next: c.next.map((b) => this.tag(b)), ...(set.length ? { set } : {}) },
       [{ t: 'blocks', before: c.before, next: c.next, prev, at: c.bi }],
     )
   }
@@ -707,7 +713,9 @@ export class DocxCollab implements Adapter<DocxOp> {
       // concurrent edit took away stays away (its text went where that edit put it; the file wouldn't get it back)
       const cur = new Map(before.flatMap((b) => (b.t === 'p' && b.pid !== undefined ? [[b.pid, b] as const] : [])))
       const had = new Set(op.before.flatMap((k) => ('p' in k ? [k.p] : [])))
-      next = next.flatMap((b) => (b.t === 'p' && b.pid !== undefined && had.has(b.pid) ? (cur.has(b.pid) ? [cur.get(b.pid)!] : []) : [b]))
+      // (those the op wrote itself come as it has them: the first half of a paragraph a pasted table split)
+      const set = new Set(Array.isArray(op.set) ? op.set : [])
+      next = next.flatMap((b) => (b.t === 'p' && b.pid !== undefined && had.has(b.pid) ? (cur.has(b.pid) ? [set.has(b.pid) ? b : cur.get(b.pid)!] : []) : [b]))
       // nor is a block put in twice: one this op brings back may still be there, elsewhere (its removal found another
       // table between its blocks, the collaborator's undo of it then did nothing, their redo does the same)
       next = notElsewhere(this.st.blocks, bi, count, next)
@@ -761,7 +769,15 @@ export class DocxCollab implements Adapter<DocxOp> {
     const bi = k ? this.topIndex(k) : prev >= 0 ? prev + 1 : u.at
     if (bi < 0) return
     const cur = new Map(this.st.blocks.slice(bi, bi + u.next.length).flatMap((b) => (b.t === 'p' && b.pid !== undefined ? [[b.pid, b] as const] : [])))
-    ed.replaceBlocks(bi, u.next.length, u.before.map((b) => (b.t === 'p' && b.pid !== undefined && cur.has(b.pid) ? cur.get(b.pid)! : b)), null, false)
+    // a paragraph the step kept in place stays as it is now; one the step wrote (it put another object there) and
+    // nobody edited since goes back to what it was: the paragraph a pasted table split is whole again
+    const back = u.before.map((b) => {
+      const now = b.t === 'p' && b.pid !== undefined ? cur.get(b.pid) : undefined
+      if (!now) return b
+      const put = u.next.find((x) => x.t === 'p' && x.pid === now.pid)
+      return put && put !== b && ed.sameNow(put, now) ? b : now
+    })
+    ed.replaceBlocks(bi, u.next.length, back, null, false)
   }
 
   // ---------------------------------------------------------------- selection across remote edits
