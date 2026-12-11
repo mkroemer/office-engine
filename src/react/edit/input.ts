@@ -65,6 +65,8 @@ export interface RichHost<P extends RichPara = RichPara> {
 }
 
 const NAV = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown'])
+/** keys that only hold or switch a modifier */
+const MODIFIER_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'AltGraph', 'CapsLock', 'NumLock', 'ScrollLock', 'Fn', 'FnLock', 'Hyper', 'Super', 'Symbol', 'SymbolLock', 'OS'])
 
 export function ordered(host: RichHost, s: Sel): [Pos, Pos] {
   const c = host.cmp(s.a.pa, s.f.pa)
@@ -494,7 +496,7 @@ export class RichInput {
   formatting = false
   /** select all: the model selection covers every paragraph, the DOM one only what is rendered (`acts`: when it was made) */
   private override: { model: Sel; dom: Sel; acts: number } | null = null
-  /** keys and presses in the text so far: what the reader does to the selection comes with one */
+  /** presses in the text and keys that move the caret, so far: what the reader does to the selection comes with one */
   private acts = 0
   private onAct = () => {
     this.acts++
@@ -615,6 +617,18 @@ export class RichInput {
    */
   repair(): boolean {
     const root = this.root
+    const ov = this.override
+    if (root && ov && !this.composing) {
+      // a select-all the rebuilt pages no longer show: the nodes of its DOM range were replaced (pages cut again while a
+      // long paste is laid out) and the browser left the selection collapsed, or shorter, somewhere in the text. It is
+      // drawn again over the pages now shown, or a format right after it would go to that caret. Not when the reader
+      // has pressed in the text or moved the caret since: that selection is theirs and takes the select-all's place
+      // (onSelChange), as does one changed with no rebuild at all.
+      const active = (root.getRootNode() as Document | ShadowRoot).activeElement
+      const now = this.readSel()
+      if (active !== root || this.acts !== ov.acts || (now && sameSel(now, ov.dom))) return false
+      return this.selectAll()
+    }
     const seen = this.seen
     if (!root || this.composing || this.override || !seen || seen.isConnected || !this.lastSel) return false
     const s = selPoints(root)
@@ -858,7 +872,9 @@ export class RichInput {
   }
 
   private onKeyDown = (e: KeyboardEvent) => {
-    this.acts++
+    // a key that may move the caret by itself counts as the reader's doing: not one that only holds a modifier, nor a
+    // command (Ctrl+B leaves the selection where it is)
+    if (!MODIFIER_KEYS.has(e.key) && (NAV.has(e.key) || !(e.metaKey || e.ctrlKey))) this.acts++
     if (e.isComposing || this.composing) return
     const mod = e.metaKey || e.ctrlKey
     const k = e.key.toLowerCase()
@@ -982,13 +998,6 @@ export class RichInput {
       if (ov && ((control && !!this.formatTarget) || (dom ? sameSel(dom, ov.dom) : this.root === active))) {
         this.formatTarget = ov.model
         this.host.onSelection?.(ov.model)
-        return
-      }
-      // nor to pages drawn again while it is held (the layout going on after a long paste): the DOM range, its nodes
-      // replaced, is left collapsed somewhere in the text. With no key and no press since the select-all that is not
-      // the reader's doing: it is drawn again over the pages shown. (Else a format right after it went to that caret.)
-      if (ov && dom && collapsed(dom) && this.acts === ov.acts && this.root === active) {
-        this.selectAll()
         return
       }
       this.override = null

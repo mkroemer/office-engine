@@ -297,11 +297,15 @@ describe('controller and headless mode', () => {
     await page.waitForTimeout(150)
     await page.evaluate(() => window.__ctl.format({ op: 'toggle', mark: 'bold' }))
     await until(v, 's.format.bold')
+    // the select-all is still held after that: a shortcut from the keyboard (Ctrl held, then the letter) reaches it all too
+    await page.keyboard.press('ControlOrMeta+i')
+    await until(v, 's.format.italic')
     await page.evaluate(() => window.__ctl.save())
     const saved = await v.waitEvent('save')
     const paras = (await docxParas(fromB64(saved.b64 as string))).filter((p) => paraText(p).startsWith('Line '))
     expect(paras).toHaveLength(151)
     expect(paras.filter((p) => !runsOf(p).every((r) => r.s.b)).map(paraText)).toEqual([])
+    expect(paras.filter((p) => !runsOf(p).every((r) => r.s.i)).map(paraText)).toEqual([])
     expect(v.errors).toEqual([])
   })
 
