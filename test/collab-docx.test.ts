@@ -73,20 +73,27 @@ type Mix = keyof typeof MIXES
 /**
  * The seeds of each mix. A seed says what is tried, not how the timers interleave it: a rare difference shows in one
  * run of thousands. `FUZZ_SEEDS=3000 FUZZ_MIX=tables bun test test/collab-docx.test.ts -t converge` runs that many
- * seeds of one mix (from `FUZZ_FROM`, 1 if not given) instead: see docs/development.md.
+ * seeds of one mix (from `FUZZ_FROM`, 1 if not given) instead; `FUZZ_MIX` alone, the suite's seeds of that mix. See
+ * docs/development.md.
  */
-const sweep = Number(process.env.FUZZ_SEEDS) || 0
-const RUNS: [Mix, number[]][] = sweep
-  ? [[(process.env.FUZZ_MIX ?? 'plain') as Mix, Array.from({ length: sweep }, (_, i) => i + (Number(process.env.FUZZ_FROM) || 1))]]
-  : [
-      ['plain', [3, 8, 21, 55, 77, 101, 131, 202]],
-      ['tables', [25, 42, 134, 141, 145, 211]],
-      ['cells', [99, 334, 961, 1122]],
-    ]
+const SUITE: [Mix, number[]][] = [
+  ['plain', [3, 8, 21, 55, 77, 101, 131, 202]],
+  ['tables', [25, 42, 134, 141, 145, 211]],
+  ['cells', [99, 334, 961, 1122]],
+]
+const RUNS = ((): [Mix, number[]][] => {
+  const { FUZZ_MIX: only, FUZZ_SEEDS: seeds, FUZZ_FROM: first } = process.env
+  // (said, not passed over: a sweep that runs the suite's few seeds, or none, looks like one that found nothing)
+  if (only !== undefined && !Object.hasOwn(MIXES, only)) throw new Error(`FUZZ_MIX: ${only} is not one of ${Object.keys(MIXES).join(', ')}`)
+  const count = seeds === undefined ? 0 : Number(seeds)
+  const from = first === undefined ? 1 : Number(first)
+  if (!Number.isInteger(count) || count < 0 || !Number.isInteger(from) || from < 0) throw new Error('FUZZ_SEEDS and FUZZ_FROM are whole numbers, 0 or more')
+  if (count) return [[(only ?? 'plain') as Mix, Array.from({ length: count }, (_, i) => from + i)]]
+  return only ? SUITE.filter(([mix]) => mix === only) : SUITE
+})()
 
 describe('collab docx', () => {
   for (const [mix, start] of RUNS.flatMap(([m, seeds]) => seeds.map((s) => [m, s] as const))) {
-    if (!MIXES[mix]) throw new Error(`FUZZ_MIX: ${mix} is not one of ${Object.keys(MIXES).join(', ')}`)
     test(`concurrent typing, splitting, joining and formatting converge (seed ${start}${mix === 'plain' ? '' : `, mostly ${mix}`})`, async () => {
       let seed = start
       const rand = () => ((seed = (seed * 1664525 + 1013904223) % 4294967296) / 4294967296)
@@ -96,6 +103,8 @@ describe('collab docx', () => {
       await settle([a.collab, b.collab])
       // the steps taken, said when the copies differ: the interleaving comes from the timers and is not replayed
       const steps: string[] = []
+      // steps that typed in a cell: the mix made of those must have had a table to type in
+      let inCells = 0
       for (let i = 0; i < MIXES[mix].steps; i++) {
         const who = rand() < 0.5 ? a : b
         const paras = editable(who.st)
@@ -123,7 +132,10 @@ describe('collab docx', () => {
         } else if (x < 0.92) {
           // type into a table cell
           const ti = who.st.blocks.findIndex((b) => b.t === 'tbl')
-          if (ti >= 0) opInsert(who.editor, { a: { pa: `${ti}.0.0.0`, o: 0 }, f: { pa: `${ti}.0.0.0`, o: 0 } }, 'c' + i)
+          if (ti >= 0) {
+            inCells++
+            opInsert(who.editor, { a: { pa: `${ti}.0.0.0`, o: 0 }, f: { pa: `${ti}.0.0.0`, o: 0 } }, 'c' + i)
+          }
         } else if (x < 0.96) who.editor.undo()
         else who.editor.redo()
         if (rand() < 0.5) await sleep(Math.floor(rand() * 4))
@@ -132,8 +144,9 @@ describe('collab docx', () => {
       // pid + text (the style id on a model paragraph is display state: compared on the saved files)
       const ta = text(a.st.blocks).map((x) => x.replace(/\|[^|]*\|/, '||'))
       const tb = text(b.st.blocks).map((x) => x.replace(/\|[^|]*\|/, '||'))
-      // (something was typed and is still there; the mix that types in cells only may have undone it all)
-      if (mix !== 'cells') expect(ta.join('\n')).toMatch(/[aB]\d+/)
+      // (something was typed and is still there; the mix that types in cells only may have undone it all: it did type)
+      if (mix === 'cells') expect(inCells).toBeGreaterThan(0)
+      else expect(ta.join('\n')).toMatch(/[aB]\d+/)
       if (ta.join('\n') !== tb.join('\n')) {
         console.log(`seed ${start} (${mix}): the copies differ. The last steps (x: insert < 0.45 < delete < 0.6 < Enter < 0.7 < join < 0.77 < bold < 0.85 < link < 0.87 < table < 0.89 < cell < 0.92 < undo < 0.96 < redo):`)
         console.log(steps.slice(-40).join('\n'))

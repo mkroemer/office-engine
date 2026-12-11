@@ -125,8 +125,8 @@ CI runs a test that fails once more (`--retry=1`, unit and browser tests). One t
 
 The collaboration fuzz test for DOCX (`test/collab-docx.test.ts`, "concurrent typing … converge") lets two editors edit the same paragraphs with random delays, then compares them and their saved files. A seed says what is tried, not how the timers interleave it, so the same seed does not fail twice in the same way: a rare difference is found by running thousands.
 
-- `FUZZ_SEEDS=3000 bun test test/collab-docx.test.ts -t converge` runs seeds 1 to 3000 (about 0.35 s each) instead of the few the suite has. `FUZZ_FROM=5000` starts elsewhere.
-- `FUZZ_MIX` picks what the steps do: `plain` (the usual mix), `tables` (half the steps insert a table, type in a cell, undo or redo) or `cells` (typing in cells, undo and redo). The usual mix hardly ever puts those together: it passed 2000 of 2000 seeds on a tree where `tables` failed 49 of 1000.
+- `FUZZ_SEEDS=3000 bun test test/collab-docx.test.ts -t converge` runs seeds 1 to 3000 instead of the few the suite has: about a third of a second each on a quiet machine. `FUZZ_FROM=5000` starts elsewhere.
+- `FUZZ_MIX` picks what the steps do: `plain` (the usual mix), `tables` (half the steps insert a table, type in a cell, undo or redo) or `cells` (typing in cells, undo and redo). The usual mix hardly ever puts those together: it passed 2000 of 2000 seeds on a tree where `tables` failed 49 of 1000. Given without `FUZZ_SEEDS`, it runs the suite's seeds of that mix only.
 - When the copies differ, the test prints the last steps and the room's last batches. Read which operations the difference involves, then run a mix weighted to those.
 
 `bun test` only runs `test/` (`bunfig.toml`); `bun run test:e2e` runs `e2e/`.
