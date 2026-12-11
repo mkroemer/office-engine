@@ -5,7 +5,7 @@ import { RichInput } from '../src/react/edit/input'
 // layout going on after a long paste) replace the nodes of that range, and the browser leaves it collapsed somewhere in
 // the text. That is not the reader's doing: the view says it was rebuilt (`repair`) and the select-all is drawn again.
 // It was dropped as if the reader had put a caret there, and Bold right after it went to that caret alone. A press in
-// the text, or a key that moves the caret, before the rebuild is the reader's; so is a caret that comes with no rebuild.
+// the text, or a key left to the browser, before the rebuild is the reader's; so is a caret that comes with no rebuild.
 
 type Fn = (e?: unknown) => void
 type Sel = { a: { pa: string; o: number }; f: { pa: string; o: number } }
@@ -31,7 +31,10 @@ afterEach(() => {
 
 const ALL: Sel = { a: { pa: '0', o: 0 }, f: { pa: '150', o: 8 } }
 const at = (pa: string, o = 0): Sel => ({ a: { pa, o }, f: { pa, o } })
-const key = (k: string, ctrlKey = false) => ({ key: k, ctrlKey, metaKey: false, altKey: false, shiftKey: false, isComposing: false, preventDefault() {} })
+const key = (k: string, ctrlKey = false) => {
+  const e = { key: k, ctrlKey, metaKey: false, altKey: false, shiftKey: false, isComposing: false, defaultPrevented: false, preventDefault: () => void (e.defaultPrevented = true) }
+  return e
+}
 
 /** an input in a root that has the focus, its DOM selection read from `dom` (what restore puts there) */
 function setup() {
@@ -101,6 +104,7 @@ for (const [what, act] of [
   ['a touch in the text', (t: ReturnType<typeof setup>) => t.on.pointerdown()],
   ['an arrow key', (t: ReturnType<typeof setup>) => t.on.keydown(key('ArrowLeft'))],
   ['Ctrl+Home', (t: ReturnType<typeof setup>) => t.on.keydown(key('Home', true))],
+  ['Ctrl+E (a Mac moves the caret with it: a key the editor leaves to the browser)', (t: ReturnType<typeof setup>) => t.on.keydown(key('e', true))],
 ] as const) {
   test(`after ${what}, a caret where the select-all was is the reader's: a rebuild leaves it there, the select-all is gone`, () => {
     const t = setup()

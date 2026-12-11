@@ -872,9 +872,14 @@ export class RichInput {
   }
 
   private onKeyDown = (e: KeyboardEvent) => {
-    // a key that may move the caret by itself counts as the reader's doing: not one that only holds a modifier, nor a
-    // command (Ctrl+B leaves the selection where it is)
-    if (!MODIFIER_KEYS.has(e.key) && (NAV.has(e.key) || !(e.metaKey || e.ctrlKey))) this.acts++
+    this.keyDown(e)
+    // a key left to the browser may move the caret by itself (an arrow, a key the IME takes, Ctrl+E on a Mac): that is
+    // the reader's doing. Not one that only holds a modifier, nor a command handled here (Ctrl+B leaves the selection
+    // where it is; what changes it says so through `restore`).
+    if (!MODIFIER_KEYS.has(e.key) && !e.defaultPrevented) this.acts++
+  }
+
+  private keyDown(e: KeyboardEvent) {
     if (e.isComposing || this.composing) return
     const mod = e.metaKey || e.ctrlKey
     const k = e.key.toLowerCase()
