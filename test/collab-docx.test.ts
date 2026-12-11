@@ -550,6 +550,45 @@ describe('collab docx', () => {
     for (const x of [a, b]) x.collab.close()
   })
 
+  test('typing in a cell of a table whose removal is still on its way, and does not hold: the text is in the table for both', async () => {
+    const hub = new CollabHub()
+    const a = await open(hub, 'Ann', () => 0)
+    const b = await open(hub, 'Bob', () => 0)
+    await settle([a.collab, b.collab])
+    const [, intro] = editable(a.st).map(([p]) => p.pid!)
+    const at = (st: DocState, pid: number, o: number) => {
+      const pa = String(st.blocks.findIndex((x) => x.t === 'p' && x.pid === pid))
+      return { a: { pa, o }, f: { pa, o } }
+    }
+    a.editor.input.lastSel = at(a.st, intro, 0)
+    a.editor.insertTable(1, 1)
+    await settle([a.collab, b.collab])
+    // offline, Ann takes her table back
+    a.transport.drop()
+    a.editor.undo()
+    // meanwhile Bob types in its cell, then puts a table of his own before it: two batches. The first found Ann's
+    // editor without the table and was lost there; the second makes her removal a no-op (the paragraph and her table
+    // are no longer side by side), and her table came back as it was before Bob typed in it
+    const cell = `${b.st.blocks.findIndex((x) => x.t === 'tbl')}.0.0.0`
+    opInsert(b.editor, { a: { pa: cell, o: 0 }, f: { pa: cell, o: 0 } }, 'Z')
+    await settle([b.collab])
+    b.editor.input.lastSel = at(b.st, intro, 0)
+    b.editor.insertTable(1, 1)
+    await settle([b.collab])
+    a.transport.connect()
+    await settle([a.collab, b.collab])
+    const strip = (xs: string[]) => xs.map((x) => x.split('|').slice(2).join('|'))
+    const ta = text(a.st.blocks).map((x) => x.replace(/\|[^|]*\|/, '||'))
+    expect(ta).toEqual(text(b.st.blocks).map((x) => x.replace(/\|[^|]*\|/, '||')))
+    // the second paragraph, Bob's table, the empty paragraph it came with, Ann's table with what Bob typed
+    expect(strip(ta).slice(2, 5)).toEqual(['', '', 'Z'])
+    const [ra, rb] = await Promise.all([a, b].map(async (x) => load(await x.client.call('save'))))
+    expect(strip(text(ra.st.blocks))).toEqual(strip(ta))
+    expect(strip(text(rb.st.blocks))).toEqual(strip(ta))
+    for (const x of [a, b, ra, rb]) x.client.destroy()
+    for (const x of [a, b]) x.collab.close()
+  })
+
   test('a table pasted into the middle of a paragraph: the other editor has the two halves around it too; undo makes the paragraph whole for both', async () => {
     const hub = new CollabHub()
     const a = await open(hub, 'Ann', () => 0)

@@ -37,8 +37,10 @@ export type DocxOp =
   /**
    * `set`: the paragraphs of `before` the op wrote anew (a table pasted into a paragraph leaves its first half under
    * its id): they come as `next` has them. The other paragraphs it keeps stay as each editor has them.
+   * `gone`: the paragraphs in the cells of the tables it takes away. An edit of one of them made meanwhile is not
+   * independent of the op (see `touched`).
    */
-  | { t: 'blocks'; before: BKey[]; prev: BKey | null; next: Block[]; set?: number[] }
+  | { t: 'blocks'; before: BKey[]; prev: BKey | null; next: Block[]; set?: number[]; gone?: number[] }
   | { t: 'image'; key: string; bytes: Uint8Array; ext: string }
   | { t: 'link'; key: string; url: string }
   | { t: 'call'; method: string; args: unknown[] }
@@ -521,8 +523,11 @@ export class DocxCollab implements Adapter<DocxOp> {
     const prev = c.bi > 0 ? bkey(this.st.blocks[c.bi - 1]) : null
     // (a paragraph that is in both and is another object: the edit wrote it, the others it only kept in place)
     const set = c.next.flatMap((b) => (b.t === 'p' && b.pid !== undefined && c.before.some((x) => x.t === 'p' && x.pid === b.pid && x !== b) ? [b.pid] : []))
+    // (what the cells of the tables taken away, or of the rows and columns taken out of one, held)
+    const kept = new Set(pidsOf(c.next))
+    const gone = pidsOf(c.before.filter((b) => b.t === 'tbl')).filter((pid) => !kept.has(pid))
     this.push(
-      { t: 'blocks', before: c.before.map(bkey).filter((k): k is BKey => !!k), prev, next: c.next.map((b) => this.tag(b)), ...(set.length ? { set } : {}) },
+      { t: 'blocks', before: c.before.map(bkey).filter((k): k is BKey => !!k), prev, next: c.next.map((b) => this.tag(b)), ...(set.length ? { set } : {}), ...(gone.length ? { gone } : {}) },
       [{ t: 'blocks', before: c.before, next: c.next, prev, at: c.bi }],
     )
   }
@@ -567,6 +572,10 @@ export class DocxCollab implements Adapter<DocxOp> {
         const keys = [...op.before, ...(op.prev ? [op.prev] : []), ...op.next.map(bkey).filter((k): k is BKey => !!k)]
         const out = keys.map((k) => ('p' in k ? 'p' + k.p : 't' + (k.item ?? 'n' + k.tid)))
         for (const pid of pidsOf(op.next)) out.push('p' + pid)
+        // the cells of a table it takes away too: typing in one of them, received while the removal is still on its
+        // way, went to a table that was not there, and was missing from the table when the removal did not hold
+        // (another table put between its blocks meanwhile) and the table came back as it was before that typing
+        if (Array.isArray(op.gone)) for (const pid of op.gone) out.push('p' + pid)
         return out
       }
       default:
