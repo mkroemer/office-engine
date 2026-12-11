@@ -12,7 +12,7 @@ import type { DocumentClient } from '../../core/worker/client'
 import { opDelete, opInsert, opInsertRuns, ordered, RichInput, type ReplaceOpts, type RichHost } from '../edit/input'
 import { htmlToParas, type PastedCell, type PastedPara } from '../../core/html'
 import { docxBodyHtml, docxToText } from '../file/text'
-import { cellsIn, deleteCol, deleteRow, distributeCols, gridOf, insertCol, insertRow, mergeCells, newTable, patchCells, rectOf, setBorders, tableFromRows, unmergeCell, type BorderPreset, type CellRect } from './tables'
+import { cellsIn, deleteCol, deleteRow, distributeCols, gridOf, insertCol, insertRow, mergeCells, newTable, notElsewhere, patchCells, rectOf, sameBlock, setBorders, tableFromRows, unmergeCell, type BorderPreset, type CellRect } from './tables'
 import { changeSpans, hasChanges, resolveRuns, trackEdit } from './track'
 import type { Lines } from './paginate'
 import { collapsed, deleteRange, formatRange, linkSpan, markRange, normalize, plen, rebaseRuns, rlen, runAt, runsText, shiftPa, splitRuns, type Pos, type RRun, type Sel } from '../edit/rich'
@@ -832,10 +832,30 @@ export class DocxEditor implements RichHost<Paragraph> {
     return empty
   }
 
-  /** table undo / redo: paragraphs still in place keep their current text (edited since, maybe by collaborators) */
+  /**
+   * how many blocks from `bi` on are blocks of `list`: as many as it holds, unless a collaborator's edit took some away
+   * or put others between them (those stay)
+   */
+  private runOf(list: Block[], bi: number): number {
+    // each block of the list stands for one (another part of the same paragraph, after it, is not one of them)
+    const left = [...list]
+    let n = 0
+    for (; bi + n < this.st.blocks.length; n++) {
+      const x = this.st.blocks[bi + n]
+      const j = left.includes(x) ? left.indexOf(x) : left.findIndex((b) => sameBlock(b, x))
+      if (j < 0) break
+      left.splice(j, 1)
+    }
+    return n
+  }
+
+  /**
+   * table undo / redo: paragraphs still in place keep their current text (edited since, maybe by collaborators), and a
+   * block the document holds elsewhere is not put in again
+   */
   private keepCurrent(list: Block[], bi: number, count: number): Block[] {
     const cur = new Map(this.st.blocks.slice(bi, bi + count).flatMap((b) => (b.t === 'p' && b.pid !== undefined ? [[b.pid, b] as const] : [])))
-    return list.map((b) => (b.t === 'p' && b.pid !== undefined && cur.has(b.pid) ? cur.get(b.pid)! : b))
+    return notElsewhere(this.st.blocks, bi, count, list.map((b) => (b.t === 'p' && b.pid !== undefined && cur.has(b.pid) ? cur.get(b.pid)! : b)))
   }
 
   /** counts the edits of paragraphs, here and by collaborators, to tell which came first */
@@ -903,7 +923,8 @@ export class DocxEditor implements RichHost<Paragraph> {
       const bi = this.whereNow(e.blocks.after, String(e.blocks.bi))
       // the blocks were removed by a collaborator: nothing left to undo
       if (bi === undefined) return
-      this.replaceBlocks(Number(bi), e.blocks.after.length, this.keepCurrent(e.blocks.before, Number(bi), e.blocks.after.length), e.selBefore, false)
+      const n = this.runOf(e.blocks.after, Number(bi))
+      this.replaceBlocks(Number(bi), n, this.keepCurrent(e.blocks.before, Number(bi), n), e.selBefore, false)
       this.future.push(e)
       return
     }
@@ -944,7 +965,8 @@ export class DocxEditor implements RichHost<Paragraph> {
     if (e.blocks) {
       const bi = this.whereNow(e.blocks.before, String(e.blocks.bi))
       if (bi === undefined) return
-      this.replaceBlocks(Number(bi), e.blocks.before.length, this.keepCurrent(e.blocks.after, Number(bi), e.blocks.before.length), e.selAfter, false)
+      const n = this.runOf(e.blocks.before, Number(bi))
+      this.replaceBlocks(Number(bi), n, this.keepCurrent(e.blocks.after, Number(bi), n), e.selAfter, false)
       this.history.push(e)
       return
     }
@@ -1222,6 +1244,26 @@ export class DocxEditor implements RichHost<Paragraph> {
     if (anchorP && (added.length || removed.length || changed)) {
       const list = next.filter((b): b is Paragraph => b.t === 'p' && b.pid !== undefined)
       this.sendParas(anchorP.pid!, list.map((p) => paraSpec([p])), removed.map((p) => p.pid!))
+    } else if (!anchorP && (added.length || removed.length)) {
+      // no paragraph of the range stays (a table and the empty paragraph after it, taken away or brought back by a
+      // collaborator's edit or the undo of it): those going are taken out on their own, those coming are written after
+      // the paragraph before the range (the tables of the range, written next, go right after that paragraph, in front
+      // of them), else before the one after it
+      if (removed.length) this.sendParas(removed[0].pid!, [], removed.slice(1).map((p) => p.pid!))
+      if (added.length) {
+        const near = (from: number, step: number) => {
+          for (let i = from; i >= 0 && i < this.st.blocks.length; i += step) {
+            const b = this.st.blocks[i]
+            if (b.t === 'p' && b.pid !== undefined) return this.partsOf(this.st.blocks, b.pid, i)
+          }
+          return null
+        }
+        const specs = added.map((p) => paraSpec([p]))
+        const prev = near(bi - 1, -1)
+        const after = prev ? null : near(bi + next.length, 1)
+        if (prev) this.sendParas(prev[0].pid!, [paraSpec(prev), ...specs])
+        else if (after) this.sendParas(after[0].pid!, [...specs, paraSpec(after)])
+      }
     }
     for (const b of before) if (b.t === 'tbl' && !nextKeys.has(key(b)) && (b.tid !== undefined || b.item !== undefined)) this.send('docx.table', { tid: b.tid ?? -1, item: b.item, spec: null }, [], [])
     next.forEach((b, i) => {

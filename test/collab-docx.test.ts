@@ -473,6 +473,83 @@ describe('collab docx', () => {
     for (const x of [a, b]) x.collab.close()
   })
 
+  test('a redo of a table insert whose undo a collaborator\'s table made a no-op does not put the table in twice', async () => {
+    const hub = new CollabHub()
+    const a = await open(hub, 'Ann', () => 0)
+    const b = await open(hub, 'Bob', () => 0)
+    await settle([a.collab, b.collab])
+    const [, intro] = editable(a.st).map(([p]) => p.pid!)
+    const at = (st: DocState, pid: number, o: number) => {
+      const pa = String(st.blocks.findIndex((x) => x.t === 'p' && x.pid === pid))
+      return { a: { pa, o }, f: { pa, o } }
+    }
+    b.editor.input.lastSel = at(b.st, intro, 0)
+    b.editor.insertTable(1, 1)
+    await settle([a.collab, b.collab])
+    // offline, Bob takes his table back
+    b.transport.drop()
+    b.editor.undo()
+    // Ann's table goes between the paragraph and Bob's first: Bob's undo, sequenced after it, finds them apart and does nothing
+    a.editor.input.lastSel = at(a.st, intro, 0)
+    a.editor.insertTable(1, 1)
+    await settle([a.collab])
+    b.transport.connect()
+    await settle([a.collab, b.collab])
+    // Bob's table is still there: his redo has nothing to bring back
+    b.editor.redo()
+    await settle([a.collab, b.collab])
+    for (const x of [a, b]) {
+      const tids = x.st.blocks.flatMap((t) => (t.t === 'tbl' ? [t.tid] : []))
+      expect(new Set(tids).size).toBe(tids.length)
+    }
+    const strip = (xs: string[]) => xs.map((x) => x.split('|').slice(2).join('|'))
+    const ta = text(a.st.blocks).map((x) => x.replace(/\|[^|]*\|/, '||'))
+    expect(ta).toEqual(text(b.st.blocks).map((x) => x.replace(/\|[^|]*\|/, '||')))
+    // what is on screen is what the files hold
+    const [ra, rb] = await Promise.all([a, b].map(async (x) => load(await x.client.call('save'))))
+    expect(strip(text(ra.st.blocks))).toEqual(strip(ta))
+    expect(strip(text(rb.st.blocks))).toEqual(strip(ta))
+    for (const x of [a, b, ra, rb]) x.client.destroy()
+    for (const x of [a, b]) x.collab.close()
+  })
+
+  test('undoing a table insert that added an empty paragraph after it, the paragraph before it joined away meanwhile: the files lose the empty paragraph too', async () => {
+    const hub = new CollabHub()
+    const a = await open(hub, 'Ann', () => 0)
+    const b = await open(hub, 'Bob', () => 0)
+    await settle([a.collab, b.collab])
+    const [, intro] = editable(a.st).map(([p]) => p.pid!)
+    const at = (st: DocState, pid: number, o: number) => {
+      const pa = String(st.blocks.findIndex((x) => x.t === 'p' && x.pid === pid))
+      return { a: { pa, o }, f: { pa, o } }
+    }
+    // two tables after the second paragraph: the second insert, a table before a table, adds an empty paragraph between
+    b.editor.input.lastSel = at(b.st, intro, 0)
+    b.editor.insertTable(1, 1)
+    await settle([a.collab, b.collab])
+    b.editor.input.lastSel = at(b.st, intro, 0)
+    b.editor.insertTable(1, 1)
+    await settle([a.collab, b.collab])
+    // offline, Bob takes the second table back; Ann's join of the paragraph before it is sequenced first: the undo
+    // keeps no paragraph of what it replaces (the table and the empty paragraph go, nothing comes)
+    b.transport.drop()
+    b.editor.undo()
+    opBackspace(a.editor, at(a.st, intro, 0))
+    await settle([a.collab])
+    b.transport.connect()
+    await settle([a.collab, b.collab])
+    const strip = (xs: string[]) => xs.map((x) => x.split('|').slice(2).join('|'))
+    const ta = text(a.st.blocks).map((x) => x.replace(/\|[^|]*\|/, '||'))
+    expect(ta).toEqual(text(b.st.blocks).map((x) => x.replace(/\|[^|]*\|/, '||')))
+    // the joined paragraph, then the first table's cell
+    expect(strip(ta).slice(0, 3)).toEqual(['Quarterly ReportThis document shows bold, italic, underlined red and large text. Visit example.com.', '', '1. Highlights'])
+    const [ra, rb] = await Promise.all([a, b].map(async (x) => load(await x.client.call('save'))))
+    expect(strip(text(ra.st.blocks))).toEqual(strip(ta))
+    expect(strip(text(rb.st.blocks))).toEqual(strip(ta))
+    for (const x of [a, b, ra, rb]) x.client.destroy()
+    for (const x of [a, b]) x.collab.close()
+  })
+
   test('a style updated to match the selection: its paragraphs follow for everyone, in the files too, and undo takes it back', async () => {
     const hub = new CollabHub()
     const a = await open(hub, 'Ann', () => 5)

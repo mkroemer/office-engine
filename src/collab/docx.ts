@@ -15,6 +15,7 @@ import type { DocumentClient } from '../core/worker/client'
 import type { Methods } from '../core/worker/protocol'
 import type { DocState, DocxCommit, DocxEditor } from '../react/docx/DocxEditor'
 import { domFromPos, paraRanges } from '../react/edit/input'
+import { notElsewhere } from '../react/docx/tables'
 import { normalize, plen, runsText, splitRuns, textDiff, type Pos, type RRun, type Sel } from '../react/edit/rich'
 import { watchHost } from './hosts'
 import type { Adapter, ApplyResult } from './session'
@@ -707,6 +708,9 @@ export class DocxCollab implements Adapter<DocxOp> {
       const cur = new Map(before.flatMap((b) => (b.t === 'p' && b.pid !== undefined ? [[b.pid, b] as const] : [])))
       const had = new Set(op.before.flatMap((k) => ('p' in k ? [k.p] : [])))
       next = next.flatMap((b) => (b.t === 'p' && b.pid !== undefined && had.has(b.pid) ? (cur.has(b.pid) ? [cur.get(b.pid)!] : []) : [b]))
+      // nor is a block put in twice: one this op brings back may still be there, elsewhere (its removal found another
+      // table between its blocks, the collaborator's undo of it then did nothing, their redo does the same)
+      next = notElsewhere(this.st.blocks, bi, count, next)
       ed.replaceBlocks(bi, count, next, null, false)
       return [{ t: 'blocks', before, next, prev: bi > 0 ? bkey(this.st.blocks[bi - 1]) : null }]
     }
