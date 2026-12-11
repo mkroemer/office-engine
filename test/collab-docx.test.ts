@@ -54,9 +54,47 @@ const text = (blocks: Block[]): string[] =>
 /** editable top-level paragraphs */
 const editable = (st: DocState) => st.blocks.map((b, i) => [b, i] as const).filter(([b]) => b.t === 'p' && b.pid !== undefined && !b.ro) as [Paragraph, number][]
 
+/**
+ * What a step of the fuzz test does is told by a number drawn for it: insert < 0.45 < delete < 0.6 < Enter < 0.7 < join
+ * < 0.77 < bold < 0.85 < link < 0.87 < table < 0.89 < cell < 0.92 < undo < 0.96 < redo. A mix maps that number: the
+ * usual one leaves it alone, the others draw more of what the usual one hardly ever puts together.
+ */
+const MIXES = {
+  plain: { steps: 120, map: (x: number) => x },
+  // half the steps insert a table, type in a cell, undo or redo: 49 of 1000 seeds differed before #95 (a table put in
+  // twice by a redo, an undo that took a collaborator's table, an empty paragraph left in the file)
+  tables: { steps: 160, map: (x: number) => (x < 0.5 ? 0.87 + (x / 0.5) * 0.13 : (x - 0.5) / 0.5) },
+  // typing in cells, undo and redo, a table now and then: 3 of 1500 seeds differed before #95 (typing in a cell of a
+  // table whose removal was still on its way)
+  cells: { steps: 120, map: (x: number) => (x < 0.08 ? 0.88 : x < 0.5 ? 0.9 : x < 0.75 ? 0.93 : 0.97) },
+}
+type Mix = keyof typeof MIXES
+
+/**
+ * The seeds of each mix. A seed says what is tried, not how the timers interleave it: a rare difference shows in one
+ * run of thousands. `FUZZ_SEEDS=3000 FUZZ_MIX=tables bun test test/collab-docx.test.ts -t converge` runs that many
+ * seeds of one mix (from `FUZZ_FROM`, 1 if not given) instead; `FUZZ_MIX` alone, the suite's seeds of that mix. See
+ * docs/development.md.
+ */
+const SUITE: [Mix, number[]][] = [
+  ['plain', [3, 8, 21, 55, 77, 101, 131, 202]],
+  ['tables', [25, 42, 134, 141, 145, 211]],
+  ['cells', [99, 334, 961, 1122]],
+]
+const RUNS = ((): [Mix, number[]][] => {
+  const { FUZZ_MIX: only, FUZZ_SEEDS: seeds, FUZZ_FROM: first } = process.env
+  // (said, not passed over: a sweep that runs the suite's few seeds, or none, looks like one that found nothing)
+  if (only !== undefined && !Object.hasOwn(MIXES, only)) throw new Error(`FUZZ_MIX: ${only} is not one of ${Object.keys(MIXES).join(', ')}`)
+  const count = seeds === undefined ? 0 : Number(seeds)
+  const from = first === undefined ? 1 : Number(first)
+  if (!Number.isInteger(count) || count < 0 || !Number.isInteger(from) || from < 0) throw new Error('FUZZ_SEEDS and FUZZ_FROM are whole numbers, 0 or more')
+  if (count) return [[(only ?? 'plain') as Mix, Array.from({ length: count }, (_, i) => from + i)]]
+  return only ? SUITE.filter(([mix]) => mix === only) : SUITE
+})()
+
 describe('collab docx', () => {
-  for (const start of [3, 8, 21, 55, 77, 101, 131, 202]) {
-    test(`concurrent typing, splitting, joining and formatting converge (seed ${start})`, async () => {
+  for (const [mix, start] of RUNS.flatMap(([m, seeds]) => seeds.map((s) => [m, s] as const))) {
+    test(`concurrent typing, splitting, joining and formatting converge (seed ${start}${mix === 'plain' ? '' : `, mostly ${mix}`})`, async () => {
       let seed = start
       const rand = () => ((seed = (seed * 1664525 + 1013904223) % 4294967296) / 4294967296)
       const hub = new CollabHub()
@@ -65,7 +103,9 @@ describe('collab docx', () => {
       await settle([a.collab, b.collab])
       // the steps taken, said when the copies differ: the interleaving comes from the timers and is not replayed
       const steps: string[] = []
-      for (let i = 0; i < 120; i++) {
+      // steps that typed in a cell: the mix made of those must have had a table to type in
+      let inCells = 0
+      for (let i = 0; i < MIXES[mix].steps; i++) {
         const who = rand() < 0.5 ? a : b
         const paras = editable(who.st)
         // both users often work in the same few paragraphs
@@ -73,7 +113,7 @@ describe('collab docx', () => {
         const pa = String(bi)
         const n = plen(p.runs as RRun[])
         const o = Math.floor(rand() * (n + 1))
-        const x = rand()
+        const x = MIXES[mix].map(rand())
         steps.push(`${i} ${who === a ? 'Ann' : 'Bob'} x=${x.toFixed(3)} ${p.pid}@${o}/${n} block ${bi}`)
         const at = (o: number) => ({ a: { pa, o }, f: { pa, o } })
         if (x < 0.45) opInsert(who.editor, at(o), who === a ? 'a' + i : 'B' + i)
@@ -92,7 +132,10 @@ describe('collab docx', () => {
         } else if (x < 0.92) {
           // type into a table cell
           const ti = who.st.blocks.findIndex((b) => b.t === 'tbl')
-          if (ti >= 0) opInsert(who.editor, { a: { pa: `${ti}.0.0.0`, o: 0 }, f: { pa: `${ti}.0.0.0`, o: 0 } }, 'c' + i)
+          if (ti >= 0) {
+            inCells++
+            opInsert(who.editor, { a: { pa: `${ti}.0.0.0`, o: 0 }, f: { pa: `${ti}.0.0.0`, o: 0 } }, 'c' + i)
+          }
         } else if (x < 0.96) who.editor.undo()
         else who.editor.redo()
         if (rand() < 0.5) await sleep(Math.floor(rand() * 4))
@@ -101,9 +144,11 @@ describe('collab docx', () => {
       // pid + text (the style id on a model paragraph is display state: compared on the saved files)
       const ta = text(a.st.blocks).map((x) => x.replace(/\|[^|]*\|/, '||'))
       const tb = text(b.st.blocks).map((x) => x.replace(/\|[^|]*\|/, '||'))
-      expect(ta.join('\n')).toMatch(/[aB]\d+/)
+      // (something was typed and is still there; the mix that types in cells only may have undone it all: it did type)
+      if (mix === 'cells') expect(inCells).toBeGreaterThan(0)
+      else expect(ta.join('\n')).toMatch(/[aB]\d+/)
       if (ta.join('\n') !== tb.join('\n')) {
-        console.log(`seed ${start}: the copies differ. The last steps (x: insert < 0.45 < delete < 0.6 < Enter < 0.7 < join < 0.77 < bold < 0.85 < link < 0.87 < table < 0.89 < cell < 0.92 < undo < 0.96 < redo):`)
+        console.log(`seed ${start} (${mix}): the copies differ. The last steps (x: insert < 0.45 < delete < 0.6 < Enter < 0.7 < join < 0.77 < bold < 0.85 < link < 0.87 < table < 0.89 < cell < 0.92 < undo < 0.96 < redo):`)
         console.log(steps.slice(-40).join('\n'))
         console.log("the room's last batches:")
         for (const bt of hub.rooms.get('d')!.log.slice(-16)) console.log(JSON.stringify(bt).slice(0, 800))
