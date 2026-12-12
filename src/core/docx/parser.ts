@@ -995,6 +995,10 @@ export class DocxDocument {
     if (settings) {
       const on = (e: XEl | undefined) => !!e && e.a.val !== '0' && e.a.val !== 'false' && e.a.val !== 'off'
       doc.evenOdd = on(kid(settings, 'evenAndOddHeaders'))
+      // (a stop every 0 pt is none: Word's half inch then; 22 in is the widest page Word has)
+      const tab = num(kid(settings, 'defaultTabStop')?.a.val)
+      if (tab !== undefined && tab >= 20 && tab <= 31680) doc.tabStop = tab / 20
+      doc.ulTrail = on(path(settings, 'compat', 'ulTrailSpace'))
       for (const [k, tag] of [['foot', 'footnotePr'], ['end', 'endnotePr']] as const) {
         const pr = kid(settings, tag)
         const fmt = kid(pr, 'numFmt')?.a.val
@@ -1019,6 +1023,10 @@ export class DocxDocument {
   evenRefs: { header?: string; footer?: string } = {}
   /** the file sets different headers / footers for odd and even pages */
   evenOdd = false
+  /** the default tab stop of the file, pt (w:defaultTabStop); undefined: Word's half inch */
+  tabStop?: number
+  /** the file has the lines under text drawn under the spaces a line ends with (w:ulTrailSpace) */
+  ulTrail = false
   /** number format and first number of footnotes / endnotes (settings.xml; Word's defaults otherwise) */
   noteFmt = { foot: 'decimal', end: 'lowerRoman' }
   noteStart = { foot: 1, end: 1 }
@@ -1106,6 +1114,8 @@ export class DocxDocument {
       font: this.styles.docRs.font ?? '"Times New Roman", serif',
       sz: this.styles.docRs.sz ?? 10,
       styles: this.styles.quickStyles(),
+      ...(this.tabStop !== undefined ? { tab: this.tabStop } : {}),
+      ...(this.ulTrail ? { ulTrail: true } : {}),
     }
     let pending: Block[] = []
     let finalSect: XEl | undefined
