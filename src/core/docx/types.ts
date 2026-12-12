@@ -587,6 +587,10 @@ export interface DocxMeta {
   /** body default font (CSS) and size */
   font?: string
   sz?: number
+  /** where a tab goes without a tab stop set: every so many pt from the text margin (w:defaultTabStop); absent: half an inch */
+  tab?: number
+  /** lines under text go on under the spaces a line ends with (w:ulTrailSpace: Word's "draw underline on trailing spaces") */
+  ulTrail?: boolean
   /** final page setup known (end of document reached) */
   final?: boolean
   /** how the last section (the body's sectPr) starts after the one before it: 'nextPage', 'continuous'… */
