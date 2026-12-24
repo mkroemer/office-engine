@@ -533,6 +533,7 @@ describe('lists', () => {
     const list = (...x: string[]) => `<text:list>${x.join('')}</text:list>`
     const top = (style: string, attrs: string, ...x: string[]) => `<text:list text:style-name="${style}"${attrs}>${x.join('')}</text:list>`
     const numbered = (t: string) => `<text:numbered-paragraph text:list-id="n1">${P(t, 'InZ')}</text:numbered-paragraph>`
+    const single = (t: string) => `<text:numbered-paragraph text:list-id="nn" text:style-name="N">${P(t)}</text:numbered-paragraph>`
     const heading = (t: string) => `<text:h text:style-name="Heading_20_1" text:outline-level="1">${t}</text:h>`
     const oneLevel = STYLES.replace(/<text:outline-style.*?<\/text:outline-style>/s, `<text:outline-style style:name="Outline">${level(1).replace('list-level-style-number', 'outline-level-style')}</text:outline-style>`)
     const indent = (d: Doc, t: string) => (d.select(t, 0, 1), d.ed.indent(1))
@@ -560,6 +561,17 @@ describe('lists', () => {
       },
       { what: 'the list gone on from is no longer there', body: top('N', ' xml:id="l1"', item(P('A'))) + top('N', ' text:continue-list="l1"', item(P('D'))), edits: [(d) => toggle(d, 'A')], shows: 'A 1.D', not: /continue-/ },
       { what: 'and it went on from another', body: top('N', ' xml:id="l0"', item(P('Z'))) + top('N', ' xml:id="l1" text:continue-list="l0"', item(P('A'))) + top('N', ' text:continue-list="l1"', item(P('D'))), edits: [(d) => toggle(d, 'A')], shows: '1.Z A 2.D', has: /text:continue-list="l0"/ },
+      {
+        what: 'one of a chain is no longer there, and one with only a header went on from it',
+        body: top('N', ' xml:id="zero"', item(P('Z'))) + top('N', ' xml:id="aa" text:continue-list="zero"', item(P('A'))) + top('N', ' xml:id="bb" text:continue-list="aa"', `<text:list-header>${P('H')}</text:list-header>`) + top('N', ' text:continue-list="bb"', item(P('B'))),
+        edits: [(d) => toggle(d, 'A')],
+        shows: '1.Z A H 2.B',
+        has: /xml:id="bb" text:continue-list="zero"/,
+      },
+      { what: 'the one before it is no longer there: it does not go on from an earlier one', body: top('N', '', item(P('X'))) + top('N', '', item(P('A'))) + top('N', ' text:continue-numbering="true"', item(P('B'))), edits: [(d) => toggle(d, 'A')], shows: '1.X A 1.B', not: /continue-/ },
+      { what: 'one that starts again itself, where nothing was changed', body: top('N', '', item(P('X'))) + top('N', ' text:continue-numbering="true"', item(P('A')).replace('>', ' text:start-value="4">')) + P('Last'), edits: [(d) => toggle(d, 'Last'), (d) => toggle(d, 'Last')], shows: '1.X 4.A Last', has: /text:continue-numbering="true"><text:list-item text:start-value="4">/ },
+      { what: 'numbered paragraphs: one further in', body: single('A') + single('B') + single('C'), edits: [(d) => indent(d, 'A')], shows: '1.A 2.B 3.C', has: /<text:numbered-paragraph text:list-id="nn" text:level="2" text:style-name="N"><text:p/, not: /<text:list / },
+      { what: 'numbered paragraphs: a new one', body: single('A') + single('BX') + single('C'), edits: [(d) => void opEnter(d.ed, d.select('BX', 1))], shows: '1.A 2.B 3.X 4.C', not: /<text:list / },
       { what: 'below a level without a number', body: top('M', '', item(P('A'), list(item(P('B')))), item(P('C'), list(item(P('D'))))), shows: 'A 1.B C 1.D' },
     ]
     for (const { what, body, edits = [], shows, has, not, styles } of cases) {

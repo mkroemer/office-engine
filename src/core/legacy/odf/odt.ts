@@ -101,8 +101,8 @@ interface ListInst {
 interface TopList {
   /** the numberings by list style; a list that goes on from another by its id has the same ones */
   insts: Map<ONode, ListInst>
-  /** goes on from the last list of its style */
-  cont?: boolean
+  /** paragraphs numbered by themselves: no list goes on from the last of them */
+  single?: boolean
 }
 
 interface ListCtx {
@@ -283,7 +283,7 @@ export class OdtConverter implements DrawHost, TableHost {
             break
           case 'text:numbered-paragraph': {
             const id = n.attrs['text:list-id']
-            const top = this.topList(id, id)
+            const top = { ...this.topList(id, id), single: true }
             const lc: ListCtx = { level: Math.max(0, Math.min(8, Number(n.attrs['text:level'] ?? 1) - 1)), styleName: n.attrs['text:style-name'], top }
             for (const p of children(n)) if (p.name === 'text:p' || p.name === 'text:h') this.paragraph(p, out, { ...ctx, list: lc }, true)
             break
@@ -424,8 +424,7 @@ export class OdtConverter implements DrawHost, TableHost {
     if (parent) top = parent.top
     else {
       const from = n.attrs['text:continue-list']
-      top = this.topList(n.attrs['xml:id'] ?? n.attrs['text:id'], from)
-      top.cont = !from && n.attrs['text:continue-numbering'] === 'true'
+      top = this.topList(n.attrs['xml:id'] ?? n.attrs['text:id'], from, n.attrs['text:continue-numbering'] === 'true')
     }
     const lc: ListCtx = { level: parent ? parent.level + 1 : 0, styleName: n.attrs['text:style-name'] ?? parent?.styleName, top }
     const inner: BlockCtx = { ...ctx, list: lc }
@@ -447,9 +446,9 @@ export class OdtConverter implements DrawHost, TableHost {
     }
   }
 
-  /** a top-level list by its id, going on from the one with the id `from` */
-  private topList(id?: string, from?: string): TopList {
-    const insts = (from && this.listById.get(from)) || new Map<ONode, ListInst>()
+  /** a top-level list by its id, going on from the one with the id `from`, or else (`cont`) from the last of each style */
+  private topList(id?: string, from?: string, cont = false): TopList {
+    const insts = (from && this.listById.get(from)) || new Map(!from && cont ? this.lastList : [])
     if (id) this.listById.set(id, insts)
     return { insts }
   }
@@ -458,7 +457,7 @@ export class OdtConverter implements DrawHost, TableHost {
   private count(top: TopList, ls: ONode, lvl: number, start?: number): ListInst {
     let inst = top.insts.get(ls)
     if (!inst) {
-      inst = (top.cont && this.lastList.get(ls)) || { style: ls, numId: this.num.restart(ls), counters: [], used: false }
+      inst = { style: ls, numId: this.num.restart(ls), counters: [], used: false }
       top.insts.set(ls, inst)
     }
     if (start !== undefined) {
@@ -475,7 +474,7 @@ export class OdtConverter implements DrawHost, TableHost {
     c[lvl] = c[lvl] === undefined ? (start ?? this.num.levels(ls)[lvl].start) : c[lvl]! + 1
     c.length = lvl + 1
     inst.used = true
-    this.lastList.set(ls, inst)
+    if (!top.single) this.lastList.set(ls, inst)
     return inst
   }
 

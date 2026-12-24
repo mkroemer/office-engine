@@ -156,6 +156,8 @@ export const patched = (tag: string, attrs: Record<string, string | undefined>):
 const attrOf = (tag: string, name: string): string | undefined => getAttr(rootEl(parseRaw(tag.replace(/>$/, '/>')))!, name)
 const nameOf = (tag: string) => /^<([^\s/>]+)/.exec(tag)![1]
 
+/** a paragraph that is numbered by itself, with others of its text:list-id */
+const isSingle = (c: Cont) => nameOf(c.tag) === 'text:numbered-paragraph'
 const lastOf = (path: Cont[], kind: Cont['kind']): Cont | undefined => path.filter((c) => c.kind === kind).pop()
 
 /** the content of `root` with the blocks it holds now */
@@ -214,10 +216,21 @@ export function writeFlow(host: BlockHost, root: ONode, blocks: Block[]): string
     const style = host.listStyle(num.id)
     return { kind: 'list', tag: style !== undefined && style !== inside?.style ? `<text:list text:style-name="${escAttr(style)}">` : '<text:list>', style: style ?? inside?.style, nums: new Set([num.id]), opened: 0, changed: true, count: 0 }
   }
+  /** the text:list-id of the paragraphs that are numbered by themselves, by their numbering */
+  const singles = new Map<string, string>()
+  for (const c of conts.values()) {
+    const id = isSingle(c) ? c.node!.attrs['text:list-id'] : undefined
+    if (id !== undefined) for (const n of c.nums!) singles.set(n, id)
+  }
+  const newSingle = (num: Num, id: string): Cont => {
+    const style = host.listStyle(num.id)
+    const tag = `<text:numbered-paragraph text:list-id="${escAttr(id)}" text:level="${num.level + 1}"${style === undefined ? '' : ` text:style-name="${escAttr(style)}"`}>`
+    return { kind: 'list', tag, style, nums: new Set([num.id]), opened: 0, changed: true, count: 0 }
+  }
   /** the place of a numbered paragraph next to a block with the path `p`, `ahead` of it or after it (undefined: not in its list) */
   const beside = (num: Num, p: Cont[], ahead = false): Cont[] | undefined => {
     const lists = p.map((c, i) => (c.kind === 'list' ? i : -1)).filter((i) => i >= 0)
-    if (!lists.length || !lists.some((i) => p[i].nums!.has(num.id)) || p.some((c) => c.node?.name === 'text:numbered-paragraph')) return undefined
+    if (!lists.length || !lists.some((i) => p[i].nums!.has(num.id)) || p.some(isSingle)) return undefined
     const l = num.level
     if (l < lists.length && p[lists[l]].nums!.has(num.id)) return [...p.slice(0, lists[l] + 1), newItem()]
     if (l === 0) return undefined
@@ -262,7 +275,7 @@ export function writeFlow(host: BlockHost, root: ONode, blocks: Block[]): string
     let end = -1
     for (let i = from; i < next.length && at < level; i++) {
       const c = next[i]
-      if (c.kind === 'box' || c.node?.name === 'text:numbered-paragraph') break
+      if (c.kind === 'box' || isSingle(c)) break
       if (c.kind !== 'list') continue
       if (!c.nums!.has(num.id)) break
       at++
@@ -295,6 +308,7 @@ export function writeFlow(host: BlockHost, root: ONode, blocks: Block[]): string
     const was = b.id ? host.numOf(b.id) : undefined
     let p: Cont[] | undefined
     if (stays(j)) p = paths[leaf]
+    else if (b.num && singles.has(b.num.id)) p = [...base, newSingle(b.num, singles.get(b.num.id)!)]
     else if (b.num) {
       if (prev && starts(prev, base)) p = beside(b.num, prev)
       if (!p && nextPath && starts(nextPath, base) && !prev?.includes(nextPath[base.length])) p = beside(b.num, nextPath, next > j)
@@ -364,12 +378,22 @@ export function writeFlow(host: BlockHost, root: ONode, blocks: Block[]): string
   const seen = new Set<string>()
   let topBefore: Cont | undefined
   const says = (tag: string, attr: string) => new RegExp(`\\stext:${attr}\\s*=`).test(tag)
-  /** the ids of lists that are gone: what went on from one goes on from the list before it */
-  const gone = new Set<string>()
+  /** the lists that are gone, by their ids: what went on from one goes on from the one that did */
+  const gone = new Map<string, string | undefined>()
   for (const c of conts.values()) {
     const id = c.kind === 'list' && !used.has(c) ? host.listId(c.tag) : undefined
-    if (id !== undefined) gone.add(id)
+    if (id !== undefined) gone.set(id, attrOf(c.tag, 'text:continue-list'))
   }
+  const lost = [...conts.values()].some((c) => c.kind === 'list' && !used.has(c))
+  if (gone.size)
+    for (const c of used) {
+      const id = c.kind === 'list' && says(c.tag, 'continue-list') ? attrOf(c.tag, 'text:continue-list') : undefined
+      let to = id
+      for (let n = gone.size; to !== undefined && gone.has(to); n--) to = n ? gone.get(to) : undefined
+      if (to === id) continue
+      c.tag = patched(c.tag, { 'text:continue-list': to })
+      c.changed = true
+    }
   /** the tables, written here: the lists in their cells count too */
   const tables = new Map<number, string>()
   for (const e of entries) {
@@ -381,14 +405,9 @@ export function writeFlow(host: BlockHost, root: ONode, blocks: Block[]): string
     const item = e.path[k + 1]
     const from = host.numbered.get(num.id)
     // (these are numbered by an id of their own: text:list-id)
-    const single = top.node?.name === 'text:numbered-paragraph'
-    if (gone.size && !single && !top.count && says(top.tag, 'continue-list') && gone.has(attrOf(top.tag, 'text:continue-list') ?? '')) {
-      top.tag = patched(top.tag, { 'text:continue-list': undefined })
-      top.changed = true
-    }
+    const single = isSingle(top)
     /** the id of the list to go on from; one of the file is given one only when another list stands between */
     const idOf = (c: Cont): string | undefined => {
-      if (c.node?.name === 'text:numbered-paragraph') return undefined
       if (host.listId(c.tag) === undefined && !c.done && (!c.node || c !== topBefore)) {
         c.tag = patched(c.tag, { 'xml:id': host.newId() })
         c.changed = true
@@ -399,7 +418,7 @@ export function writeFlow(host: BlockHost, root: ONode, blocks: Block[]): string
     if (from && from === top && topBefore !== top) idOf(top)
     // (one of the file that goes on from the list before it, where a new list is that now)
     const other = says(top.tag, 'continue-numbering') && !!topBefore && topBefore !== from && !topBefore.node
-    if (from && from !== top && !single && !top.count && !says(top.tag, 'continue-list') && (other || !says(top.tag, 'continue-numbering'))) {
+    if (from && from !== top && !single && !isSingle(from) && !top.count && !says(top.tag, 'continue-list') && (other || !says(top.tag, 'continue-numbering'))) {
       const id = idOf(from)
       top.tag = patched(top.tag, id === undefined ? { 'text:continue-numbering': 'true' } : { 'text:continue-list': id, 'text:continue-numbering': undefined })
       top.changed = true
@@ -411,10 +430,15 @@ export function writeFlow(host: BlockHost, root: ONode, blocks: Block[]): string
         item.changed = true
       }
     }
+    // (what it went on from is gone, and it would go on from one before that)
+    if (lost && !from && !single && !top.count && says(top.tag, 'continue-numbering') && !(item && says(item.tag, 'start-value')) && [...host.numbered].some(([n, c]) => !isSingle(c) && host.listStyle(n) === host.listStyle(num.id))) {
+      top.tag = patched(top.tag, { 'text:continue-numbering': undefined })
+      top.changed = true
+    }
     // (a list in a cell is written before what goes on from it)
-    if (host.inCell && !top.node && !top.opened && host.listId(top.tag) === undefined) top.tag = patched(top.tag, { 'xml:id': host.newId() })
+    if (host.inCell && !single && !top.node && !top.opened && host.listId(top.tag) === undefined) top.tag = patched(top.tag, { 'xml:id': host.newId() })
     seen.add(num.id)
-    topBefore = top
+    if (!single) topBefore = top
     top.count++
     host.numbered.set(num.id, top)
   }
@@ -484,7 +508,8 @@ export function writeFlow(host: BlockHost, root: ONode, blocks: Block[]): string
     else if (tables.has(e.block)) out += tables.get(e.block)!
     else {
       const list = lastOf(next, 'list')
-      out += host.write(blocks[e.block], master[e.block], list && { style: list.style, level: next.filter((c) => c.kind === 'list').length - 1 })
+      const level = list && isSingle(list) ? Number(attrOf(list.tag, 'text:level') ?? 1) : next.filter((c) => c.kind === 'list').length
+      out += host.write(blocks[e.block], master[e.block], list && { style: list.style, level: level - 1 })
     }
     last = { ...e, path: next }
   }

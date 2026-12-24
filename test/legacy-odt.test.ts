@@ -413,6 +413,10 @@ describe('OpenDocument text → DOCX', () => {
     const part = (attrs: string, ...x: string[]) => `<text:list text:style-name="T"${attrs}>${x.join('')}</text:list><text:p>-</text:p>`
     const parts = await odt({ auto, body: part(' xml:id="l1"', '<text:list-header><text:p>H</text:p></text:list-header>') + part(' text:continue-list="l1"', item('A')) + part('', item('N')) + part(' text:continue-list="l1"', item('B')) })
     expect((await open(parts)).paras.map((p) => `${p.marker?.text ?? ''}${textOf(p)}`).filter((t) => t !== '-')).toEqual(['H', '1.A', '1.N', '2.B'])
+    // (and when it goes on from the last list; numbered paragraphs are not that)
+    const single = (t: string) => `<text:numbered-paragraph text:list-id="n" text:style-name="T"><text:p>${t}</text:p></text:numbered-paragraph>`
+    const last = await odt({ auto, body: part('', item('A')) + part(' xml:id="l2" text:continue-numbering="true"', '<text:list-header><text:p>H</text:p></text:list-header>') + part(' text:continue-list="l2"', item('B')) + single('X') + single('Y') + part(' text:continue-numbering="true"', item('C')) })
+    expect((await open(last)).paras.map((p) => `${p.marker?.text ?? ''}${textOf(p)}`).filter((t) => t !== '-')).toEqual(['1.A', 'H', '2.B', '1.X', '2.Y', '3.C'])
     // the levels below one without a number begin again after it
     const under = (t: string, ...x: string[]) => item(t, list(...x.map((y) => item(y))))
     expect(await markers('E', item('A', list(item('B', list(under('X', 'U', 'V'), under('Y', 'W'))))))).toEqual(['1.A', 'a.B', 'X', '1.U', '2.V', 'Y', '1.W'])
