@@ -338,7 +338,7 @@ describe('paragraphs', () => {
     // (LibreOffice writes the sequences into every file)
     const first =
       '<office:forms form:automatic-focus="false" form:apply-design-mode="false"/>' +
-      `<text:tracked-changes><text:changed-region text:id="c1"><text:deletion><office:change-info><dc:creator>A</dc:creator><dc:date>2026-01-01T00:00:00</dc:date></office:change-info>${P('gone')}</text:deletion></text:changed-region></text:tracked-changes>` +
+      `<text:tracked-changes><text:changed-region xml:id="c1" text:id="c1"><text:deletion><office:change-info><dc:creator>A</dc:creator><dc:date>2026-01-01T00:00:00</dc:date></office:change-info>${P('gone')}</text:deletion></text:changed-region></text:tracked-changes>` +
       '<text:variable-decls><text:variable-decl text:name="v" office:value-type="string"/></text:variable-decls>\n' +
       '<text:sequence-decls><text:sequence-decl text:display-outline-level="0" text:name="Table"/></text:sequence-decls>' +
       '<text:user-field-decls><text:user-field-decl text:name="u" office:value-type="string" office:string-value="x"/></text:user-field-decls>'
@@ -361,6 +361,25 @@ describe('paragraphs', () => {
     expect(await now((d) => opDelete(d.ed, (d.ed.input.lastSel = { a: { pa: '0', o: 3 }, f: { pa: '1', o: 2 } })))).toBe(P('Oneree'))
     expect(await now((d) => (d.select('One', 0), d.ed.toggleList('bullet')))).toStartWith('<text:list ')
     expect(await now((d) => (d.select('One', 0), d.ed.insertTable(1, 1)))).toContain('<table:table ')
+  })
+
+  test('nor before what a cell begins with, nor after what the text ends with', async () => {
+    const first = '<office:annotation><dc:creator>A</dc:creator><dc:date>2026-01-01T00:00:00</dc:date><text:p>Note</text:p></office:annotation><table:detective/>'
+    const cell = (x: string) => `<table:table table:name="T"><table:table-column/><table:table-row><table:table-cell office:value-type="string">${x}</table:table-cell></table:table-row></table:table>`
+    const link = (n: number) => `<table:dde-link><office:dde-source office:dde-application="soffice" office:dde-topic="t${n}" office:dde-item="i"/><table:table table:name="D${n}"><table:table-column/><table:table-row><table:table-cell><text:p>linked ${n}</text:p></table:table-cell></table:table-row></table:table></table:dde-link>`
+    const links = `<table:dde-links>${link(1)}${link(2)}</table:dde-links>`
+    const file = await simple(cell(first + P('In cell')) + P('Last') + links)
+    const before = await contentOf(file)
+    let d = await open(file)
+    // (the data of the links is not text of the document)
+    expect(d.st.blocks.map((b) => (b.t === 'p' ? textOf(b) : b.t))).toEqual(['tbl', 'Last'])
+    opEnter(d.ed, d.select('In cell', 2))
+    expect((await check(d, before)).content).toContain(`${first}${P('In')}${P('<text:s/>cell')}</table:table-cell>`)
+    d = await open(file)
+    opEnter(d.ed, d.select('Last', 4))
+    await d.settle()
+    opInsert(d.ed, (d.ed.input.lastSel = { a: { pa: '2', o: 0 }, f: { pa: '2', o: 0 } }), 'More')
+    expect((await check(d, before)).content).toContain(`${P('Last')}${P('More')}${links}</office:text>`)
   })
 
   test('styles: a heading made of a paragraph, a paragraph of a heading, one the file does not have', async () => {

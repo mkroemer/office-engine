@@ -105,6 +105,8 @@ const PRELUDE = new Set([
   'table:content-validations',
   'table:label-ranges',
 ])
+/** the same for a cell */
+const CELL_PRELUDE = new Set(['table:cell-range-source', 'office:annotation', 'table:detective'])
 
 function leavesOf(host: BlockHost, root: ONode): Leaf[] {
   const out: Leaf[] = []
@@ -293,7 +295,8 @@ export function writeFlow(host: BlockHost, root: ONode, blocks: Block[]): string
       entries.push({ path: paths[done], leaf: done })
     }
   }
-  while (done < leaves.length && !leaves[done].path.length && PRELUDE.has(leaves[done].node.name)) keep(done + 1)
+  const first = host.inCell ? CELL_PRELUDE : PRELUDE
+  while (done < leaves.length && !leaves[done].path.length && first.has(leaves[done].node.name)) keep(done + 1)
   blocks.forEach((_, j) => {
     if (matched[j] >= 0) {
       keep(matched[j])
