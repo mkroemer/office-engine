@@ -126,6 +126,10 @@ export class OdtNumbering {
       text = (a['style:num-prefix'] ?? '') + nums + (a['style:num-suffix'] ?? '')
     }
     const labeled = fmt !== 'none' || text !== ''
+    if (!labeled) {
+      suff = 'nothing'
+      hanging = 0
+    }
     delete rp.u
     const ind = hanging > 0 ? ` w:hanging="${tw(hanging)}"` : hanging < 0 ? ` w:firstLine="${tw(-hanging)}"` : ' w:hanging="0"'
     const tabs = suff === 'tab' && tabPos !== undefined && Math.abs(tabPos - left) > 0.5 && tabPos > left - hanging ? `<w:tabs><w:tab w:val="num" w:pos="${tw(tabPos)}"/></w:tabs>` : ''

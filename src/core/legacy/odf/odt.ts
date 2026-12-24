@@ -94,8 +94,6 @@ interface ListInst {
   style: ONode
   numId: number
   counters: (number | undefined)[]
-  /** where levels go on after items without a number, which have counted there or let them begin again */
-  passed?: Map<number, number>
   used: boolean
 }
 
@@ -373,14 +371,13 @@ export class OdtConverter implements DrawHost, TableHost {
         const lvl = Math.min(8, lc.level)
         const L = this.num.levels(ls)[lvl]
         const extra = L.relative ? info.left : 0
-        if (numbered && L.labeled) {
+        if (numbered) {
+          // (also at a level that shows no number: it counts for the levels above it, and those below begin again)
           const inst = this.count(lc.top, ls, lvl, start)
           numPr = `<w:numPr><w:ilvl w:val="${lvl}"/><w:numId w:val="${inst.numId}"/></w:numPr>`
-          if (extra) ind = { left: extra + L.left, hanging: L.hanging }
-        } else {
-          if (numbered) this.pass(lc.top, ls, lvl)
-          ind = { left: extra + L.left, first: 0 }
+          if (extra && L.labeled) ind = { left: extra + L.left, hanging: L.hanging }
         }
+        if (!numbered || !L.labeled) ind = { left: extra + L.left, first: 0 }
         if (!L.relative) {
           // in the label alignment mode, indents set on the paragraph (or its named style) win over the list's
           if (pp.left !== undefined || pp.first !== undefined) ind = undefined
@@ -451,37 +448,14 @@ export class OdtConverter implements DrawHost, TableHost {
     }
   }
 
-  /** the numbering instance of a list style in a list */
-  private instOf(top: TopList, ls: ONode): ListInst {
+  /** counts a numbered paragraph of a list at a level; returns the numbering instance it shows in */
+  private count(top: TopList, ls: ONode, lvl: number, start?: number): ListInst {
     let inst = top.insts.get(ls)
     if (!inst) {
       const cont = top.cont === 'last' ? this.lastList.get(ls) : top.cont
       inst = cont && cont.style === ls ? cont : { style: ls, numId: this.num.restart(ls), counters: [], used: false }
       top.insts.set(ls, inst)
     }
-    return inst
-  }
-
-  /**
-   * An item at a level that shows no number: the levels above it that have none yet count one, and those below begin
-   * again, as with a number. The paragraph is not numbered in the DOCX, so the next item at such a level says where it
-   * goes on.
-   */
-  private pass(top: TopList, ls: ONode, lvl: number) {
-    const inst = this.instOf(top, ls)
-    const passed = (inst.passed ??= new Map())
-    this.num.levels(ls).forEach(({ start }, l) => {
-      if (l < lvl && inst.counters[l] === undefined) passed.set(l, start + 1)
-      else if (l > lvl && (inst.counters[l] !== undefined || passed.has(l))) passed.set(l, start)
-    })
-    inst.counters.length = Math.min(inst.counters.length, lvl + 1)
-  }
-
-  /** counts a numbered paragraph of a list at a level; returns the numbering instance it shows in */
-  private count(top: TopList, ls: ONode, lvl: number, start?: number): ListInst {
-    let inst = this.instOf(top, ls)
-    start ??= inst.passed?.get(lvl)
-    for (const l of inst.passed?.keys() ?? []) if (l >= lvl) inst.passed!.delete(l)
     if (start !== undefined) {
       if (!inst.used) this.num.setStart(inst.numId, lvl, start)
       else {

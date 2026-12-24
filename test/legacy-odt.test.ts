@@ -404,6 +404,11 @@ describe('OpenDocument text → DOCX', () => {
     const skipped = [item('A', list(item(list(item('X'), item('Y'))), item('B'), item('C'))), item('D')]
     expect(await markers('E', ...skipped)).toEqual(['1.A', 'X', 'Y', 'b.B', 'c.C', '2.D'])
     expect(await markers('T', ...skipped)).toEqual(['1.A', '1.X', '2.Y', 'b.B', 'c.C', '2.D'])
+    // (and only there: the next list of that level starts as any other)
+    expect(await markers('E', ...skipped, item('E', list(item('F'))))).toEqual(['1.A', 'X', 'Y', 'b.B', 'c.C', '2.D', '3.E', 'a.F'])
+    // a list that goes on from one without a number of its own
+    const goesOn = await odt({ auto, body: `<text:list text:style-name="E" xml:id="l1">${item(list(item(list(item('X')))))}</text:list><text:p>-</text:p><text:list text:style-name="E" text:continue-list="l1">${item('A')}</text:list>` })
+    expect((await open(goesOn)).paras.map((p) => `${p.marker?.text ?? ''}${textOf(p)}`)).toEqual(['X', '-', '2.A'])
     // the levels below one without a number begin again after it
     const under = (t: string, ...x: string[]) => item(t, list(...x.map((y) => item(y))))
     expect(await markers('E', item('A', list(item('B', list(under('X', 'U', 'V'), under('Y', 'W'))))))).toEqual(['1.A', 'a.B', 'X', '1.U', '2.V', 'Y', '1.W'])

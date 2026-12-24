@@ -470,8 +470,57 @@ describe('lists', () => {
     const three = top(item(P('A'), list(item(P('B')), item(P('C')), item(P('D')))), item(P('E')))
     expect(await indented(three, 'B', 1)).toEqual({ markers: ['1.', '1.', '2.', '3.', '2.'], xml: top(item(P('A'), list(item(list(item(P('B')))), item(P('C')), item(P('D')))), item(P('E'))) })
     expect(await indented(three, 'B', 2)).toEqual({ markers: ['1.', '1.', '2.', '2.', '2.'], xml: top(item(P('A'), list(item(list(item(P('B')), item(P('C')))), item(P('D')))), item(P('E'))) })
+    // before a header, which can only be the first in its list: it goes on in the item, as LibreOffice writes it
+    const header = top(item(P('A'), list(item(P('B'), list(`<text:list-header>${P('H')}</text:list-header>`, item(P('C')))), item(P('D')))))
+    expect(await indented(header, 'B', 1)).toEqual({ markers: ['1.', '1.', '2.', '2.'], xml: top(item(P('A'), list(item(list(item(P('B'), P('H')), item(P('C')))), item(P('D'))))) })
+    // the first paragraph of an item, and not the second
+    expect(await indented(top(item(P('A'), P('B')), item(P('C'))), 'A', 1)).toEqual({ markers: ['1.', '2.'], xml: top(item(list(item(P('A'))), P('B')), item(P('C'))) })
     // into the list of its own old item
     expect(await indented(top(item(P('A'), list(item(P('B'), list(item(P('C')))), item(P('D'))))), 'B', 1)).toEqual({ markers: ['1.', '1.', '2.', '2.'], xml: top(item(P('A'), list(item(list(item(P('B')), item(P('C')))), item(P('D'))))) })
+  })
+
+  test('a list with something else in the middle of it goes on after that', async () => {
+    const auto = `<text:list-style style:name="N">${[1, 2, 3].map((n) => `<text:list-level-style-number text:level="${n}" style:num-suffix="." style:num-format="1"/>`).join('')}</text:list-style>`
+    const item = (...x: string[]) => `<text:list-item>${x.join('')}</text:list-item>`
+    const markers = (d: Doc) => d.st.blocks.map((b) => (b.t === 'p' ? (b.marker?.text ?? '') + textOf(b) : ''))
+    // the numbers start again at an item (off, and on again): the rest goes on from the part before, not from that one
+    let file = await simple(`<text:list text:style-name="N">${['A', 'B', 'C', 'D'].map((t) => item(P(t))).join('')}</text:list>`, auto)
+    let d = await open(file)
+    for (let i = 0; i < 2; i++) {
+      d.select('B', 0, 1)
+      d.ed.toggleList('number')
+      await d.settle()
+    }
+    expect(markers(d)).toEqual(['1.A', '1.B', '2.C', '3.D'])
+    let { content } = await check(d, await contentOf(file))
+    const id = /<text:list text:style-name="N" xml:id="([^"]+)">/.exec(content)![1]
+    expect(content).toContain(`<text:list text:style-name="N" text:continue-list="${id}">${item(P('C'))}${item(P('D'))}</text:list>`)
+    // a new item further in, right before one that is not: beside it, not in it (that one would lose its number)
+    file = await simple(`<text:list text:style-name="N">${item(P('A'), `<text:list>${item(P('One two'))}</text:list>`)}${item(P('C'))}</text:list>`, auto)
+    d = await open(file)
+    opEnter(d.ed, d.select('One', 4))
+    await d.settle()
+    d.select('One', 0, 1)
+    d.ed.toggleList('number')
+    await d.settle()
+    expect(markers(d)).toEqual(['1.A', 'One ', '1.two', '2.C'])
+    ;({ content } = await check(d, await contentOf(file)))
+    expect(content).toContain(`<text:list>${item(P('two'))}</text:list></text:list-item>${item(P('C'))}`)
+  })
+
+  test('levels that show no number, or are not in the style: the file stays as it is', async () => {
+    const level = (n: number, fmt: string) => `<text:list-level-style-number text:level="${n}" style:num-format="${fmt}"${fmt && ' style:num-suffix="."'}/>`
+    const auto = `<text:list-style style:name="E">${level(1, '1')}${level(2, 'a')}${level(3, '')}${level(4, '1')}</text:list-style><text:list-style style:name="T">${level(1, '1')}${level(2, 'a')}</text:list-style>`
+    const item = (...x: string[]) => `<text:list-item>${x.join('')}</text:list-item>`
+    const list = (...x: string[]) => `<text:list>${x.join('')}</text:list>`
+    for (const style of ['E', 'T']) {
+      const file = await simple(`<text:list text:style-name="${style}">${item(P('A'), list(item(list(item(P('X'), list(item(P('U')))), item(P('Y'), list(item(P('W')))))), item(P('B'))))}${item(P('C'), list(item(P('D'))))}</text:list>` + P('End'), auto)
+      const before = await contentOf(file)
+      const d = await open(file)
+      expect(await bytesOf((await d.save()).blob)).toEqual(await bytesOf(file))
+      opInsert(d.ed, d.select('End', 3), '!')
+      expect((await check(d, before)).content).toBe(before.replace('End<', 'End!<'))
+    }
   })
 
   test('items of the file: added, moved in and out, taken out, deleted', async () => {

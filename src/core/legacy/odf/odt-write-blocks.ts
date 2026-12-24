@@ -213,14 +213,15 @@ export function writeFlow(host: BlockHost, root: ONode, blocks: Block[]): string
     const style = host.listStyle(num.id)
     return { kind: 'list', tag: style !== undefined && style !== inside?.style ? `<text:list text:style-name="${escAttr(style)}">` : '<text:list>', style: style ?? inside?.style, nums: new Set([num.id]), opened: 0, changed: true, count: 0 }
   }
-  /** the place of a numbered paragraph next to a block with the path `p` (undefined: not in its list) */
-  const beside = (num: Num, p: Cont[]): Cont[] | undefined => {
+  /** the place of a numbered paragraph next to a block with the path `p`, `ahead` of it or after it (undefined: not in its list) */
+  const beside = (num: Num, p: Cont[], ahead = false): Cont[] | undefined => {
     const lists = p.map((c, i) => (c.kind === 'list' ? i : -1)).filter((i) => i >= 0)
     if (!lists.length || !lists.some((i) => p[i].nums!.has(num.id)) || p.some((c) => c.node?.name === 'text:numbered-paragraph')) return undefined
     const l = num.level
     if (l < lists.length && p[lists[l]].nums!.has(num.id)) return [...p.slice(0, lists[l] + 1), newItem()]
     if (l === 0) return undefined
-    const out = l < lists.length ? p.slice(0, lists[l]) : [...p]
+    // (not in the item of a block after it: that one would not be the first in its item any more, and show no number)
+    const out = l < lists.length ? p.slice(0, lists[l]) : ahead ? [...p.slice(0, lists[lists.length - 1] + 1), newItem()] : [...p]
     // (a list's last element is an item: without one, the level above has none to go into)
     for (let k = Math.min(l, lists.length); k <= l; k++) out.push(newList(num, lastOf(out, 'list')), newItem())
     return out
@@ -232,20 +233,26 @@ export function writeFlow(host: BlockHost, root: ONode, blocks: Block[]): string
     return matched[j] >= 0 && was?.id === blocks[j].num?.id && was?.level === blocks[j].num?.level
   }
   /**
+   * from each block on: the next one that stays, and the lowest level and the numbering of those before it (null: not
+   * all of one)
+   */
+  const runs: { to: number; level: number; id?: string | null }[] = new Array(blocks.length + 1)
+  runs[blocks.length] = { to: -1, level: Infinity }
+  for (let j = blocks.length - 1; j >= 0; j--) {
+    const { num } = blocks[j]
+    const r = runs[j + 1]
+    runs[j] = stays(j) ? { to: j, level: Infinity } : { to: r.to, level: Math.min(r.level, num?.level ?? 0), id: num && (r.id === undefined || r.id === num.id) ? num.id : null }
+  }
+  /**
    * `p`, the new place of the numbered block `j`, in the lists the next block that stays is in, where they are of its
    * numbering: in a list of its own beside such a one, each of the two would be numbered from its start.
    */
   const joined = (j: number, p: Cont[]): Cont[] => {
     const num = blocks[j].num!
     // (down to the level the blocks between them leave open)
-    let level = num.level
-    let to = j + 1
-    for (; to < blocks.length && !stays(to); to++) {
-      const n = blocks[to].num
-      if (n?.id !== num.id) return p
-      level = Math.min(level, n.level)
-    }
-    if (to >= blocks.length) return p
+    const { to, id, level: low } = runs[j + 1]
+    if (to < 0 || (id !== undefined && id !== num.id)) return p
+    const level = Math.min(num.level, low)
     const next = paths[matched[to]]
     const own = p.findIndex((c) => !c.node)
     const from = own < 0 ? p.length : own
@@ -289,7 +296,7 @@ export function writeFlow(host: BlockHost, root: ONode, blocks: Block[]): string
     if (stays(j)) p = paths[leaf]
     else if (b.num) {
       if (prev && starts(prev, base)) p = beside(b.num, prev)
-      if (!p && nextPath && starts(nextPath, base) && !prev?.includes(nextPath[base.length])) p = beside(b.num, nextPath)
+      if (!p && nextPath && starts(nextPath, base) && !prev?.includes(nextPath[base.length])) p = beside(b.num, nextPath, true)
       if (!p) {
         p = [...base]
         for (let l = 0; l <= b.num.level; l++) p.push(newList(b.num, lastOf(p, 'list')), newItem())
@@ -354,6 +361,7 @@ export function writeFlow(host: BlockHost, root: ONode, blocks: Block[]): string
 
   // ---- numbers: where a list goes on from another one, and where it starts again
   const seen = new Set<string>()
+  let topBefore: Cont | undefined
   /** the tables, written here: the lists in their cells count too */
   const tables = new Map<number, string>()
   for (const e of entries) {
@@ -364,12 +372,18 @@ export function writeFlow(host: BlockHost, root: ONode, blocks: Block[]): string
     const top = e.path[e.path.findIndex((c) => c.kind === 'list')]
     const item = e.path[k + 1]
     const from = host.numbered.get(num.id)
-    if (from && from !== top && !top.count && !/\stext:continue-(numbering|list)=/.test(top.tag)) {
-      let id = host.listId(from.tag)
-      if (id === undefined && !from.node && !from.done) {
-        id = host.newId()
-        from.tag = patched(from.tag, { 'xml:id': id })
+    /** the id of the list to go on from; one of the file is given one only when another list stands between */
+    const idOf = (c: Cont): string | undefined => {
+      if (host.listId(c.tag) === undefined && !c.done && (!c.node || c !== topBefore)) {
+        c.tag = patched(c.tag, { 'xml:id': host.newId() })
+        c.changed = true
       }
+      return host.listId(c.tag)
+    }
+    // (a list that is opened again after another one says which it goes on from: `enter`)
+    if (from && from === top && topBefore !== top) idOf(top)
+    if (from && from !== top && !top.count && !/\stext:continue-(numbering|list)=/.test(top.tag)) {
+      const id = idOf(from)
       top.tag = patched(top.tag, id === undefined ? { 'text:continue-numbering': 'true' } : { 'text:continue-list': id })
       top.changed = true
     } else if (!from && !seen.has(num.id) && item && !/\stext:start-value=/.test(item.tag) && item.tag.startsWith('<text:list-item')) {
@@ -383,6 +397,7 @@ export function writeFlow(host: BlockHost, root: ONode, blocks: Block[]): string
     // (a list in a cell is written before what goes on from it)
     if (host.inCell && !top.node && !top.opened && host.listId(top.tag) === undefined) top.tag = patched(top.tag, { 'xml:id': host.newId() })
     seen.add(num.id)
+    topBefore = top
     top.count++
     host.numbered.set(num.id, top)
   }
@@ -413,16 +428,19 @@ export function writeFlow(host: BlockHost, root: ONode, blocks: Block[]): string
   const asOpened = (from: number) => closing.every((x, i) => i < from || x === `</${nameOf(open[i].tag)}>`)
   for (const e of entries) {
     const next = [...e.path]
-    // an item that was closed: what follows is in the item open now
+    const from = last ? last.leaf : -1
+    const bare = e.block !== undefined && !blocks[e.block].num
+    // an item that was closed: what follows is in the item open now. So is what would be written as a header (it can only
+    // stand before all items of its list), but where the source has it so
+    const header = (c: Cont) => bare && c === next[next.length - 1] && !(asIs(e) && last && asIs(last) && e.leaf === from + 1)
     for (let i = 0; i < next.length; i++) {
       if (next[i] === open[i]) continue
-      if (next[i].kind === 'item' && next[i].opened && open[i]?.kind === 'item') {
+      if (next[i].kind === 'item' && open[i]?.kind === 'item' && (next[i].opened || header(next[i]))) {
         next[i] = open[i]
         continue
       }
       break
     }
-    const from = last ? last.leaf : -1
     let k = 0
     while (k < open.length && k < next.length && open[k] === next[k]) k++
     const straight = asIs(e) && next.every((c, i) => c === e.path[i]) && (last ? asIs(last) && open.every((c, i) => c === last!.path[i]) : true) && e.leaf === from + 1 && next.slice(k).every((c) => !c.changed && !c.opened) && asOpened(k)
@@ -437,7 +455,6 @@ export function writeFlow(host: BlockHost, root: ONode, blocks: Block[]): string
       }
     } else {
       while (open.length > k) leave()
-      const bare = e.block !== undefined && !blocks[e.block].num
       for (const c of next.slice(k)) {
         const tag = enter(c, !open.some((x) => x.kind === 'list'), bare && c === next[next.length - 1])
         out += tag
