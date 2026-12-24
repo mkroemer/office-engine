@@ -245,6 +245,13 @@ export class OdtConverter implements DrawHost, TableHost {
     if (whole && runs.length === length) this.point(n, runs)
   }
 
+  /** the runs of a drawing object, all marked as it (`draw.mark`) */
+  private drawn(n: ONode, rPr: string): string {
+    const x = this.draw.object(n, rPr)
+    if (this.marks && !this.draw.inBox && this.draw.leaves.length > 1) this.marks.parts.set(this.marks.id(n), this.draw.leaves)
+    return x
+  }
+
   // ------------------------------------------------------------ styles
 
   props(family: string, name: string | undefined, group: string): Record<string, string> {
@@ -289,7 +296,7 @@ export class OdtConverter implements DrawHost, TableHost {
             if (DRAW.has(n.name)) {
               // anchored to the page (or another frame): goes with the next paragraph
               this.draw.mark = this.attr(n)
-              const x = this.draw.object(n, '')
+              const x = this.drawn(n, '')
               if (x) this.marks?.loose.add(this.marks.id(n))
               if (ctx.top) this.pendingRuns += x
               else if (x) out.push(`<w:p>${this.synth}${x}</w:p>`)
@@ -627,7 +634,7 @@ export class OdtConverter implements DrawHost, TableHost {
         default:
           if (DRAW.has(n.name)) {
             this.draw.mark = this.attr(n)
-            const x = this.draw.object(n, this.sty.rPr(rc))
+            const x = this.drawn(n, this.sty.rPr(rc))
             if (x) runs.raw(x)
             else this.point(n, runs)
             runs.space = false

@@ -39,6 +39,8 @@ export class OdtRecord {
   readonly links = new Set<number>()
   /** drawings of the body itself (anchored to a page), shown with the paragraph after them */
   readonly loose = new Set<number>()
+  /** the drawings a group (draw:g, draw:a) is shown as, one run each, in order */
+  readonly parts = new Map<number, ONode[]>()
   /** some text is nested deeper than it is read: a paragraph written again would lose it */
   deep = false
   /** the comments (w:id: their index) */

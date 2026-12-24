@@ -158,6 +158,8 @@ export class OdtDraw {
   private boxDepth = 0
   /** the attribute of the runs of the object converted next (a file that is written back: the element they come from) */
   mark = ''
+  /** the elements that became the runs of the object converted last, one each (kept with `mark` only) */
+  leaves: ONode[] = []
 
   constructor(private host: DrawHost) {}
 
@@ -167,17 +169,23 @@ export class OdtDraw {
 
   /** the run(s) of a drawing object in a paragraph; `rPr` is the run's properties, `href` a link around it */
   object(el: ONode, rPr: string, href?: string): string {
+    if (this.mark && !this.boxDepth) this.leaves = []
+    return this.convert(el, rPr, href)
+  }
+
+  private convert(el: ONode, rPr: string, href?: string): string {
     switch (el.name) {
       case 'draw:a': {
         const link = el.attrs['xlink:href']
-        return children(el).map((c) => this.object(c, rPr, link ?? href)).join('')
+        return children(el).map((c) => this.convert(c, rPr, link ?? href)).join('')
       }
       case 'draw:g':
-        return children(el).map((c) => this.object(c, rPr, href)).join('')
-      case 'draw:frame':
-        return this.frame(el, rPr, href)
-      default:
-        return SHAPES.has(el.name) ? this.shape(el, rPr) : ''
+        return children(el).map((c) => this.convert(c, rPr, href)).join('')
+      default: {
+        const x = el.name === 'draw:frame' ? this.frame(el, rPr, href) : SHAPES.has(el.name) ? this.shape(el, rPr) : ''
+        if (x && this.mark && !this.boxDepth) this.leaves.push(el)
+        return x
+      }
     }
   }
 

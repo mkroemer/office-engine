@@ -149,6 +149,12 @@ function wrapsOf(doc: DocxDocument, src: SrcRef | undefined): RNode[] {
   return (run && p && wrapChains(p).get(run)) || []
 }
 
+/** the mark a converter left on a field (see `legacy/odf/odt-record.ts`): in the properties of its run */
+function sourceMark(n: RNode | undefined): RNode | undefined {
+  const r = n && (local(n.q) === 'r' ? n : kidOf(n, 'r'))
+  return kidOf(r, 'rPr')?.c.find((c): c is RNode => isNode(c) && c.q === 'oeo:src')
+}
+
 function origRun(doc: DocxDocument, src: SrcRef | undefined): RNode | undefined {
   if (!src) return undefined
   const p = origPara(doc, src[0])
@@ -861,10 +867,12 @@ export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{
         if (run.obj === 'field') {
           let rPr = baseRPr(undefined)
           if (run.set) applyRunSet((rPr ??= el(W + 'rPr')), run.set, W)
+          const mark = sourceMark(origRun(doc, run.src))
+          if (mark) (rPr ??= el(W + 'rPr')).c.push(clone(mark))
           // (the instruction of the file, when it is one of a page number: checked here too, a spec may come from a peer)
           const instr = typeof run.instr === 'string' && PAGE_FIELD.test(run.instr) ? run.instr : run.kind
           body += `<${W}fldSimple ${W}instr=" ${escAttr(instr)} ">${runXml(rPr, `<${W}t>1</${W}t>`)}</${W}fldSimple>`
-          map.push({ d: run.set })
+          map.push({ ...(run.src ? { src: run.src } : {}), d: run.set })
         } else if (run.obj === 'sym') {
           // (from the clipboard or a peer: checked)
           const y = run.sym

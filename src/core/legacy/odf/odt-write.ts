@@ -17,14 +17,14 @@ import { BlobSource } from '../../source'
 import { utf8Declaration } from '../../xml'
 import { ZipArchive } from '../../zip'
 import { type PartData, rebuildZip, writeZip } from '../../zipwrite'
-import { child, children, isEl, OdfPackage, type ONode, parseOdfXml, type Span } from './common'
+import { child, children, isEl, OdfPackage, type ONode, parseOdfXml, SourceMap, type Span } from './common'
 import { OdtConverter } from './odt'
 import { sniffImage } from './odt-draw'
 import { displayName } from './odt-props'
 import { OdtRecord } from './odt-record'
 import type { OdtStyles, RunCtx } from './odt-styles'
 import { type Block, type BlockHost, type Cont, type ListAt, type Num, patched, writeFlow } from './odt-write-blocks'
-import { around, type Atom, atomKey, atomsOf, CannotSave, drawingOf, imageXml, type InlineHost, type Link, redrawn, writeInline } from './odt-write-inline'
+import { around, type Atom, atomKey, atomsOf, CannotSave, drawingId, drawingOf, imageXml, type InlineHost, type Link, redrawn, writeInline } from './odt-write-inline'
 import { attrsOf, markOf, type Patch, paraPatch, type Props, propsKey, propsOf, pts, sameProp, StyleWriter, textPatch } from './odt-write-styles'
 import { gridOf, lookKey, type TableWriteHost, writeTable } from './odt-write-table'
 
@@ -73,7 +73,8 @@ const spliced = (xml: string, list: Splice[]): string => {
 /** the elements of a namespace prefix the XML uses and its root does not declare: declared there */
 function declared(xml: string, root: string): string {
   let add = ''
-  for (const [p, uri] of NS_URI) if (!root.includes(`xmlns:${p}=`) && new RegExp(`[<\\s]${p}:[\\w-]+`).test(xml)) add += ` xmlns:${p}="${uri}"`
+  const said = new Set([...root.replace(/"[^"]*"|'[^']*'/g, '""').matchAll(/\sxmlns:([^\s=]+)\s*=/g)].map((m) => m[1]))
+  for (const [p, uri] of NS_URI) if (!said.has(p) && new RegExp(`[<\\s]${p}:[\\w-]+`).test(xml)) add += ` xmlns:${p}="${uri}"`
   return add ? xml.replace(root, () => root.replace(/\s*>$/, () => `${add}>`)) : xml
 }
 
@@ -141,8 +142,8 @@ class OdtWriter implements InlineHost, BlockHost, TableWriteHost {
     readonly rec: OdtRecord,
     private was: { document: string; numbering?: string; styles: string; comments: DocxComments },
     private now: { document: string; numbering?: string; styles: string; comments: DocxComments; rels: Rels },
-    /** the bytes of the pictures the document shows that are not the source's, by relationship id */
-    private media: Map<string, Uint8Array>,
+    /** the pictures the document shows that are not the source's, by relationship id: their bytes and where they go */
+    private media: Map<string, { path: string; bytes: Uint8Array }>,
     readonly warn: (text: string) => void,
   ) {
     this.styles = new StyleWriter(pkg, conv.sty, (n) => this.sliceAny(n))
@@ -410,7 +411,8 @@ class OdtWriter implements InlineHost, BlockHost, TableWriteHost {
     }
     if (this.rec.loose.size) {
       const [was, now] = [this.looseRuns(bodyOf(this.was.document)!), this.looseRuns(body)]
-      for (const [id, run] of now) if (was.has(id) && serialize(run) !== serialize(was.get(id)!)) this.looseXml.set(this.rec.nodes[id]!, this.redraw(id, run, was.get(id)))
+      const say = (runs: RNode[]) => runs.map(serialize).join('\n')
+      for (const [id, runs] of now) if (was.has(id) && say(runs) !== say(was.get(id)!)) this.looseXml.set(this.rec.nodes[id]!, this.redraw(id, runs, was.get(id)))
     }
   }
 
@@ -429,12 +431,17 @@ class OdtWriter implements InlineHost, BlockHost, TableWriteHost {
     if (a.link?.id) this.written.add(-a.link.id)
   }
 
-  private looseRuns(body: RNode): Map<number, RNode> {
-    const out = new Map<number, RNode>()
+  private looseRuns(body: RNode): Map<number, RNode[]> {
+    const out = new Map<number, RNode[]>()
     const walk = (n: RNode) => {
       for (const c of kidsOf(n)) {
         const id = Number(getAttr(c, 'oeo:n') ?? 0)
-        if (local(c.q) === 'r' && this.rec.loose.has(id)) out.set(id, c)
+        if (local(c.q) === 'r' && this.rec.loose.has(id)) {
+          const list = out.get(id)
+          if (!list) out.set(id, [c])
+          // (the same one again, in a copy of its paragraph, is not the file's)
+          else if (!list.some((r) => drawingId(r) === drawingId(c))) list.push(c)
+        }
         else walk(c)
       }
     }
@@ -751,16 +758,7 @@ class OdtWriter implements InlineHost, BlockHost, TableWriteHost {
     // ---- its content
     let rc: RunCtx = info?.rc ?? { rp: {}, sz: 12 }
     if (src && children(src, 'text:hidden-paragraph').some((k) => k.attrs['text:is-hidden'] === 'true')) rc = { ...rc, rp: { ...rc.rp, vanish: true }, x: undefined }
-    const fields: ONode[] = []
-    const find = (n: ONode) => {
-      for (const k of children(n)) {
-        if (k.name === 'text:page-number' || k.name === 'text:page-count') {
-          if (this.rec.known(k) !== undefined) fields.push(k)
-        } else if (k.name !== 'text:note' && k.name !== 'office:annotation') find(k)
-      }
-    }
-    if (src) find(src)
-    let pieces = writeInline(this, now.atoms, { rc, style: named, fields })
+    let pieces = writeInline(this, now.atoms, { rc, style: named })
     // (a break at the start: the paragraph starts the page itself)
     if (pieces.length > 1 && !pieces[0].xml) pieces = pieces.slice(1)
     return pieces
@@ -864,12 +862,9 @@ class OdtWriter implements InlineHost, BlockHost, TableWriteHost {
 
   /** the path of a picture in the package, put there when it is new */
   private pictureOf(rid: string | undefined): string | undefined {
-    const bytes = rid === undefined ? undefined : this.media.get(rid)
-    if (!bytes) return undefined
-    const ext = sniffImage(bytes) ?? this.now.rels.get(rid!)?.target.split('.').pop()?.toLowerCase() ?? 'png'
-    const path = `Pictures/${hexOf(hash128Bytes(bytes), 32).toUpperCase()}.${ext.replace(/[^a-z0-9]/g, '') || 'png'}`
-    this.pictures.set(path, bytes)
-    return path
+    const m = rid === undefined ? undefined : this.media.get(rid)
+    if (m) this.pictures.set(m.path, m.bytes)
+    return m?.path
   }
 
   private frames = 0
@@ -891,14 +886,53 @@ class OdtWriter implements InlineHost, BlockHost, TableWriteHost {
     )
   }
 
-  redraw(id: number, run: RNode, was = (this.original(id).find((a) => a.t === 'obj') as (Atom & { t: 'obj' }) | undefined)?.node): string {
+  redraw(id: number, runs: RNode[], was = this.original(id).flatMap((a) => (a.t === 'obj' ? [a.node] : []))): string {
     const n = this.rec.nodes[id]!
     const again = this.written.has(id)
-    const xml = this.source.content.slice(n) ?? ''
-    const rid = drawingOf(run)?.rid
-    const out = was && redrawn(xml, was, run, rid !== drawingOf(was)?.rid ? this.pictureOf(rid) : undefined)
-    if (out === undefined) this.warn('A change to a drawing could not be written to the OpenDocument file: it was saved as it was')
-    return again ? this.copied(out ?? xml) : (out ?? xml)
+    const parts = this.rec.parts.get(id)
+    let kept = true
+    const one = (el: ONode, run: RNode, old: RNode | undefined): string => {
+      const xml = this.source.content.slice(el) ?? ''
+      if (old && serialize(old) === serialize(run)) return xml
+      const rid = drawingOf(run)?.rid
+      const out = old && redrawn(xml, old, run, rid !== drawingOf(old)?.rid ? this.pictureOf(rid) : undefined)
+      if (out === undefined) kept = false
+      return out ?? xml
+    }
+    let out: string
+    if (parts) {
+      const left = new Map<ONode, string>()
+      for (const run of runs) {
+        const at = was.findIndex((r) => drawingId(r) === drawingId(run))
+        const el = at < 0 ? undefined : parts[at % parts.length]
+        if (el) left.set(el, one(el, run, was[at]))
+        else kept = false
+      }
+      out = (left.size && this.regrouped(n, new Set(parts), left)) || (this.source.content.slice(n) ?? '')
+    } else out = one(n, runs[0], was.find((r) => drawingId(r) === drawingId(runs[0])) ?? was[0])
+    if (!kept) this.warn('A change to a drawing could not be written to the OpenDocument file: it was saved as it was')
+    return again ? this.copied(out) : out
+  }
+
+  /** a group with those of its drawings that are `left`; what of it is not shown here (lines, connectors) stays */
+  private regrouped(n: ONode, shown: Set<ONode>, left: Map<ONode, string>): string {
+    if (shown.has(n)) return left.get(n) ?? ''
+    if (n.name !== 'draw:g' && n.name !== 'draw:a') return this.source.content.slice(n) ?? ''
+    const at = this.span(n)
+    let out = this.text(at.s, at.open)
+    let pos = at.open
+    let [had, has] = [false, false]
+    for (const k of children(n)) {
+      const xml = this.regrouped(k, shown, left)
+      if (/^(draw:(?!glue-point$)|dr3d:)/.test(k.name)) {
+        had = true
+        if (xml) has = true
+      }
+      const p = this.span(k)
+      out += this.text(pos, p.s) + xml
+      pos = p.e
+    }
+    return had && !has ? '' : out + this.text(pos, at.e)
   }
 
   private commentOf(num: number, of: DocxComments) {
@@ -1074,35 +1108,73 @@ function listStyleXml(name: string, abs: RNode): string {
 
 // ---------------------------------------------------------------- the package
 
-/** the files of the package its pictures and embedded objects are in, by the elements that show them */
-function hrefsOf(root: ONode | undefined, out = new Set<string>()): Set<string> {
+/** what holds a file of its own in the package: a picture, an embedded object */
+const HOLDS = new Set(['draw:image', 'draw:object', 'draw:object-ole'])
+/** what a package is made of: never taken out with a drawing, whatever the drawing says it shows */
+const STRUCTURE = /^(?:mimetype|manifest\.rdf|(?:content|styles|meta|settings)\.xml|(?:META-INF|Configurations2|Basic|Dialogs|Thumbnails)(?:\/.*)?)$/i
+
+/** the file or folder of the package an address is, in small letters as entries are looked up (undefined: none) */
+function inPackage(href: string): string | undefined {
+  if (/^([a-z][a-z0-9+.-]*:|#|\/\/)/i.test(href)) return undefined
+  let path = href.replace(/[?#].*$/s, '')
+  try {
+    path = decodeURIComponent(path)
+  } catch {
+    // (as it is written)
+  }
+  const out: string[] = []
+  for (const p of path.split('/')) if (p === '..') out.pop()
+  else if (p && p !== '.') out.push(p)
+  return out.length ? out.join('/').toLowerCase() : undefined
+}
+
+/** the addresses in the package that elements have; `held`: only of the files a drawing holds */
+function hrefsOf(root: ONode | undefined, held: boolean, out = new Set<string>()): Set<string> {
   for (const k of children(root)) {
-    const href = k.name.startsWith('draw:') ? k.attrs['xlink:href'] : undefined
-    if (href && !/^([a-z][a-z0-9+.-]*:|#|\.\.|\/)/i.test(href)) {
-      try {
-        out.add(decodeURIComponent(href.replace(/^\.\//, '')))
-      } catch {
-        // (kept: see below)
-      }
+    if (!held || HOLDS.has(k.name)) {
+      const path = inPackage(k.attrs['xlink:href'] ?? '')
+      if (path) out.add(path)
     }
-    hrefsOf(k, out)
+    hrefsOf(k, held, out)
   }
   return out
 }
 
+/** the manifest without the files `removed` and with those `added` that it does not list */
 function manifestWith(xml: string, added: string[], removed: (path: string) => boolean): string {
-  let out = xml.replace(/\s*<((?:[\w.-]+:)?)file-entry\b(?:[^<>"']|"[^"]*"|'[^']*')*?(?:\/>|>[\s\S]*?<\/\1file-entry\s*>)/g, (e) => {
-    const n = rootEl(parseRaw(e))
-    const path = n && getAttr(n, 'full-path', true)
-    return path !== undefined && removed(path) ? '' : e
-  })
-  const end = /<\/((?:[\w.-]+:)?)manifest\s*>\s*$/.exec(out)
-  if (!end || !added.length) return out
-  const p = end[1]
-  const entries = added.map((path) => ` <${p}file-entry ${p || 'manifest:'}full-path="${escAttr(path)}" ${p || 'manifest:'}media-type="${path.endsWith('.xml') ? 'text/xml' : escAttr(mimeOf(path))}"/>\n`)
-  out = out.slice(0, end.index) + entries.join('') + out.slice(end.index)
-  return out
+  const map = new SourceMap(xml)
+  let root: ONode | undefined
+  try {
+    root = parseOdfXml(xml, map)
+  } catch {
+    // (told below)
+  }
+  const at = root && map.spans.get(root)
+  const tag = root && map.tag(root)
+  if (!root || !at || !tag || map.odd?.includes('damaged')) throw new CannotSave('The list of files in the OpenDocument file (META-INF/manifest.xml) is damaged: pictures cannot be added to it or taken out. Save the document as DOCX')
+  const list: Splice[] = []
+  const listed = new Set<string>()
+  for (const e of children(root)) {
+    if (e.name.replace(/^.*:/, '') !== 'file-entry') continue
+    const path = Object.entries(e.attrs).find(([k]) => k.replace(/^.*:/, '') === 'full-path')?.[1]
+    if (path === undefined) continue
+    if (!removed(path)) {
+      listed.add(path)
+      continue
+    }
+    const p = map.spans.get(e)!
+    let s = p.s
+    while (s > at.open && /\s/.test(xml[s - 1])) s--
+    list.push({ s, e: p.e, text: '' })
+  }
+  const p = /^<((?:[\w.-]+:)?)/.exec(tag)![1]
+  const a = p || 'manifest:'
+  const entries = added.filter((path) => !listed.has(path)).map((path) => ` <${p}file-entry ${a}full-path="${escAttr(path)}" ${a}media-type="${path.endsWith('.xml') ? 'text/xml' : escAttr(mimeOf(path))}"/>\n`)
+  if (entries.length) list.push(at.close === at.e ? { s: at.s, e: at.e, text: `${tag}${entries.join('')}</${p}manifest>` } : { s: at.close, e: at.close, text: entries.join('') })
+  return spliced(xml, list)
 }
+
+const sameBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((v, i) => v === b[i])
 
 const PARTS = /^word\/(?:footnotes|endnotes|header\d*|footer\d*)\.xml$/
 
@@ -1137,10 +1209,18 @@ export async function docxToOdt(file: Blob, docx: Blob, warn: (text: string) => 
   const plain = new Map<string, PartData>([...files].filter(([n]) => !n.startsWith('word/media/')))
   const before = new OpcPackage(await ZipArchive.open(new BlobSource(await writeZip(plain))))
   const beforeRels = await before.rels(main)
-  const media = new Map<string, Uint8Array>()
+  const media = new Map<string, { path: string; bytes: Uint8Array }>()
   for (const m of new Set([...document.matchAll(/\sr:embed="([^"]+)"/g)].map((x) => x[1]))) {
     const r = rels.get(m)
-    if (r && !r.external && beforeRels.get(m)?.target !== r.target && doc.has(r.target)) media.set(m, new Uint8Array(await (await doc.blob(r.target)).arrayBuffer()))
+    if (r && !r.external && beforeRels.get(m)?.target !== r.target && doc.has(r.target)) {
+      const bytes = new Uint8Array(await (await doc.blob(r.target)).arrayBuffer())
+      const ext = (sniffImage(bytes) ?? r.target.split('.').pop()!.toLowerCase()).replace(/[^a-z0-9]/g, '') || 'png'
+      const name = `Pictures/${hexOf(hash128Bytes(bytes), 32).toUpperCase()}`
+      let path = `${name}.${ext}`
+      // (a file may have another picture under that name)
+      for (let n = 1; zip.has(path) && !sameBytes(await zip.bytes(path), bytes); n++) path = `${name}_${n}.${ext}`
+      media.set(m, { path, bytes })
+    }
   }
   const writer = new OdtWriter(
     pkg,
@@ -1159,21 +1239,27 @@ export async function docxToOdt(file: Blob, docx: Blob, warn: (text: string) => 
   if (!changes.size) return new Blob([file], { type: ODT_MIME })
 
   // ---- pictures that came and went
-  const added = [...writer.pictures.keys()].filter((p) => !zip.has(p) && content.includes(p))
-  for (const p of added) changes.set(p, writer.pictures.get(p)!)
-  const kept = hrefsOf(parseOdfXml(content))
-  hrefsOf(pkg.stylesRoot, kept)
-  const gone = [...hrefsOf(pkg.content)].filter((h) => h && !kept.has(h))
-  const under = (path: string) => gone.some((g) => path === g || path === g + '/' || path.startsWith(g.replace(/\/$/, '') + '/'))
+  const added = [...writer.pictures.keys()].filter((p) => content.includes(p))
+  for (const p of added) if (!zip.has(p)) changes.set(p, writer.pictures.get(p)!)
+  // (what anything still points to stays: a background, a link)
+  const kept = hrefsOf(parseOdfXml(content), false)
+  hrefsOf(styles === undefined ? pkg.stylesRoot : parseOdfXml(styles), false, kept)
+  const used = (path: string) => [...kept].some((k) => k === path || k.startsWith(path + '/') || path.startsWith(k + '/'))
+  const gone = [...hrefsOf(pkg.content, true)].filter((path) => !STRUCTURE.test(path) && !used(path))
+  const under = (entry: string) => {
+    const path = entry.toLowerCase().replace(/\/$/, '')
+    return gone.some((g) => path === g || path.startsWith(g + '/'))
+  }
   for (const e of zip.list()) if (under(e.name)) changes.set(e.name, null)
   if (changes.has('styles.xml') && !zip.has('styles.xml')) added.push('styles.xml')
   // (a signature is of the file as it was)
   const signature = 'META-INF/documentsignatures.xml'
-  if (zip.has(signature)) {
+  const signed = zip.has(signature)
+  if (signed) {
     changes.set(signature, null)
     warn('The digital signature of the document was removed: it was for the file as it was before the changes')
   }
-  if (zip.has('META-INF/manifest.xml')) {
+  if (zip.has('META-INF/manifest.xml') && (added.length || gone.length || signed)) {
     const xml = await zip.text('META-INF/manifest.xml')
     const out = manifestWith(xml, added, (p) => under(p) || p === signature)
     if (out !== xml) changes.set('META-INF/manifest.xml', utf8Declaration(out))

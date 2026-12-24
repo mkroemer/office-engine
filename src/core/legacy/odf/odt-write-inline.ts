@@ -25,7 +25,8 @@ export type Atom = { link?: Link } & (
   | { t: 'point'; id: number }
   | { t: 'bookmark'; id: number; end: boolean; num: string; name?: string }
   | { t: 'comment'; at: 'start' | 'end' | 'ref'; num: number }
-  | { t: 'field'; kind: 'page-number' | 'page-count' }
+  /** a page number: `in` the element it is, as for text (0: made in the editor) */
+  | { t: 'field'; kind: 'page-number' | 'page-count'; in: number }
   | { t: 'break'; column: boolean }
   /** the column break a paragraph starts with because its style says so */
   | { t: 'styled' }
@@ -114,7 +115,7 @@ export function atomsOf(p: RNode): Atom[] {
           break
         case 'fldSimple': {
           const kind = PAGE.exec(a.instr ?? '')?.[1]
-          if (kind) out.push({ t: 'field', kind: kind === 'PAGE' ? 'page-number' : 'page-count', link })
+          if (kind) out.push({ t: 'field', kind: kind === 'PAGE' ? 'page-number' : 'page-count', in: markOf(kidOf(kidOf(c, 'r'), 'rPr')) ?? 0, link })
           else walk(c, link)
           break
         }
@@ -185,8 +186,8 @@ export interface InlineHost {
   hyperlink(link: Link): string | undefined
   /** a drawing made in the editor */
   picture(run: RNode): string
-  /** a drawing of the source whose run changed */
-  redraw(id: number, run: RNode): string
+  /** a drawing of the source whose run changed, or a group of them of which other runs are left */
+  redraw(id: number, runs: RNode[]): string
   /** the ids written so far: an element written again is a copy */
   readonly written: Set<number>
   warn(text: string): void
@@ -201,7 +202,7 @@ export interface Piece {
 
 /** the wrappers around an atom, outermost first, and the outermost element that is one whole */
 export function around(rec: OdtRecord, a: Atom): { chain: number[]; whole?: number } {
-  let id = a.t === 'text' ? a.in : 'id' in a && a.id ? (rec.around.get(a.id) ?? 0) : a.t === 'comment' ? (rec.around.get((a.at === 'end' ? rec.comments[a.num]?.end : rec.comments[a.num]?.start) ?? 0) ?? 0) : 0
+  let id = a.t === 'text' || a.t === 'field' ? a.in : 'id' in a && a.id ? (rec.around.get(a.id) ?? 0) : a.t === 'comment' ? (rec.around.get((a.at === 'end' ? rec.comments[a.num]?.end : rec.comments[a.num]?.start) ?? 0) ?? 0) : 0
   const chain: number[] = []
   let whole: number | undefined
   for (let guard = 0; id && guard < 128; guard++) {
@@ -231,7 +232,7 @@ export function atomKey(a: Atom, host: { ranged(num: number): boolean; widowed(i
       if (host.ranged(a.num)) return a.at === 'ref' ? '' : `c${a.at === 'end' ? 'e' : 's'}${a.num}${host.commentKey(a.num)}`
       return a.at === 'ref' ? `c${a.num}${host.commentKey(a.num)}` : 'c!'
     case 'field':
-      return `f${a.kind}|${l}`
+      return `f${a.in}|${a.kind}|${l}`
     case 'break':
       return a.column ? 'bc' : 'bp'
     case 'styled':
@@ -246,8 +247,6 @@ export interface ParaCtx {
   rc: RunCtx
   /** the paragraph style */
   style: string | undefined
-  /** the page number fields of the paragraph as it was, in order */
-  fields: ONode[]
 }
 
 /** The content of a paragraph, in pieces: a page break in it starts another paragraph. */
@@ -330,7 +329,30 @@ export function writeInline(host: InlineHost, atoms: Atom[], ctx: ParaCtx): Piec
     tokens = []
   }
 
-  let field = 0
+  /** the drawings from `list[i]` on that are one element of the source, written as it: the index after them */
+  const drawing = (list: Atom[], i: number, chain: number[]): number => {
+    const a = list[i] as Atom & { t: 'obj' }
+    // (a group is several runs: those of it that stand together here; the same one again is a copy)
+    const runs = [a.node]
+    const seen = new Set([drawingId(a.node)])
+    const parts = rec.parts.get(a.id)?.length ?? 1
+    for (let k = i + 1; parts > 1 && k < list.length; k++) {
+      const b = list[k]
+      if (b.t !== 'obj' || b.id !== a.id || b.link !== a.link || seen.has(drawingId(b.node))) break
+      seen.add(drawingId(b.node))
+      runs.push(b.node)
+    }
+    if (!rec.loose.has(a.id)) {
+      // (rows that repeat show it several times)
+      const base = host.original(a.id).flatMap((b) => (b.t === 'obj' ? [serialize(b.node)] : []))
+      const now = runs.map(serialize).join('\n')
+      let same = false
+      for (let k = 0; k < base.length && !same; k += parts) same = base.slice(k, k + parts).join('\n') === now
+      tokens.push({ wraps: context(chain, a.link).wraps, xml: same ? element(a.id) : host.redraw(a.id, runs), shows: true })
+      host.written.add(a.id)
+    }
+    return i + runs.length
+  }
   const one = (a: Atom, chain: number[]) => {
     const raw = (xml: string, shows: boolean) => tokens.push({ wraps: context(chain, a.link).wraps, xml, shows })
     switch (a.t) {
@@ -338,16 +360,8 @@ export function writeInline(host: InlineHost, atoms: Atom[], ctx: ParaCtx): Piec
         if (a.s) tokens.push({ wraps: forText(chain, a.link, a.props), text: a.s })
         break
       case 'obj':
-        if (!a.id) raw(host.picture(a.node), true)
-        else if (rec.loose.has(a.id)) break
-        else {
-          const base = host.original(a.id)
-          const same = base.some((b) => b.t === 'obj' && serialize(b.node) === serialize(a.node))
-          // (a group of drawings is several runs: one element)
-          if (base.length > 1 && host.written.has(a.id)) break
-          raw(same ? element(a.id) : host.redraw(a.id, a.node), true)
-          host.written.add(a.id)
-        }
+        // (one of the source: see `drawing`)
+        raw(host.picture(a.node), true)
         break
       case 'styled':
         break
@@ -368,11 +382,8 @@ export function writeInline(host: InlineHost, atoms: Atom[], ctx: ParaCtx): Piec
         if ((a.at !== 'ref') === host.ranged(a.num)) raw(host.comment(a.num, a.at === 'end'), false)
         break
       case 'field': {
-        const n = ctx.fields[field++]
-        // (in the elements the field was in)
-        const at = n && rec.known(n)
-        for (let id = at ? (rec.around.get(at) ?? 0) : 0; id && chain.length < 64; id = rec.around.get(id) ?? 0) chain = [id, ...chain]
-        raw(n?.name === `text:${a.kind}` ? host.slice(n) : a.kind === 'page-number' ? '<text:page-number text:select-page="current">1</text:page-number>' : '<text:page-count>1</text:page-count>', true)
+        const n = rec.nodes[a.in]
+        raw(n?.name === `text:${a.kind}` ? element(a.in) : a.kind === 'page-number' ? '<text:page-number text:select-page="current">1</text:page-number>' : '<text:page-count>1</text:page-count>', true)
         break
       }
       case 'break':
@@ -387,10 +398,20 @@ export function writeInline(host: InlineHost, atoms: Atom[], ctx: ParaCtx): Piec
 
   const plain = { ranged: host.ranged.bind(host), widowed: () => false, commentKey: String }
   const keyOf = (a: Atom) => atomKey(a, plain, false)
+  /** writes `list[i]`, and the drawings that are one with it: the index after them */
+  const next = (list: Atom[], i: number, chain: number[]): number => {
+    const a = list[i]
+    if (a.t === 'obj' && a.id) return drawing(list, i, chain)
+    one(a, chain)
+    return i + 1
+  }
   for (let i = 0; i < atoms.length; ) {
-    const { chain, whole } = around(rec, atoms[i])
-    if (whole === undefined) {
-      one(atoms[i++], chain)
+    const a = atoms[i]
+    const { chain, whole } = around(rec, a)
+    // (text typed next to a page number takes its properties, and with them its mark)
+    const page = whole !== undefined && /^text:page-(number|count)$/.test(rec.nodes[whole]!.name) && host.original(whole).some((b) => b.t === 'field')
+    if (whole === undefined || page) {
+      i = page && a.t === 'text' ? (one({ ...a, in: 0 }, chain), i + 1) : next(atoms, i, chain)
       continue
     }
     // a field, or what else is one element: as it is while it shows what it showed
@@ -426,7 +447,8 @@ export function writeInline(host: InlineHost, atoms: Atom[], ctx: ParaCtx): Piec
       continue
     }
     host.warn('A field whose text was changed was saved as plain text')
-    for (const a of group) one(a.t === 'text' ? { ...a, in: 0 } : a, chain)
+    const loose = group.map((a): Atom => (a.t === 'text' ? { ...a, in: 0 } : a))
+    for (let k = 0; k < loose.length; ) k = next(loose, k, chain)
   }
   flush()
   return pieces
@@ -501,6 +523,9 @@ function render(tokens: Token[]): string {
 // ---------------------------------------------------------------- drawings
 
 const emuPt = (v: string | undefined) => `${Math.round(Number(v) / 12.7) / 1000}pt`
+
+/** the number of a drawing in the document */
+export const drawingId = (run: RNode) => attrsOf(kidOf(kidsOf(kidOf(run, 'drawing'))[0], 'docPr')).id
 
 /** the size, description and picture of a drawing run */
 export function drawingOf(run: RNode): { w: string; h: string; descr?: string; rid?: string; name?: string } | undefined {

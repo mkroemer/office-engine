@@ -14,7 +14,7 @@ import { DocumentClient, type OpenOptions } from '../src/core/worker/client'
 import { parseXml } from '../src/core/xml'
 import { DocxEditor, type DocState } from '../src/react/docx/DocxEditor'
 import { opBackspace, opDelete, opEnter, opInsert } from '../src/react/edit/input'
-import { ODT, odtFile, PNG, RICH } from './odt-builder'
+import { ODT, odtFile, PNG, RICH, STYLES } from './odt-builder'
 
 const fixture = (name: string) => new Blob([readFileSync(new URL(`./fixtures/legacy/${name}`, import.meta.url))])
 const rich = () => odtFile(RICH)
@@ -142,6 +142,17 @@ describe('a file saved as it was opened', () => {
 })
 
 describe('one edited paragraph', () => {
+  test('namespaces declared with spaces around the sign are not declared again', async () => {
+    const zip = await zipOf(await simple(P('hi there')))
+    const spaced = (await zip.text('content.xml')).replaceAll('xmlns:text=', 'xmlns:text = ').replaceAll('xmlns:style=', 'xmlns:style\n=')
+    const d = await open(await odtFile({ body: '', files: { 'content.xml': spaced } }))
+    d.select('hi', 0, 2)
+    d.ed.toggle('b')
+    const { content } = await d.save()
+    expect(content).toContain('fo:font-weight="bold"')
+    for (const p of ['text', 'style', 'fo']) expect([p, content.match(new RegExp(`xmlns:${p}\\s*=`, 'g'))?.length]).toEqual([p, 1])
+  })
+
   test('is the only thing that changes; every other entry is copied', async () => {
     const file = await rich()
     const was = await zipOf(file)
@@ -483,6 +494,41 @@ describe('tables', () => {
   })
 })
 
+describe('page numbers', () => {
+  const i = '<text:page-number style:num-format="i">i</text:page-number>'
+  const n = '<text:page-number style:num-format="1" text:page-adjust="1">1</text:page-number>'
+  const m = '<text:page-number style:num-format="1">1</text:page-number>'
+  const count = '<text:page-count style:num-format="1">3</text:page-count>'
+  const text = async (d: Doc) => /<office:text>(.*)<\/office:text>/s.exec((await d.save()).content)![1]
+
+  test('each stays the one it is', async () => {
+    const line = `A${i}B${n}C${m}D${count}E`
+    for (const [at, left] of [[1, `AB${n}C${m}D${count}E`], [3, `A${i}BC${m}D${count}E`], [5, `A${i}B${n}CD${count}E`], [7, `A${i}B${n}C${m}DE`]] as const) {
+      const d = await open(await simple(P(line)))
+      opDelete(d.ed, d.select('A', at, at + 1))
+      expect(await text(d)).toBe(P(left))
+      d.ed.undo()
+      await d.settle()
+      expect(await text(d)).toBe(P(line))
+      expect(d.warnings).toEqual([])
+    }
+    // in another paragraph, and with text typed beside them
+    const d = await open(await simple(P(line)))
+    opEnter(d.ed, d.select('A', 2))
+    await d.settle()
+    opInsert(d.ed, d.select('B', 2), 'x')
+    expect(await text(d)).toBe(P(`A${i}`) + P(`B${n}xC${m}D${count}E`))
+    expect(d.warnings).toEqual([])
+  })
+
+  test('in the elements it is in', async () => {
+    const auto = '<style:style style:name="T1" style:family="text"><style:text-properties fo:font-weight="bold"/></style:style>'
+    const d = await open(await simple(P(`A${i}B<text:span text:style-name="T1">p. ${n}</text:span>C`), auto))
+    opDelete(d.ed, d.select('A', 1, 2))
+    expect(await text(d)).toBe(P(`AB<text:span text:style-name="T1">p. ${n}</text:span>C`))
+  })
+})
+
 describe('pictures', () => {
   /** the browser's Image, which gives a picture's size, for one test (others look whether there is one) */
   const picture = () => {
@@ -538,6 +584,146 @@ describe('pictures', () => {
     const twice = await open(await odtFile({ body: P(`${img(1)}one`) + P(`${img(2)}two`), files: { 'Pictures/a.png': PNG } }))
     opDelete(twice.ed, twice.select('[img]one', 0, 1))
     expect((await twice.save()).zip.has('Pictures/a.png')).toBe(true)
+  })
+
+  const frame = (n: number, href = 'Pictures/a.png') => `<draw:frame draw:name="i${n}" text:anchor-type="as-char" svg:width="1in" svg:height="1in"><draw:image xlink:href="${href}"/></draw:frame>`
+  const files = { 'Pictures/a.png': PNG }
+  const body = (xml: string) => /<office:text>(.*)<\/office:text>/s.exec(xml)![1]
+
+  test('a deleted link takes nothing of what it points to with it', async () => {
+    for (const to of ['content.xml', 'styles.xml', './Pictures', 'META-INF/manifest.xml', '']) {
+      const file = await odtFile({ body: P(`A<draw:a xlink:href="${to}" xlink:type="simple">${frame(1)}</draw:a>B${frame(2)}`), files })
+      const d = await open(file)
+      opDelete(d.ed, d.select('', 1, 2))
+      const out = await d.save()
+      expect(body(out.content)).toBe(P(`AB${frame(2)}`))
+      expect(out.zip.list().map((e) => e.name)).toEqual((await zipOf(file)).list().map((e) => e.name))
+    }
+    // nor does a drawing that says a part of the package is its picture
+    const d = await open(await odtFile({ body: P(`A${frame(1)}<draw:frame svg:width="1in" svg:height="1in"><draw:object xlink:href="./styles.xml"/><draw:image xlink:href="Pictures/a.png"/></draw:frame>`), files }))
+    opDelete(d.ed, d.select('A', 1, 3))
+    const out = await d.save()
+    expect(out.zip.has('styles.xml')).toBe(true)
+    expect(out.zip.has('Pictures/a.png')).toBe(false)
+  })
+
+  test('a deleted one that a style has as its background stays in the package', async () => {
+    const bg = '<style:style style:name="BG" style:family="paragraph"><style:paragraph-properties><style:background-image xlink:href="Pictures/a.png" xlink:type="simple"/></style:paragraph-properties></style:style>'
+    for (const parts of [{ auto: bg }, { styles: STYLES.replace('</office:styles>', `${bg}</office:styles>`) }]) {
+      const d = await open(await odtFile({ body: P(`${frame(1)}hi`, 'BG'), files, ...parts }))
+      opDelete(d.ed, d.select('', 0, 1))
+      const out = await d.save()
+      expect(body(out.content)).toBe(P('hi', 'BG'))
+      expect(out.zip.has('Pictures/a.png')).toBe(true)
+      expect(out.manifest).toContain('Pictures/a.png')
+    }
+  })
+
+  test('drawings of a group: those that are left, where they are', async () => {
+    const f = (n: number) => `<draw:frame draw:name="i${n}" svg:x="${n}in" svg:y="0in" svg:width="1in" svg:height="1in"><draw:image xlink:href="Pictures/a.png"/></draw:frame>`
+    const line = '<draw:line svg:x1="0in" svg:y1="0in" svg:x2="1in" svg:y2="1in"/>'
+    const g = (x: string, id = '') => `<draw:g text:anchor-type="as-char"${id}>${x}</draw:g>`
+    const link = (x: string) => `<draw:a xlink:href="https://example.com/">${x}</draw:a>`
+    const make = async (x: string) => open(await odtFile({ body: P(`hi${x}!`) + P('next'), files }))
+    const saved = async (d: Doc) => {
+      const out = await d.save()
+      expect((await open(out.blob)).st.blocks.map(plain)).toEqual(d.st.blocks.map(plain))
+      expect(d.warnings).toEqual([])
+      return body(out.content)
+    }
+    const all = g(`<svg:title>G</svg:title>${f(1)}${line}${link(f(2))}${f(3)}`, ' draw:id="g"')
+    for (const [at, left] of [[2, `<svg:title>G</svg:title>${line}${link(f(2))}${f(3)}`], [3, `<svg:title>G</svg:title>${f(1)}${line}${f(3)}`], [4, `<svg:title>G</svg:title>${f(1)}${line}${link(f(2))}`]] as const) {
+      const d = await make(all)
+      opDelete(d.ed, d.select('hi', at, at + 1))
+      expect(await saved(d)).toBe(P(`hi${g(left, ' draw:id="g"')}!`) + P('next'))
+      await d.undoAll()
+      expect(body((await d.save()).content)).toBe(P(`hi${all}!`) + P('next'))
+    }
+    // all of them
+    let d = await make(all)
+    opDelete(d.ed, d.select('hi', 2, 5))
+    expect(await saved(d)).toBe(P('hi!') + P('next'))
+    // text between them, and a paragraph that ends there: two groups, of which one has the id
+    d = await make(g(`${f(1)}${f(2)}`, ' draw:id="g"'))
+    opInsert(d.ed, d.select('hi', 3), 'x')
+    expect(await saved(d)).toBe(P(`hi${g(f(1), ' draw:id="g"')}x${g(f(2))}!`) + P('next'))
+    d = await make(g(`${f(1)}${f(2)}`, ' draw:id="g"'))
+    opEnter(d.ed, d.select('hi', 3))
+    expect(await saved(d)).toBe(P(`hi${g(f(1), ' draw:id="g"')}`) + P(`${g(f(2))}!`) + P('next'))
+    // another size of the second
+    d = await make(g(`${f(1)}${f(2)}`))
+    d.select('hi', 3, 4)
+    d.ed.resizeImage(0.5)
+    await d.settle()
+    const out = await saved(d)
+    expect(out).toContain(f(1))
+    expect(out).toMatch(/draw:name="i2"[^>]*svg:width="36pt" svg:height="36pt"/)
+  })
+
+  test('drawings of a group that stands beside the paragraphs', async () => {
+    const f = (n: number) => `<draw:frame draw:name="i${n}" svg:x="${n}in" svg:y="0in" svg:width="1in" svg:height="1in"><draw:image xlink:href="Pictures/a.png"/></draw:frame>`
+    const g = (x: string) => `<draw:g text:anchor-type="page" text:anchor-page-number="1">${x}</draw:g>`
+    const d = await open(await odtFile({ body: g(f(1) + f(2)) + P('text'), files }))
+    opDelete(d.ed, d.select('', 0, 1))
+    expect(body((await d.save()).content)).toBe(g(f(2)) + P('text'))
+    d.ed.undo()
+    await d.settle()
+    expect(body((await d.save()).content)).toBe(g(f(1) + f(2)) + P('text'))
+  })
+
+  test('the manifest: comments, spaces and a list with one tag; damaged, nothing is saved', async () => {
+    const restore = picture()
+    try {
+      const whole = await (await zipOf(await simple(P('text')))).text('META-INF/manifest.xml')
+      const insert = async (manifest: string) => {
+        const d = await open(await odtFile({ body: P('text'), files: { 'META-INF/manifest.xml': manifest } }))
+        d.select('text', 2)
+        await d.ed.insertImages([new File([PNG], 'x.png', { type: 'image/png' })])
+        return d.save()
+      }
+      for (const manifest of [`${whole}<!-- </manifest:manifest> end -->\n`, whole.replace(/<manifest:manifest([^>]*)>.*$/s, '<manifest:manifest$1/>'), whole.replaceAll('manifest:', 'm:').replace('xmlns:m:', 'xmlns:').replace('xmlns:manifest', 'xmlns:m')]) {
+        const out = await insert(manifest)
+        const path = /xlink:href="(Pictures\/[0-9A-F]+\.png)"/.exec(out.content)![1]
+        parseXml(out.manifest)
+        expect(out.manifest.split(`full-path="${path}"`).length).toBe(2)
+        if (manifest.includes('end -->')) expect(out.manifest).toEndWith('<!-- </manifest:manifest> end -->\n')
+      }
+      await expect(insert(whole.replace('</manifest:manifest>', ''))).rejects.toThrow('manifest.xml')
+    } finally {
+      restore()
+    }
+    // (it took a second at 40,000 spaces, and grew with their square; an edit of text does not touch it at all)
+    const slow = (await (await zipOf(await simple(P('text')))).text('META-INF/manifest.xml')).replace('</manifest:manifest>', `${' '.repeat(400_000)}</manifest:manifest>`)
+    const d = await open(await odtFile({ body: P(`${frame(1)}text`), files: { ...files, 'META-INF/manifest.xml': slow } }))
+    opDelete(d.ed, d.select('', 0, 1))
+    await d.settle()
+    const t = performance.now()
+    await d.save()
+    expect(performance.now() - t).toBeLessThan(3000)
+  })
+
+  test('a new one never takes the place of another the file has under its name', async () => {
+    const restore = picture()
+    try {
+      const insert = async (has: Record<string, Uint8Array>) => {
+        const d = await open(await odtFile({ body: P('text'), files: has }))
+        d.select('text', 2)
+        await d.ed.insertImages([new File([PNG], 'x.png', { type: 'image/png' })])
+        const out = await d.save()
+        return { out, path: /xlink:href="(Pictures\/[^"]+)"/.exec(out.content)![1] }
+      }
+      const { path } = await insert({})
+      const same = await insert({ [path]: PNG })
+      expect(same.path).toBe(path)
+      const other = new Uint8Array([...PNG, 1])
+      const { out, path: free } = await insert({ [path]: other })
+      expect(free).not.toBe(path)
+      expect(await out.zip.bytes(free)).toEqual(PNG)
+      expect(await out.zip.bytes(path)).toEqual(other)
+      for (const p of [path, free]) expect(out.manifest).toContain(`full-path="${p}"`)
+    } finally {
+      restore()
+    }
   })
 
   test('another size and description', async () => {
