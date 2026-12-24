@@ -7,7 +7,8 @@ import { compact, startCollab } from '../src/collab'
 import { registerHost } from '../src/collab/hosts'
 import { CollabHub } from '../src/collab/hub'
 import { MemoryTransport } from '../src/collab/transport'
-import type { Block, SectionBreak } from '../src/core/docx/types'
+import { paraSpec } from '../src/core/docx/spec'
+import type { Block, Paragraph, ParaSpec, SectionBreak } from '../src/core/docx/types'
 import { BlobSource } from '../src/core/source'
 import { DocumentClient } from '../src/core/worker/client'
 import { ZipArchive } from '../src/core/zip'
@@ -30,6 +31,8 @@ const header = (n: number) => `<w:headerReference w:type="default" r:id="rH${n}"
 const A = sect(10000, header(1))
 const B = sect(11000, header(2), 'continuous')
 const BREAK = '<w:r><w:br w:type="page"/></w:r>'
+/** in a content control */
+const control = (xml: string) => `<w:sdt><w:sdtPr><w:tag w:val="c"/></w:sdtPr><w:sdtContent>${xml}</w:sdtContent></w:sdt>`
 
 async function load(src: Blob) {
   const client = await DocumentClient.open(src, { worker: false })
@@ -124,6 +127,24 @@ const CASES: Case[] = [
     oneWay: true,
   },
   {
+    name: 'a paragraph in a content control left for its section break, others around it gone',
+    src: () => bareDocx(para('One') + para('Two', A) + para('Three') + control(para('Four', B)) + para('Five'), HEADERS),
+    steps: [(x) => opDelete(x.ed, at(0, 1, 6, 1))],
+    done: ['Oive', '§10000', '', '§11000'],
+  },
+  {
+    name: 'a paragraph split in a content control, the first half gone with what is before the control',
+    src: () => bareDocx(para('One') + para('Two', A) + control(para('Four', B)) + para('Five'), HEADERS),
+    steps: [(x) => opEnter(x.ed, at(3, 2)), (x) => opDelete(x.ed, at(0, 1, 3, 1))],
+    done: ['Oo', '§10000', 'ur', '§11000', 'Five'],
+  },
+  {
+    name: 'a content control and a bookmark between the joined paragraphs',
+    src: () => bareDocx(control(para('One')) + '<w:bookmarkStart w:id="1" w:name="b"/>' + para('Two', A) + '<w:bookmarkEnd w:id="1"/>' + para('Three'), HEADERS),
+    steps: [(x) => opBackspace(x.ed, at(1, 0))],
+    done: ['OneTwo', '§10000', 'Three'],
+  },
+  {
     name: 'a table put after the paragraph that ends a section',
     steps: [
       (x) => {
@@ -145,7 +166,8 @@ describe('section breaks of joined paragraphs', () => {
   for (const { name, src = doc, steps, done, oneWay } of CASES)
     for (const waits of [true, false])
       test(`${name}: the file has the breaks the editor shows${waits ? '' : ' (steps made before the worker answers)'}`, async () => {
-        const x = await load(await src())
+        const file = await src()
+        const x = await load(file)
         const pause = async () => (waits ? void (await same(x)) : undefined)
         const was = shows(x)
         await pause()
@@ -161,7 +183,7 @@ describe('section breaks of joined paragraphs', () => {
           await pause()
         }
         expect(shows(x)).toEqual(was)
-        await same(x)
+        expect(await same(x)).toBe(await body(file))
         for (const _ of steps) {
           x.ed.redo()
           await pause()
@@ -221,7 +243,6 @@ describe('section breaks of joined paragraphs', () => {
   })
 
   test('a paragraph left for a break stays in its content control, or out of the one before', async () => {
-    const control = (x: string) => `<w:sdt><w:sdtPr><w:tag w:val="c"/></w:sdtPr><w:sdtContent>${x}</w:sdtContent></w:sdt>`
     const inside = (xml: string) => sects(/<w:sdtContent>([\s\S]*)<\/w:sdtContent>/.exec(xml)![1])
     for (const [src, held] of [
       [control(para('In') + para('One')) + para('Two', A) + para('Three') + para('Four', B) + para('Five'), [A]],
@@ -233,6 +254,23 @@ describe('section breaks of joined paragraphs', () => {
       expect(inside(await same(x))).toEqual([...held])
       x.client.destroy()
     }
+  })
+
+  test('a paragraph that comes back on its own follows the one it followed, wherever that is by now', async () => {
+    const x = await load(await bareDocx(['One', 'Two', 'Three'].map((t) => para(t)).join('')))
+    const [one, two, three] = x.st.blocks.map((b) => paraSpec([b as Paragraph]))
+    const four = { ...three, pid: 1000, pristine: false, parts: two.parts }
+    const edit = (anchor: number, list: ParaSpec[], remove?: number[]) => x.client.call('docx.edit', { anchor, list, remove })
+    // (kept from its own place by the second one, until that is gone)
+    await edit(one.pid, [one, three, four])
+    await edit(four.pid, [])
+    await edit(two.pid, [])
+    await edit(three.pid, [three])
+    await edit(four.pid, [four])
+    const again = await load(await x.client.call('save'))
+    expect(shows(again)).toEqual(['One', 'Three', 'Two'])
+    again.client.destroy()
+    x.client.destroy()
   })
 
   test('page setup, header and first page changed after the join reach the section', async () => {

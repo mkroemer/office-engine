@@ -1729,13 +1729,7 @@ export class DocxEditor implements RichHost<Paragraph> {
       const pids = [...new Set(now.flatMap((b) => (b.t === 'p' && b.pid !== undefined ? [b.pid] : [])))]
       const at = new Map(now.map((b, i) => [b.t === 'p' ? b.pid : undefined, bi + i]))
       const specs = pids.map((pid) => this.specOf(this.st.blocks, this.partsOf(this.st.blocks, pid, at.get(pid)!), at.get(pid)))
-      // (those after a section break that were there before stay where the file has them, each with the new ones after
-      // it: put beside the first, one came into the content control that one is in, or out of its own)
-      const sect = now.findIndex((b) => b.t === 'sect')
-      const stay = new Set(sect < 0 ? [] : now.slice(sect).flatMap((b) => (b.t === 'p' && b !== anchorP && b.pid !== anchorP.pid && beforeKeys.has(key(b)) ? [b.pid] : [])))
-      const cuts = specs.flatMap((x, i) => (stay.has(x.pid) ? [i] : []))
-      this.sendParas(anchorP.pid!, specs.slice(0, cuts[0]), removed.map((p) => p.pid!), convert)
-      cuts.forEach((from, i) => this.sendParas(specs[from].pid, specs.slice(from, cuts[i + 1]), [], convert))
+      this.sendParas(anchorP.pid!, specs, removed.map((p) => p.pid!), convert)
     } else if (!anchorP && (added.length || removed.length)) {
       // no paragraph of the range stays (a table and the empty paragraph after it, taken away or brought back by a
       // collaborator's edit or the undo of it): those going are taken out on their own, those coming are written after

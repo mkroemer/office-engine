@@ -1214,10 +1214,92 @@ function detach(doc: DocxDocument, pid: number) {
   if (i >= 0) g.splice(i, 1)
 }
 
+/** a place for paragraphs in the body: that of a paragraph of the file (see `DocxDocument.groups`) */
+type Place = { item: number; ord: number }
+
+/** for each paragraph of a body item that is in a table of the item or in another paragraph (a text box), which of the two */
+const innerCache = new WeakMap<DocxDocument, Map<number, string[]>>()
+function innerOf(doc: DocxDocument, item: number): string[] {
+  let byItem = innerCache.get(doc)
+  if (!byItem) innerCache.set(doc, (byItem = new Map()))
+  let out = byItem.get(item)
+  if (!out) {
+    const inner: string[] = []
+    byItem.set(item, (out = inner))
+    // (most items are one paragraph)
+    if (!/<(?:[\w.-]+:)?(?:tbl|txbxContent)\b/.test(doc.items[item])) return out
+    const nodes = parseRaw(doc.items[item])
+    const ords = new Map(collectParasRaw(nodes).map((l, ord) => [l.node, ord]))
+    const visit = (n: RChild, within?: string) => {
+      if (!isNode(n)) return
+      const ord = ords.get(n)
+      if (ord !== undefined && within) inner[ord] = within
+      const l = local(n.q)
+      for (const c of n.c) visit(c, within ?? (l === 'tbl' || l === 'p' ? l : undefined))
+    }
+    for (const n of nodes) visit(n)
+  }
+  return out
+}
+
+/** whether nothing of the body stands between two places, the first before the second */
+function nothingBetween(doc: DocxDocument, a: Place, b: Place): boolean {
+  for (let item = a.item; item <= b.item; item++) {
+    const xml = doc.itemXml.get(item)
+    if (xml) return false
+    if (xml === '') continue
+    const pids = doc.itemParas.get(item) ?? []
+    for (let ord = item === a.item ? a.ord + 1 : 0; ord < (item === b.item ? b.ord : pids.length); ord++)
+      if ((doc.groups.get(`${item}:${ord}`) ?? [pids[ord]]).length && innerOf(doc, item)[ord] !== 'p') return false
+  }
+  return true
+}
+
+/** paragraph new to the file → the one of the file it was made from */
+const madeFrom = new WeakMap<DocxDocument, Map<number, number>>()
+
+/**
+ * The paragraphs that stand at place `at` go where the file has them, one that is new where the file has the one it was
+ * made from (`madeFrom`), when nothing stands between: a paragraph that comes back is in the content control, or after the
+ * bookmark, it was in or after. So where they are depends on the document, not on the edits that led there: the
+ * paragraphs an edit writes are all put next to one of them.
+ */
+function settle(doc: DocxDocument, at: Place) {
+  const group = groupFor(doc, `${at.item}:${at.ord}`)
+  const before = (a: Place, b: Place) => a.item < b.item || (a.item === b.item && a.ord < b.ord)
+  const home = (id: number): Place | undefined => {
+    const own = doc.origLoc.get(id) ?? doc.origLoc.get(madeFrom.get(doc)?.get(id) ?? -1)
+    return own && !doc.itemXml.has(own.item) && !innerOf(doc, own.item)[own.ord] ? own : undefined
+  }
+  const homes = group.map(home)
+  if (homes.every((h) => !h || (h.item === at.item && h.ord === at.ord))) return
+  const ids = group.splice(0)
+  // (those before the first that has a place of its own stay before it)
+  let cur = at
+  const first = homes.find((h) => h && (before(h, at) ? nothingBetween(doc, h, at) : nothingBetween(doc, at, h)))
+  if (first && before(first, at)) cur = first
+  const late = new Map<number[], number>()
+  ids.forEach((id, i) => {
+    const to = homes[i]
+    if (to && before(cur, to) && nothingBetween(doc, cur, to)) cur = to
+    const g = groupFor(doc, `${cur.item}:${cur.ord}`)
+    // (what is at a later place already comes after these)
+    const k = before(at, cur) ? (late.get(g) ?? 0) : g.length
+    g.splice(k, 0, id)
+    late.set(g, k + 1)
+    const inf = doc.info.get(id)
+    if (inf) Object.assign(inf, { item: cur.item, ord: cur.ord })
+  })
+}
+
 export async function applyEdit(doc: DocxDocument, op: EditOp): Promise<EditResult> {
   if (!doc.ready) throw new Error('Document is still loading')
   const anchor = doc.info.get(op.anchor)
   if (!anchor) throw new Error(`Unknown paragraph ${op.anchor}`)
+  // (one removed on its own that comes back: what it followed may have gone to another place since, see `settle`)
+  const followed = doc.gone.get(op.anchor)
+  if (followed !== undefined && !groupFor(doc, `${anchor.item}:${anchor.ord}`).includes(op.anchor))
+    for (const [key, g] of doc.groups) if (g.includes(followed)) [anchor.item, anchor.ord] = key.split(':').map(Number)
   doc.markEdited()
   // list numbering only needs recomputing when list paragraphs or paragraph properties are involved
   const involved = [op.anchor, ...op.list.map((x) => x.pid), ...(op.remove ?? [])]
@@ -1252,6 +1334,10 @@ export async function applyEdit(doc: DocxDocument, op: EditOp): Promise<EditResu
     doc.info.set(spec.pid, { ...rec, item, ord, marker: prev?.marker, lst: prev?.lst })
     if (op.want) blocks[spec.pid] = bl
   }
+  let made = madeFrom.get(doc)
+  if (!made) madeFrom.set(doc, (made = new Map()))
+  for (const x of op.list) if (!doc.origLoc.has(x.pid)) made.set(x.pid, x.from)
+  settle(doc, { item, ord })
   return editResult(doc, blocks, listy || op.list.some((x) => doc.info.get(x.pid)?.num))
 }
 
