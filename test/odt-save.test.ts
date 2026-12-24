@@ -523,6 +523,65 @@ describe('lists', () => {
     }
   })
 
+  test('lists of several styles, and ones that go on from others: numbered in the saved file as in the editor', async () => {
+    const level = (n: number, fmt = '1', display = 1) => `<text:list-level-style-number text:level="${n}" style:num-format="${fmt}"${fmt && ' style:num-suffix="."'} text:display-levels="${display}"/>`
+    const para = (name: string, list: string) => `<style:style style:name="${name}" style:family="paragraph" style:parent-style-name="Standard" style:list-style-name="${list}"/>`
+    const auto =
+      `<text:list-style style:name="N">${[1, 2, 3, 4].map((n) => level(n)).join('')}</text:list-style><text:list-style style:name="E">${level(1)}${level(2, 'a')}${level(3)}</text:list-style>` +
+      `<text:list-style style:name="Z">${level(1, '')}${level(2)}</text:list-style><text:list-style style:name="M">${level(1, '')}${level(2, '1', 2)}</text:list-style>${para('InZ', 'Z')}`
+    const item = (...x: string[]) => `<text:list-item>${x.join('')}</text:list-item>`
+    const list = (...x: string[]) => `<text:list>${x.join('')}</text:list>`
+    const top = (style: string, attrs: string, ...x: string[]) => `<text:list text:style-name="${style}"${attrs}>${x.join('')}</text:list>`
+    const numbered = (t: string) => `<text:numbered-paragraph text:list-id="n1">${P(t, 'InZ')}</text:numbered-paragraph>`
+    const heading = (t: string) => `<text:h text:style-name="Heading_20_1" text:outline-level="1">${t}</text:h>`
+    const oneLevel = STYLES.replace(/<text:outline-style.*?<\/text:outline-style>/s, `<text:outline-style style:name="Outline">${level(1).replace('list-level-style-number', 'outline-level-style')}</text:outline-style>`)
+    const indent = (d: Doc, t: string) => (d.select(t, 0, 1), d.ed.indent(1))
+    const toggle = (d: Doc, t: string) => (d.select(t, 0, 1), d.ed.toggleList('number'))
+    const markers = (d: Doc) => d.st.blocks.map((b) => (b.t === 'p' ? (b.marker?.text ?? '').trim() + textOf(b) : '')).join(' ')
+    const cases: { what: string; body: string; edits?: ((d: Doc) => void)[]; shows: string; has?: RegExp; not?: RegExp; styles?: string }[] = [
+      { what: 'an item with a sublist of another style', body: top('N', '', item(P('A'), top('E', '', item(P('B')), item(P('C')))), item(P('D'))), edits: [(d) => indent(d, 'A')], shows: '1.A a.B b.C 2.D' },
+      { what: 'an outline level without a number', body: heading('A') + heading('B') + heading('C'), edits: [(d) => indent(d, 'B')], shows: '1.A B 2.C', styles: oneLevel },
+      { what: 'numbered paragraphs without a number: they cannot go on from a list', body: numbered('A') + top('N', '', item(P('B'))) + numbered('C'), shows: 'A 1.B C', not: /continue-/ },
+      {
+        what: 'what stands below a header',
+        body: top('N', '', item(P('A'), list(item(P('B'), list(`<text:list-header>${P('H')}</text:list-header>`, item(P('C')), item(P('C2')))), item(P('D'))))),
+        edits: [(d) => indent(d, 'B'), (d) => indent(d, 'C')],
+        shows: '1.A 1.B H 1.C 2.C2 2.D',
+        not: /<\/text:list-item><text:list-header>/,
+      },
+      { what: 'spaces around the = of an attribute', body: top('Z', ' xml:id = "l0"', item(P('A'))) + top('N', '', item(P('B'))) + top('Z', ' text:continue-numbering = "true"', item(P('C'))) + top('Z', ' text:continue-list = "l0"', item(P('D'))), shows: 'A 1.B C D' },
+      {
+        what: 'a new list before one that goes on from the last',
+        body: top('N', '', item(P('A')), item(P('B')), item(P('C'))) + top('N', ' text:continue-numbering="true"', item(P('D'))),
+        edits: [(d) => toggle(d, 'C'), (d) => toggle(d, 'C')],
+        shows: '1.A 2.B 1.C 3.D',
+        has: /text:continue-list="([^"]+)"/,
+        not: /continue-numbering/,
+      },
+      { what: 'the list gone on from is no longer there', body: top('N', ' xml:id="l1"', item(P('A'))) + top('N', ' text:continue-list="l1"', item(P('D'))), edits: [(d) => toggle(d, 'A')], shows: 'A 1.D', not: /continue-/ },
+      { what: 'and it went on from another', body: top('N', ' xml:id="l0"', item(P('Z'))) + top('N', ' xml:id="l1" text:continue-list="l0"', item(P('A'))) + top('N', ' text:continue-list="l1"', item(P('D'))), edits: [(d) => toggle(d, 'A')], shows: '1.Z A 2.D', has: /text:continue-list="l0"/ },
+      { what: 'below a level without a number', body: top('M', '', item(P('A'), list(item(P('B')))), item(P('C'), list(item(P('D'))))), shows: 'A 1.B C 1.D' },
+    ]
+    for (const { what, body, edits = [], shows, has, not, styles } of cases) {
+      const file = await odtFile({ auto, body, styles })
+      const d = await open(file)
+      expect([what, await bytesOf((await d.save()).blob)]).toEqual([what, await bytesOf(file)])
+      for (const edit of edits) {
+        edit(d)
+        await d.settle()
+      }
+      expect([what, markers(d)]).toEqual([what, shows])
+      const saved = await d.save()
+      expect([what, markers(await open(saved.blob))]).toEqual([what, shows])
+      // (the outline: a marker with nothing in it is none when read again)
+      if (edits.length && !styles) await check(d, await contentOf(file))
+      else await d.undoAll()
+      expect((await d.save()).content).toBe(await contentOf(file))
+      if (has) expect(saved.content).toMatch(has)
+      if (not) expect(saved.content).not.toMatch(not)
+    }
+  })
+
   test('items of the file: added, moved in and out, taken out, deleted', async () => {
     const file = await rich()
     const original = await contentOf(file)

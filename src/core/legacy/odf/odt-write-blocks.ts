@@ -4,7 +4,7 @@
  * their items); the blocks of the edited document are matched to the leaves by their marks, given such a path, and
  * written one after the other. Between two blocks that follow each other as they did, the source is copied as it is.
  */
-import { escAttr, parseRaw, rootEl, serialize, setAttr, type RNode } from '../../raw'
+import { escAttr, getAttr, parseRaw, rootEl, serialize, setAttr, type RNode } from '../../raw'
 import { isEl, type ONode } from './common'
 
 /** a paragraph or table of the edited document */
@@ -153,6 +153,7 @@ export const patched = (tag: string, attrs: Record<string, string | undefined>):
   for (const [k, v] of Object.entries(attrs)) setAttr(n, k, v)
   return serialize(n).replace(/\/>$/, '>')
 }
+const attrOf = (tag: string, name: string): string | undefined => getAttr(rootEl(parseRaw(tag.replace(/>$/, '/>')))!, name)
 const nameOf = (tag: string) => /^<([^\s/>]+)/.exec(tag)![1]
 
 const lastOf = (path: Cont[], kind: Cont['kind']): Cont | undefined => path.filter((c) => c.kind === kind).pop()
@@ -296,7 +297,7 @@ export function writeFlow(host: BlockHost, root: ONode, blocks: Block[]): string
     if (stays(j)) p = paths[leaf]
     else if (b.num) {
       if (prev && starts(prev, base)) p = beside(b.num, prev)
-      if (!p && nextPath && starts(nextPath, base) && !prev?.includes(nextPath[base.length])) p = beside(b.num, nextPath, true)
+      if (!p && nextPath && starts(nextPath, base) && !prev?.includes(nextPath[base.length])) p = beside(b.num, nextPath, next > j)
       if (!p) {
         p = [...base]
         for (let l = 0; l <= b.num.level; l++) p.push(newList(b.num, lastOf(p, 'list')), newItem())
@@ -362,6 +363,13 @@ export function writeFlow(host: BlockHost, root: ONode, blocks: Block[]): string
   // ---- numbers: where a list goes on from another one, and where it starts again
   const seen = new Set<string>()
   let topBefore: Cont | undefined
+  const says = (tag: string, attr: string) => new RegExp(`\\stext:${attr}\\s*=`).test(tag)
+  /** the ids of lists that are gone: what went on from one goes on from the list before it */
+  const gone = new Set<string>()
+  for (const c of conts.values()) {
+    const id = c.kind === 'list' && !used.has(c) ? host.listId(c.tag) : undefined
+    if (id !== undefined) gone.add(id)
+  }
   /** the tables, written here: the lists in their cells count too */
   const tables = new Map<number, string>()
   for (const e of entries) {
@@ -372,8 +380,15 @@ export function writeFlow(host: BlockHost, root: ONode, blocks: Block[]): string
     const top = e.path[e.path.findIndex((c) => c.kind === 'list')]
     const item = e.path[k + 1]
     const from = host.numbered.get(num.id)
+    // (these are numbered by an id of their own: text:list-id)
+    const single = top.node?.name === 'text:numbered-paragraph'
+    if (gone.size && !single && !top.count && says(top.tag, 'continue-list') && gone.has(attrOf(top.tag, 'text:continue-list') ?? '')) {
+      top.tag = patched(top.tag, { 'text:continue-list': undefined })
+      top.changed = true
+    }
     /** the id of the list to go on from; one of the file is given one only when another list stands between */
     const idOf = (c: Cont): string | undefined => {
+      if (c.node?.name === 'text:numbered-paragraph') return undefined
       if (host.listId(c.tag) === undefined && !c.done && (!c.node || c !== topBefore)) {
         c.tag = patched(c.tag, { 'xml:id': host.newId() })
         c.changed = true
@@ -382,11 +397,13 @@ export function writeFlow(host: BlockHost, root: ONode, blocks: Block[]): string
     }
     // (a list that is opened again after another one says which it goes on from: `enter`)
     if (from && from === top && topBefore !== top) idOf(top)
-    if (from && from !== top && !top.count && !/\stext:continue-(numbering|list)=/.test(top.tag)) {
+    // (one of the file that goes on from the list before it, where a new list is that now)
+    const other = says(top.tag, 'continue-numbering') && !!topBefore && topBefore !== from && !topBefore.node
+    if (from && from !== top && !single && !top.count && !says(top.tag, 'continue-list') && (other || !says(top.tag, 'continue-numbering'))) {
       const id = idOf(from)
-      top.tag = patched(top.tag, id === undefined ? { 'text:continue-numbering': 'true' } : { 'text:continue-list': id })
+      top.tag = patched(top.tag, id === undefined ? { 'text:continue-numbering': 'true' } : { 'text:continue-list': id, 'text:continue-numbering': undefined })
       top.changed = true
-    } else if (!from && !seen.has(num.id) && item && !/\stext:start-value=/.test(item.tag) && item.tag.startsWith('<text:list-item')) {
+    } else if (!from && !seen.has(num.id) && item && !says(item.tag, 'start-value') && item.tag.startsWith('<text:list-item')) {
       const again = [...host.numbered].some(([n, c]) => c === top && host.listStyle(n) === host.listStyle(num.id))
       const start = host.startOf(num, again)
       if (start !== undefined) {
@@ -431,8 +448,9 @@ export function writeFlow(host: BlockHost, root: ONode, blocks: Block[]): string
     const from = last ? last.leaf : -1
     const bare = e.block !== undefined && !blocks[e.block].num
     // an item that was closed: what follows is in the item open now. So is what would be written as a header (it can only
-    // stand before all items of its list), but where the source has it so
-    const header = (c: Cont) => bare && c === next[next.length - 1] && !(asIs(e) && last && asIs(last) && e.leaf === from + 1)
+    // stand before all items of its list), and all that a header of the source holds, but where the source has it so
+    const follows = asIs(e) && last && asIs(last) && e.leaf === from + 1
+    const header = (c: Cont) => !follows && ((bare && c === next[next.length - 1]) || c.node?.name === 'text:list-header')
     for (let i = 0; i < next.length; i++) {
       if (next[i] === open[i]) continue
       if (next[i].kind === 'item' && open[i]?.kind === 'item' && (next[i].opened || header(next[i]))) {

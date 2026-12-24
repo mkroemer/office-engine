@@ -99,9 +99,10 @@ interface ListInst {
 
 /** a top-level list and what continues through its nested lists */
 interface TopList {
+  /** the numberings by list style; a list that goes on from another by its id has the same ones */
   insts: Map<ONode, ListInst>
-  cont?: ListInst | 'last'
-  id?: string
+  /** goes on from the last list of its style */
+  cont?: boolean
 }
 
 interface ListCtx {
@@ -163,7 +164,7 @@ export class OdtConverter implements DrawHost, TableHost {
   private noteConf: Record<'footnote' | 'endnote', Record<string, string>> = { footnote: {}, endnote: {} }
 
   // lists
-  private listById = new Map<string, ListInst>()
+  private listById = new Map<string, Map<ONode, ListInst>>()
   private lastList = new Map<ONode, ListInst>()
   private outlineTop: TopList = { insts: new Map() }
 
@@ -281,10 +282,9 @@ export class OdtConverter implements DrawHost, TableHost {
             this.list(n, out, ctx)
             break
           case 'text:numbered-paragraph': {
-            const top: TopList = { insts: new Map(), id: n.attrs['text:list-id'] }
+            const id = n.attrs['text:list-id']
+            const top = this.topList(id, id)
             const lc: ListCtx = { level: Math.max(0, Math.min(8, Number(n.attrs['text:level'] ?? 1) - 1)), styleName: n.attrs['text:style-name'], top }
-            const cont = top.id ? this.listById.get(top.id) : undefined
-            if (cont) top.insts.set(cont.style, cont)
             for (const p of children(n)) if (p.name === 'text:p' || p.name === 'text:h') this.paragraph(p, out, { ...ctx, list: lc }, true)
             break
           }
@@ -423,10 +423,9 @@ export class OdtConverter implements DrawHost, TableHost {
     let top: TopList
     if (parent) top = parent.top
     else {
-      top = { insts: new Map(), id: n.attrs['xml:id'] ?? n.attrs['text:id'] }
-      const cont = n.attrs['text:continue-list']
-      if (cont) top.cont = this.listById.get(cont)
-      else if (n.attrs['text:continue-numbering'] === 'true') top.cont = 'last'
+      const from = n.attrs['text:continue-list']
+      top = this.topList(n.attrs['xml:id'] ?? n.attrs['text:id'], from)
+      top.cont = !from && n.attrs['text:continue-numbering'] === 'true'
     }
     const lc: ListCtx = { level: parent ? parent.level + 1 : 0, styleName: n.attrs['text:style-name'] ?? parent?.styleName, top }
     const inner: BlockCtx = { ...ctx, list: lc }
@@ -448,12 +447,18 @@ export class OdtConverter implements DrawHost, TableHost {
     }
   }
 
+  /** a top-level list by its id, going on from the one with the id `from` */
+  private topList(id?: string, from?: string): TopList {
+    const insts = (from && this.listById.get(from)) || new Map<ONode, ListInst>()
+    if (id) this.listById.set(id, insts)
+    return { insts }
+  }
+
   /** counts a numbered paragraph of a list at a level; returns the numbering instance it shows in */
   private count(top: TopList, ls: ONode, lvl: number, start?: number): ListInst {
     let inst = top.insts.get(ls)
     if (!inst) {
-      const cont = top.cont === 'last' ? this.lastList.get(ls) : top.cont
-      inst = cont && cont.style === ls ? cont : { style: ls, numId: this.num.restart(ls), counters: [], used: false }
+      inst = (top.cont && this.lastList.get(ls)) || { style: ls, numId: this.num.restart(ls), counters: [], used: false }
       top.insts.set(ls, inst)
     }
     if (start !== undefined) {
@@ -471,7 +476,6 @@ export class OdtConverter implements DrawHost, TableHost {
     c.length = lvl + 1
     inst.used = true
     this.lastList.set(ls, inst)
-    if (top.id) this.listById.set(top.id, inst)
     return inst
   }
 

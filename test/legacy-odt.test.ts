@@ -409,6 +409,10 @@ describe('OpenDocument text → DOCX', () => {
     // a list that goes on from one without a number of its own
     const goesOn = await odt({ auto, body: `<text:list text:style-name="E" xml:id="l1">${item(list(item(list(item('X')))))}</text:list><text:p>-</text:p><text:list text:style-name="E" text:continue-list="l1">${item('A')}</text:list>` })
     expect((await open(goesOn)).paras.map((p) => `${p.marker?.text ?? ''}${textOf(p)}`)).toEqual(['X', '-', '2.A'])
+    // all that go on from one list count on together, also when that one only has a header
+    const part = (attrs: string, ...x: string[]) => `<text:list text:style-name="T"${attrs}>${x.join('')}</text:list><text:p>-</text:p>`
+    const parts = await odt({ auto, body: part(' xml:id="l1"', '<text:list-header><text:p>H</text:p></text:list-header>') + part(' text:continue-list="l1"', item('A')) + part('', item('N')) + part(' text:continue-list="l1"', item('B')) })
+    expect((await open(parts)).paras.map((p) => `${p.marker?.text ?? ''}${textOf(p)}`).filter((t) => t !== '-')).toEqual(['H', '1.A', '1.N', '2.B'])
     // the levels below one without a number begin again after it
     const under = (t: string, ...x: string[]) => item(t, list(...x.map((y) => item(y))))
     expect(await markers('E', item('A', list(item('B', list(under('X', 'U', 'V'), under('Y', 'W'))))))).toEqual(['1.A', 'a.B', 'X', '1.U', '2.V', 'Y', '1.W'])
