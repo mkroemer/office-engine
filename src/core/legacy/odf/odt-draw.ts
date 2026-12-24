@@ -156,6 +156,8 @@ export class OdtDraw {
   private id = 0
   /** text boxes being converted (Word has no text boxes in text boxes) */
   private boxDepth = 0
+  /** the attribute of the runs of the object converted next (a file that is written back: the element they come from) */
+  mark = ''
 
   constructor(private host: DrawHost) {}
 
@@ -356,8 +358,9 @@ export class OdtDraw {
     const docPr = `<wp:docPr id="${o.n}" name="${escAttr(o.name)}"${o.descr ? ` descr="${escAttr(o.descr)}"` : ''}${click ? `>${click}</wp:docPr>` : '/>'}`
     const frameNs = `<wp:cNvGraphicFramePr><a:graphicFrameLocks ${A_NS}${o.graphic.includes('/picture"') ? ' noChangeAspect="1"' : ''}/></wp:cNvGraphicFramePr>`
     const anchorType = el.attrs['text:anchor-type']
+    const mark = this.boxDepth ? '' : this.mark
     if (anchorType === 'as-char' || this.boxDepth > 0 || anchorType === undefined) {
-      return `<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0">${ext}<wp:effectExtent l="0" t="0" r="0" b="0"/>${docPr}${frameNs}${o.graphic}</wp:inline></w:drawing></w:r>`
+      return `<w:r${mark}><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0">${ext}<wp:effectExtent l="0" t="0" r="0" b="0"/>${docPr}${frameNs}${o.graphic}</wp:inline></w:drawing></w:r>`
     }
     const a = el.attrs
     const page = anchorType === 'page'
@@ -394,7 +397,7 @@ export class OdtDraw {
     const m = (k: string) => emu(Math.max(0, toPt(g[`fo:margin-${k}`] ?? g['fo:margin']) ?? 0))
     const z = Math.max(0, Math.min(1e6, Number(a['draw:z-index']) || 0))
     return (
-      `<w:r><w:drawing><wp:anchor distT="${m('top')}" distB="${m('bottom')}" distL="${m('left')}" distR="${m('right')}" simplePos="0" relativeHeight="${251658240 + z * 1024}" ` +
+      `<w:r${mark}><w:drawing><wp:anchor distT="${m('top')}" distB="${m('bottom')}" distL="${m('left')}" distR="${m('right')}" simplePos="0" relativeHeight="${251658240 + z * 1024}" ` +
       `behindDoc="${behind ? 1 : 0}" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/>` +
       `<wp:positionH relativeFrom="${hRel}">${posH}</wp:positionH><wp:positionV relativeFrom="${vRel}">${posV}</wp:positionV>` +
       `${ext}<wp:effectExtent l="0" t="0" r="0" b="0"/>${wrap}${docPr}${frameNs}${o.graphic}</wp:anchor></w:drawing></w:r>`
