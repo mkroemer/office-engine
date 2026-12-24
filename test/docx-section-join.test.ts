@@ -683,6 +683,19 @@ describe('section breaks of joined paragraphs, several editors', () => {
     }
   })
 
+  test('the undo of typing before a page break does not bring back what another deleted after it', async () => {
+    const r = await room(await bareDocx(cut('One', 'Oo', A) + para('Two') + para('End'), HEADERS))
+    const [a, b] = r.all
+    opInsert(b.ed, at(0, 3), 'x')
+    await r.quiet()
+    opDelete(a.ed, at(0, 4, 3, 3))
+    await r.agree()
+    b.ed.undo()
+    await r.agree()
+    expect(shows(a).join(' ')).toBe('One §10000 End')
+    r.close()
+  })
+
   test('another types the deleted text between undo and redo: theirs stays', async () => {
     const r = await room(await bareDocx(three, HEADERS))
     const [a, b] = r.all

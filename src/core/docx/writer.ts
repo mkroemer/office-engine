@@ -1041,7 +1041,11 @@ export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{
 async function paraXml(doc: DocxDocument, spec: ParaSpec): Promise<{ xml: string; map: GenRun[]; read: boolean; file: boolean }> {
   const orig = origPara(doc, spec.pid)
   // (not edited, but it may end another section than in the file, or none now: what follows it changed)
-  if (orig && spec.pristine && sectFrom(doc, spec) === (sectOf(doc, spec.pid) && spec.pid)) return { xml: serialize(orig), map: srcMap(spec.pid, orig), read: true, file: true }
+  if (orig && spec.pristine && sectFrom(doc, spec) === (sectOf(doc, spec.pid) && spec.pid)) {
+    const xml = serialize(orig)
+    // (nor is it the file's when a part a page break cuts off it is gone: another editor removed that)
+    if ((xml.match(/type="page"/g)?.length ?? 0) < spec.parts.length) return { xml, map: srcMap(spec.pid, orig), read: true, file: true }
+  }
   const gen = await genParagraph(doc, spec)
   return { ...gen, read: !!orig && gen.xml === (await writtenAsRead(doc, spec.pid)), file: false }
 }
