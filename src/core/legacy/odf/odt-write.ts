@@ -309,7 +309,7 @@ class OdtWriter implements InlineHost, BlockHost, TableWriteHost {
 
   private read(p: RNode, says: Sayer): Para {
     const pPr = kidOf(p, 'pPr')
-    const atoms = atomsOf(p).filter((a) => a.t !== 'comment' || a.at === 'ref' || !this.isPoint(a.num))
+    const atoms = this.relinked(atomsOf(p).filter((a) => a.t !== 'comment' || a.at === 'ref' || !this.isPoint(a.num)))
     const props = propsOf(pPr)
     const mark = propsOf(kidOf(pPr, 'rPr'))
     const style = attrsOf(props.get('pStyle')).val ?? 'Normal'
@@ -318,6 +318,17 @@ class OdtWriter implements InlineHost, BlockHost, TableWriteHost {
     // (the look of a paragraph's mark says something where there is no text)
     const bare = atoms.some((a) => a.t !== 'point' && a.t !== 'bookmark') ? '' : propsKey(mark)
     return { atoms, props, mark, num: this.numOfPr(props), key: [style, propsKey(own), bare, ...keys].join('\n') }
+  }
+
+  /** page numbers in the link they are in: the editor does not tell it of them (none: what else was in it is not now) */
+  private relinked(atoms: Atom[]): Atom[] {
+    const within = (a: Atom) => around(this.rec, a).chain.find((id) => this.rec.links.has(id))
+    return atoms.map((a) => {
+      const id = a.t === 'field' && a.in && !a.link ? within(a) : undefined
+      if (id === undefined) return a
+      const others = atoms.filter((b) => (b.t === 'text' || b.t === 'obj') && within(b) === id)
+      return !others.length || others.some((b) => b.link?.id === id) ? { ...a, link: { id } } : a
+    })
   }
 
   private paraOf(p: RNode): Para {
@@ -331,10 +342,11 @@ class OdtWriter implements InlineHost, BlockHost, TableWriteHost {
       const l = local(n.q)
       if (l === 'p') {
         const id = markOf(kidOf(n, 'pPr'))
-        if (!id || this.basePars.has(id)) continue
+        if (!id) continue
         const x = this.read(n, this.baseSays)
-        this.basePars.set(id, { ...x, p: n })
-        this.noteOriginals(x.atoms)
+        const again = this.basePars.has(id)
+        if (!again) this.basePars.set(id, { ...x, p: n })
+        this.noteOriginals(x.atoms, again)
       } else if (l === 'tbl') {
         const id = markOf(kidOf(n, 'tblPr'))
         if (id && !this.baseTables.has(id)) this.baseTables.set(id, n)
@@ -343,10 +355,12 @@ class OdtWriter implements InlineHost, BlockHost, TableWriteHost {
     }
   }
 
-  private noteOriginals(atoms: Atom[]) {
+  /** `again`: of a paragraph shown before (rows that repeat): its drawings are others each time, what else it holds is not */
+  private noteOriginals(atoms: Atom[], again: boolean) {
     for (const a of atoms) {
-      const id = around(this.rec, a).whole ?? (a.t === 'obj' && a.id ? a.id : undefined)
-      if (id === undefined) continue
+      const { whole } = around(this.rec, a)
+      const id = whole ?? (a.t === 'obj' && a.id ? a.id : undefined)
+      if (id === undefined || (again && whole !== undefined)) continue
       const list = this.originals.get(id)
       if (list) list.push(a)
       else this.originals.set(id, [a])
@@ -886,6 +900,8 @@ class OdtWriter implements InlineHost, BlockHost, TableWriteHost {
     )
   }
 
+  /** the drawings of a group written so far, by the group and which showing of it (rows that repeat) */
+  private drawn = new Map<string, Set<number>>()
   redraw(id: number, runs: RNode[], was = this.original(id).flatMap((a) => (a.t === 'obj' ? [a.node] : []))): string {
     const n = this.rec.nodes[id]!
     const again = this.written.has(id)
@@ -902,29 +918,36 @@ class OdtWriter implements InlineHost, BlockHost, TableWriteHost {
     let out: string
     if (parts) {
       const left = new Map<ONode, string>()
+      const ats: number[] = []
       for (const run of runs) {
         const at = was.findIndex((r) => drawingId(r) === drawingId(run))
         const el = at < 0 ? undefined : parts[at % parts.length]
-        if (el) left.set(el, one(el, run, was[at]))
+        if (el) left.set(el, one(el, run, was[at])), ats.push(at)
         else kept = false
       }
-      out = (left.size && this.regrouped(n, new Set(parts), left)) || (this.source.content.slice(n) ?? '')
+      // (the rest of a group whose drawings stand apart now: what is not shown here is in the part written before)
+      const key = `${id}.${Math.floor((ats[0] ?? 0) / parts.length)}`
+      const done = this.drawn.get(key)
+      const rest = !!done && !ats.some((at) => done.has(at))
+      this.drawn.set(key, new Set([...(done ?? []), ...ats]))
+      out = (left.size && this.regrouped(n, new Set(parts), left, rest)) || (this.source.content.slice(n) ?? '')
     } else out = one(n, runs[0], was.find((r) => drawingId(r) === drawingId(runs[0])) ?? was[0])
     if (!kept) this.warn('A change to a drawing could not be written to the OpenDocument file: it was saved as it was')
     return again ? this.copied(out) : out
   }
 
-  /** a group with those of its drawings that are `left`; what of it is not shown here (lines, connectors) stays */
-  private regrouped(n: ONode, shown: Set<ONode>, left: Map<ONode, string>): string {
+  /** a group with those of its drawings that are `left`; what of it is not shown here (lines, connectors) stays, but for `rest` */
+  private regrouped(n: ONode, shown: Set<ONode>, left: Map<ONode, string>, rest: boolean): string {
     if (shown.has(n)) return left.get(n) ?? ''
-    if (n.name !== 'draw:g' && n.name !== 'draw:a') return this.source.content.slice(n) ?? ''
+    const drawing = SHAPE.test(n.name)
+    if (n.name !== 'draw:g' && n.name !== 'draw:a') return drawing && rest ? '' : (this.source.content.slice(n) ?? '')
     const at = this.span(n)
     let out = this.text(at.s, at.open)
     let pos = at.open
     let [had, has] = [false, false]
     for (const k of children(n)) {
-      const xml = this.regrouped(k, shown, left)
-      if (/^(draw:(?!glue-point$)|dr3d:)/.test(k.name)) {
+      const xml = this.regrouped(k, shown, left, rest)
+      if (SHAPE.test(k.name)) {
         had = true
         if (xml) has = true
       }
@@ -1108,13 +1131,16 @@ function listStyleXml(name: string, abs: RNode): string {
 
 // ---------------------------------------------------------------- the package
 
+/** a drawing in a group */
+const SHAPE = /^(draw:(?!glue-point$)|dr3d:)/
+
 /** what holds a file of its own in the package: a picture, an embedded object */
 const HOLDS = new Set(['draw:image', 'draw:object', 'draw:object-ole'])
 /** what a package is made of: never taken out with a drawing, whatever the drawing says it shows */
 const STRUCTURE = /^(?:mimetype|manifest\.rdf|(?:content|styles|meta|settings)\.xml|(?:META-INF|Configurations2|Basic|Dialogs|Thumbnails)(?:\/.*)?)$/i
 
-/** the file or folder of the package an address is, in small letters as entries are looked up (undefined: none) */
-function inPackage(href: string): string | undefined {
+/** the file or folder of the package an address in a part of the folder `base` is, in small letters as entries are looked up (undefined: none) */
+function inPackage(href: string, base = ''): string | undefined {
   if (/^([a-z][a-z0-9+.-]*:|#|\/\/)/i.test(href)) return undefined
   let path = href.replace(/[?#].*$/s, '')
   try {
@@ -1122,20 +1148,26 @@ function inPackage(href: string): string | undefined {
   } catch {
     // (as it is written)
   }
-  const out: string[] = []
-  for (const p of path.split('/')) if (p === '..') out.pop()
-  else if (p && p !== '.') out.push(p)
+  const out = path.startsWith('/') ? [] : base.split('/').filter(Boolean)
+  for (const p of path.split('/')) {
+    // (above the package: a file beside it)
+    if (p === '..' && !out.length) return undefined
+    if (p === '..') out.pop()
+    else if (p && p !== '.') out.push(p)
+  }
   return out.length ? out.join('/').toLowerCase() : undefined
 }
 
-/** the addresses in the package that elements have; `held`: only of the files a drawing holds */
-function hrefsOf(root: ONode | undefined, held: boolean, out = new Set<string>()): Set<string> {
+/** the addresses in the package that elements of a part in the folder `base` have; `held`: only of the files a drawing holds */
+function hrefsOf(root: ONode | undefined, held: boolean, out = new Set<string>(), base = ''): Set<string> {
   for (const k of children(root)) {
     if (!held || HOLDS.has(k.name)) {
-      const path = inPackage(k.attrs['xlink:href'] ?? '')
-      if (path) out.add(path)
+      const href = k.attrs['xlink:href'] ?? ''
+      const path = inPackage(href, base)
+      // (one from the root of a file system is no file of the package: not one a drawing holds)
+      if (path && !(held && href.startsWith('/'))) out.add(path)
     }
-    hrefsOf(k, held, out)
+    hrefsOf(k, held, out, base)
   }
   return out
 }
@@ -1168,8 +1200,11 @@ function manifestWith(xml: string, added: string[], removed: (path: string) => b
     list.push({ s, e: p.e, text: '' })
   }
   const p = /^<((?:[\w.-]+:)?)/.exec(tag)![1]
-  const a = p || 'manifest:'
-  const entries = added.filter((path) => !listed.has(path)).map((path) => ` <${p}file-entry ${a}full-path="${escAttr(path)}" ${a}media-type="${path.endsWith('.xml') ? 'text/xml' : escAttr(mimeOf(path))}"/>\n`)
+  // (attributes have no namespace of their own accord: the prefix the entries' have, or one said here)
+  const has = p || children(root).map((e) => /[\s"']([\w.-]+:)full-path\s*=/.exec(map.tag(e) ?? '')?.[1]).find(Boolean)
+  const a = has || 'manifest:'
+  const said = has ? '' : ' xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"'
+  const entries = added.filter((path) => !listed.has(path)).map((path) => ` <${p}file-entry${said} ${a}full-path="${escAttr(path)}" ${a}media-type="${path.endsWith('.xml') ? 'text/xml' : escAttr(mimeOf(path))}"/>\n`)
   if (entries.length) list.push(at.close === at.e ? { s: at.s, e: at.e, text: `${tag}${entries.join('')}</${p}manifest>` } : { s: at.close, e: at.close, text: entries.join('') })
   return spliced(xml, list)
 }
@@ -1219,7 +1254,8 @@ export async function docxToOdt(file: Blob, docx: Blob, warn: (text: string) => 
       let path = `${name}.${ext}`
       // (a file may have another picture under that name)
       for (let n = 1; zip.has(path) && !sameBytes(await zip.bytes(path), bytes); n++) path = `${name}_${n}.${ext}`
-      media.set(m, { path, bytes })
+      // (the name as the file has it: entries are looked up in any case)
+      media.set(m, { path: zip.get(path)?.name ?? path, bytes })
     }
   }
   const writer = new OdtWriter(
@@ -1245,10 +1281,28 @@ export async function docxToOdt(file: Blob, docx: Blob, warn: (text: string) => 
   const kept = hrefsOf(parseOdfXml(content), false)
   hrefsOf(styles === undefined ? pkg.stylesRoot : parseOdfXml(styles), false, kept)
   const used = (path: string) => [...kept].some((k) => k === path || k.startsWith(path + '/') || path.startsWith(k + '/'))
-  const gone = [...hrefsOf(pkg.content, true)].filter((path) => !STRUCTURE.test(path) && !used(path))
+  const free = (path: string) => !STRUCTURE.test(path) && !used(path)
+  let gone = [...hrefsOf(pkg.content, true)].filter(free)
   const under = (entry: string) => {
     const path = entry.toLowerCase().replace(/\/$/, '')
-    return gone.some((g) => path === g || path.startsWith(g + '/'))
+    // (a folder goes with what is in it when it is a document of its own: an object)
+    return gone.some((g) => path === g || (path.startsWith(g + '/') && zip.has(`${g}/content.xml`)))
+  }
+  // (the documents in the document that stay have pictures too, and one that stays may keep another)
+  const inner = gone.length ? zip.list().filter((e) => /.\/(?:content|styles)\.xml$/i.test(e.name)) : []
+  for (let e = inner.find((x) => !under(x.name)); e; e = inner.find((x) => !under(x.name))) {
+    inner.splice(inner.indexOf(e), 1)
+    const xml = await zip.text(e.name)
+    const map = new SourceMap(xml)
+    let root: ONode | undefined
+    try {
+      root = parseOdfXml(xml, map)
+    } catch {
+      // (as one that is damaged)
+    }
+    hrefsOf(root, false, kept, e.name.replace(/\/[^/]*$/, ''))
+    // (not all of it to be read: what it needs is not known)
+    gone = root && !map.odd ? gone.filter(free) : []
   }
   for (const e of zip.list()) if (under(e.name)) changes.set(e.name, null)
   if (changes.has('styles.xml') && !zip.has('styles.xml')) added.push('styles.xml')

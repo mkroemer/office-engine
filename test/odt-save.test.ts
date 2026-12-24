@@ -7,6 +7,7 @@ import { unzipSync, zipSync } from 'fflate'
 import { readFileSync } from 'node:fs'
 import { startCollab } from '../src/collab'
 import type { DocComment } from '../src/core/comments'
+import { paraSpec } from '../src/core/docx/spec'
 import type { Block, Paragraph } from '../src/core/docx/types'
 import { ZipArchive } from '../src/core/zip'
 import { BlobSource } from '../src/core/source'
@@ -521,6 +522,34 @@ describe('page numbers', () => {
     expect(d.warnings).toEqual([])
   })
 
+  test('in the link it is in, while that is there', async () => {
+    const a = (x: string) => `<text:a xlink:type="simple" xlink:href="https://a.example/">${x}</text:a>`
+    // text before it, text on both sides, and nothing else in the link
+    for (const x of [`A${a(`p${i}`)}B`, `A${a(`p${i}q`)}B`, `A${a(i)}B`]) {
+      const d = await open(await simple(P(x)))
+      opInsert(d.ed, d.select('A', 0), 'z')
+      expect(await text(d)).toBe(P(`z${x}`))
+      expect(d.warnings).toEqual([])
+      await d.undoAll()
+      expect(await text(d)).toBe(P(x))
+    }
+    // the text of the link deleted, the page number left: still a link
+    const d = await open(await simple(P(`A${a(`p${i}`)}B`)))
+    opDelete(d.ed, d.select('A', 1, 2))
+    expect(await text(d)).toBe(P(`A${a(i)}B`))
+  })
+
+  test('a reference that is not one, from a peer: a page number as any other', async () => {
+    for (const src of ['map', 'constructor', '__proto__', 'length', 0.5, -1, 99, null, {}]) {
+      const d = await open(await simple(P(`A${i}B`)))
+      const p = d.st.blocks[0] as Paragraph
+      const spec = paraSpec([{ ...p, edited: true }])
+      ;(spec.parts[0][1] as { src?: unknown }).src = [p.pid, src]
+      await d.client.call('docx.edit', { anchor: p.pid!, list: [spec], want: true })
+      expect(await text(d)).toBe(P('A<text:page-number text:select-page="current">1</text:page-number>B'))
+    }
+  })
+
   test('in the elements it is in', async () => {
     const auto = '<style:style style:name="T1" style:family="text"><style:text-properties fo:font-weight="bold"/></style:style>'
     const d = await open(await simple(P(`A${i}B<text:span text:style-name="T1">p. ${n}</text:span>C`), auto))
@@ -671,6 +700,91 @@ describe('pictures', () => {
     expect(body((await d.save()).content)).toBe(g(f(1) + f(2)) + P('text'))
   })
 
+  const object = (href: string, image: string) => `<draw:frame draw:name="o" text:anchor-type="as-char" svg:width="1in" svg:height="1in"><draw:object xlink:href="${href}"/><draw:image xlink:href="${image}"/></draw:frame>`
+  const inner = async (body: string) => new TextEncoder().encode(await contentOf(await simple(body)))
+
+  test('a deleted object takes its own document with it, and nothing beside it', async () => {
+    const parts = { ...files, 'Pictures/b.png': PNG, 'Object 1/content.xml': await inner(P('x')), 'Object 1/styles.xml': await inner('') }
+    for (const [href, gone] of [
+      ['./Object%201', ['Object 1/content.xml', 'Object 1/styles.xml', 'Pictures/a.png']],
+      // (a file beside the document, and a folder that is no document)
+      ['../Object%201', ['Pictures/a.png']],
+      ['/Object%201', ['Pictures/a.png']],
+      ['./Pictures', ['Pictures/a.png']],
+    ] as const) {
+      const file = await odtFile({ body: P(`A${object(href, 'Pictures/a.png')}B`), files: parts })
+      const d = await open(file)
+      opDelete(d.ed, d.select('A', 1, 2))
+      const out = await d.save()
+      expect(body(out.content)).toBe(P('AB'))
+      expect([href, (await zipOf(file)).list().map((e) => e.name).filter((n) => !out.zip.has(n)).sort()]).toEqual([href, [...gone]])
+      for (const n of gone) expect(out.manifest).not.toContain(`"${n}"`)
+      expect(out.manifest).toContain('"Pictures/b.png"')
+    }
+  })
+
+  test('a deleted one that a document in the document shows stays, and so does what that one is kept for', async () => {
+    const file = await odtFile({
+      body: P(`A${frame(1)}${object('./Object%202', 'Pictures/c.png')}B`) + P(object('./Object 1', 'Pictures/b.png')),
+      files: {
+        ...files,
+        'Pictures/b.png': PNG,
+        'Pictures/c.png': PNG,
+        'Pictures/d.png': PNG,
+        // (the one that stays holds the second, and that one the picture)
+        'Object 1/content.xml': await inner(P(object('../Object 2', '../Pictures/b.png'))),
+        'Object 2/content.xml': await inner(P(frame(3, '../Pictures/a.png'))),
+      },
+    })
+    const d = await open(file)
+    opDelete(d.ed, d.select('A', 1, 3))
+    const out = await d.save()
+    expect((await zipOf(file)).list().map((e) => e.name).filter((n) => !out.zip.has(n))).toEqual(['Pictures/c.png'])
+    // one that cannot be read may need anything
+    const odd = await open(await odtFile({ body: P(`A${frame(1)}B`), files: { ...files, 'Object 1/content.xml': new TextEncoder().encode('<a><b></a') } }))
+    opDelete(odd.ed, odd.select('A', 1, 2))
+    expect((await odd.save()).zip.has('Pictures/a.png')).toBe(true)
+  })
+
+  test('a drawing of a group in a row that repeats: in that row alone', async () => {
+    const f = (n: number) => `<draw:frame draw:name="i${n}" svg:width="1in" svg:height="1in"><draw:image xlink:href="Pictures/a.png"/></draw:frame>`
+    const g = (x: string) => `<draw:g text:anchor-type="as-char">${x}</draw:g>`
+    const row = '<table:table-row table:number-rows-repeated="3">'
+    const file = await odtFile({ body: `<table:table table:name="T"><table:table-column/>${row}<table:table-cell office:value-type="string">${P(`A${g(f(1) + f(2))}B`)}</table:table-cell></table:table-row></table:table>${P('end')}`, files })
+    for (const r of [0, 1, 2]) {
+      const d = await open(file)
+      const bi = d.st.blocks.findIndex((b) => b.t === 'tbl')
+      const pa = `${bi}.${r}.0.0`
+      opDelete(d.ed, (d.ed.input.lastSel = { a: { pa, o: 1 }, f: { pa, o: 2 } }))
+      const out = await check(d, await contentOf(file))
+      expect(d.warnings).toEqual([])
+      expect(out.content.match(/<draw:g .*?<\/draw:g>/g)!.map((x) => x.match(/i\d/g)!.join()).includes('i2')).toBe(true)
+    }
+  })
+
+  test('a group in two parts: what is not shown of it is in one of them; a copy has it too', async () => {
+    const f = (n: number) => `<draw:frame draw:name="i${n}" svg:width="1in" svg:height="1in"><draw:image xlink:href="Pictures/a.png"/></draw:frame>`
+    const line = '<draw:line svg:x1="0in" svg:y1="0in" svg:x2="1in" svg:y2="1in"/>'
+    const g = (x: string) => `<draw:g text:anchor-type="as-char">${x}</draw:g>`
+    const make = async () => open(await odtFile({ body: P(`A${g(f(1) + line + f(2) + g(line) + f(3))}B`), files }))
+    let d = await make()
+    opInsert(d.ed, d.select('A', 2), 'x')
+    opInsert(d.ed, d.select('A', 4), 'y')
+    expect(body((await d.save()).content)).toBe(P(`A${g(f(1) + line + g(line))}x${g(f(2))}y${g(f(3))}B`))
+    // the first part goes: the next has it
+    opDelete(d.ed, d.select('A', 1, 2))
+    expect(body((await d.save()).content)).toBe(P(`Ax${g(line + f(2) + g(line))}y${g(f(3))}B`))
+    // the paragraph, twice
+    d = await make()
+    const p = d.st.blocks[0] as Paragraph
+    const runs = p.runs.filter((r) => r.t !== 'text')
+    await d.client.call('docx.edit', { anchor: p.pid!, list: [paraSpec([{ ...p, edited: true, runs: [p.runs[0], ...runs.slice(1), p.runs[p.runs.length - 1], ...runs.slice(1)] }])], want: true })
+    expect(body((await d.save()).content)).toBe(P(`A${g(line + f(2) + g(line) + f(3))}B${g(line + f(2) + g(line) + f(3))}`))
+  })
+
+  /** a manifest whose elements have no prefix, and their attributes `p` */
+  const defaults = (xml: string, p: string) => xml.replace(/(<\/?)manifest:/g, '$1').replace(/\smanifest:/g, ` ${p}:`).replace(/xmlns:manifest="([^"]+)"/, `xmlns="$1" xmlns:${p}="$1"`)
+
   test('the manifest: comments, spaces and a list with one tag; damaged, nothing is saved', async () => {
     const restore = picture()
     try {
@@ -681,11 +795,13 @@ describe('pictures', () => {
         await d.ed.insertImages([new File([PNG], 'x.png', { type: 'image/png' })])
         return d.save()
       }
-      for (const manifest of [`${whole}<!-- </manifest:manifest> end -->\n`, whole.replace(/<manifest:manifest([^>]*)>.*$/s, '<manifest:manifest$1/>'), whole.replaceAll('manifest:', 'm:').replace('xmlns:m:', 'xmlns:').replace('xmlns:manifest', 'xmlns:m')]) {
+      for (const manifest of [`${whole}<!-- </manifest:manifest> end -->\n`, whole.replace(/<manifest:manifest([^>]*)>.*$/s, '<manifest:manifest$1/>'), whole.replaceAll('manifest:', 'm:').replace('xmlns:m:', 'xmlns:').replace('xmlns:manifest', 'xmlns:m'), defaults(whole, 'm'), defaults(whole, 'm').replace(/<file-entry[^>]*\/>\s*/g, '')]) {
         const out = await insert(manifest)
         const path = /xlink:href="(Pictures\/[0-9A-F]+\.png)"/.exec(out.content)![1]
         parseXml(out.manifest)
         expect(out.manifest.split(`full-path="${path}"`).length).toBe(2)
+        // (the prefix of its attributes is one the list, or the entry, says)
+        expect(out.manifest).toContain(` xmlns:${/([\w.-]+):full-path="Pictures/.exec(out.manifest)![1]}="`)
         if (manifest.includes('end -->')) expect(out.manifest).toEndWith('<!-- </manifest:manifest> end -->\n')
       }
       await expect(insert(whole.replace('</manifest:manifest>', ''))).rejects.toThrow('manifest.xml')
@@ -721,6 +837,25 @@ describe('pictures', () => {
       expect(await out.zip.bytes(free)).toEqual(PNG)
       expect(await out.zip.bytes(path)).toEqual(other)
       for (const p of [path, free]) expect(out.manifest).toContain(`full-path="${p}"`)
+    } finally {
+      restore()
+    }
+  })
+
+  test('a new one the file has already, under a name in other letters', async () => {
+    const restore = picture()
+    try {
+      const insert = async (has: Record<string, Uint8Array>) => {
+        const d = await open(await odtFile({ body: P('text'), files: has }))
+        d.select('text', 2)
+        await d.ed.insertImages([new File([PNG], 'x.png', { type: 'image/png' })])
+        const out = await d.save()
+        return { out, path: /xlink:href="([^"]+)"/.exec(out.content)![1] }
+      }
+      const name = (await insert({})).path.toLowerCase()
+      const { out, path } = await insert({ [name]: PNG })
+      expect(path).toBe(name)
+      expect(out.manifest.match(/full-path="pictures[^"]*"/gi)).toEqual([`full-path="${name}"`])
     } finally {
       restore()
     }
