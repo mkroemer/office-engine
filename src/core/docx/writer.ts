@@ -5,7 +5,7 @@
  */
 import { safeHref } from '../url'
 import { officeHex } from '../color'
-import { relOfType } from '../opc'
+import { relOfType, type OpcPackage } from '../opc'
 import { cssFont } from '../fonts'
 import {
   clone, el, getAttr, isNode, kidOf, kidsOf, local, parseRaw, prefixOf, removeKids, rootEl, serialize, setAttr, setOrdered, walkOoxml,
@@ -1864,12 +1864,13 @@ export async function docxDigest(doc: DocxDocument): Promise<string> {
   return hexOf(hash128(list.join('\n')), 32)
 }
 
-export async function saveDocx(doc: DocxDocument): Promise<Blob> {
+/** `pkg`: the package to write into (a copy of the document's leaves nothing of this save for the next one) */
+export async function saveDocx(doc: DocxDocument, pkg: OpcPackage = doc.pkg): Promise<Blob> {
   if (!doc.ready) throw new Error('Document is still loading')
   const { body, comments } = await savedParts(doc)
-  if (comments) await writeDocxComments(doc.pkg, doc.mainPath, doc.comments, comments)
-  if (body !== undefined) doc.pkg.setPart(doc.mainPath, body)
-  return doc.pkg.save(DOCX_MIME)
+  if (comments) await writeDocxComments(pkg, doc.mainPath, doc.comments, comments)
+  if (body !== undefined) pkg.setPart(doc.mainPath, body)
+  return pkg.save(DOCX_MIME)
 }
 
 /** the root of the main part declares the TeX namespace, ignorable (Markup Compatibility), as Word wants it */
