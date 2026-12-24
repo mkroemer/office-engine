@@ -8,6 +8,8 @@ export interface DocumentState {
   error: Error | null
   loading: boolean
   progress: Events['progress'] | null
+  /** an OpenDocument file saved in its own format stays shown although a room was joined: it was edited, and opened again its edits would be lost */
+  kept?: DocumentClient
 }
 
 /**
@@ -89,7 +91,20 @@ export function useDocument(src: DocSource | null | undefined, options: OpenOpti
     if (state.client?.info?.mail && state.client === shown.current && openedMail.current !== mailKey) setMailReload((n) => n + 1)
   }, [mailKey, state.client])
   useEffect(() => {
-    if (room && state.client?.info?.ext === 'odt' && state.client === shown.current) setOdfReload((n) => n + 1)
+    const c = state.client
+    if (!room || c?.info?.ext !== 'odt' || c !== shown.current) return
+    let live = true
+    void c.call('dirty').then(
+      (edited) => {
+        if (!live || c !== shown.current) return
+        if (edited) setState((s) => ({ ...s, kept: c }))
+        else setOdfReload((n) => n + 1)
+      },
+      () => {},
+    )
+    return () => {
+      live = false
+    }
   }, [room, state.client])
   return state
 }

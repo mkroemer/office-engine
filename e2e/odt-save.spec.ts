@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import type { Page } from 'playwright-core'
 import { BlobSource } from '../src/core/source'
 import { ZipArchive } from '../src/core/zip'
 import { SAMPLES, useBrowser, viewer } from './harness'
@@ -53,5 +54,25 @@ describe('an OpenDocument text file saved as .odt (nativeOdf)', () => {
     expect(details).toContain('OpenDocument text')
     expect(details).not.toContain('opened as')
     expect(v.errors).toEqual([])
+  })
+
+  test('a room joined later: opened again as the Word document, but not over edits', async () => {
+    const join = (page: Page) => page.evaluate(() => window.__setProps({ collab: { transport: 'ws://127.0.0.1:9/none', room: 'r', user: { name: 'Ann' } } }))
+    const v = await viewer({ src: 'samples/sample.odt', nativeOdf: true, onSave: true })
+    await v.edit()
+    await v.selectText('Quarterly Report', 'end')
+    await v.page.keyboard.type(' (edited)')
+    await join(v.page)
+    await v.page.locator('.de-collab-error').waitFor()
+    expect(await v.page.locator('.de-collab-status').getAttribute('title')).toContain('nativeOdf')
+    expect(await v.pagesText()).toContain('Quarterly Report (edited)')
+    const odt = await v.downloadAs('OpenDocument text')
+    expect(await (await zipOf(odt.bytes)).text('content.xml')).toContain('Quarterly Report (edited)<')
+
+    const w = await viewer({ src: 'samples/sample.odt', nativeOdf: true })
+    await join(w.page)
+    await w.page.locator('.de-collab-status').waitFor()
+    expect(await w.page.locator('.de-collab-error').count()).toBe(0)
+    expect(await w.menuLabels()).not.toContain('OpenDocument text')
   })
 })
