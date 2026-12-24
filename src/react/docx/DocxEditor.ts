@@ -603,7 +603,7 @@ export class DocxEditor implements RichHost<Paragraph> {
       if (c.at < this.st.frontier) this.st.frontier++
     }
     if (c.cell && (this.st.blocks[c.cell[0]] as Table).tid !== undefined) this.commitTable(c.cell[0])
-    else this.sendParas(p.pid, [paraSpec(this.partsOf(list, p.pid, c.at))])
+    else this.sendParas(p.pid, [this.specOf(list, this.partsOf(list, p.pid, c.at), c.at)])
     this.onDirty?.()
     this.changed()
   }
@@ -617,15 +617,23 @@ export class DocxEditor implements RichHost<Paragraph> {
     return out
   }
 
-  /** the paragraphs that end in blocks [from, to), or before a table there, by what each is written to end with (see `sectAfter`) */
-  private endsAt(from: number, to: number): Map<number, number | boolean> {
+  /**
+   * What the paragraph with these parts, in `list`, is written as: it ends with the section break after it there. (Of a
+   * paragraph a page break cuts, the last part says.) `near`: where that part is, or a place before it
+   */
+  private specOf(list: Block[], parts: Paragraph[], near = 0): ParaSpec {
+    return { ...paraSpec(parts), keepSect: sectAfter(list, list.indexOf(parts[parts.length - 1], near)) }
+  }
+
+  /** the paragraphs that end in blocks [from, to), or before a table there: where, and what each is written to end with (see `sectAfter`) */
+  private endsAt(from: number, to: number): Map<number, { at: number; sect: number | boolean }> {
     const { blocks } = this.st
-    const out = new Map<number, number | boolean>()
+    const out = new Map<number, { at: number; sect: number | boolean }>()
     while (from > 0 && blocks[from]?.t === 'tbl') from--
     for (let i = Math.max(0, from); i < Math.min(to, blocks.length); i++) {
       const b = blocks[i]
       const after = blocks[i + 1]
-      if (b.t === 'p' && b.pid !== undefined && !b.ro && !(after?.t === 'p' && after.pid === b.pid)) out.set(b.pid, sectAfter(blocks, i))
+      if (b.t === 'p' && b.pid !== undefined && !b.ro && !(after?.t === 'p' && after.pid === b.pid)) out.set(b.pid, { at: i, sect: sectAfter(blocks, i) })
     }
     return out
   }
@@ -635,9 +643,9 @@ export class DocxEditor implements RichHost<Paragraph> {
    * gave them), or the other way round: what follows them changed, not they. Each in its place. (Never one that is read
    * only: the model does not hold all of it.)
    */
-  private writeEnds(had: Map<number, number | boolean>, from: number, to: number) {
-    for (const [pid, sect] of this.endsAt(from, to))
-      if (had.has(pid) && had.get(pid) !== sect) this.sendParas(pid, [paraSpec(this.partsOf(this.st.blocks, pid, this.st.blocks.findIndex((b) => b.t === 'p' && b.pid === pid)))])
+  private writeEnds(had: ReturnType<DocxEditor['endsAt']>, from: number, to: number) {
+    for (const [pid, { at, sect }] of this.endsAt(from, to))
+      if (had.has(pid) && had.get(pid)!.sect !== sect) this.sendParas(pid, [this.specOf(this.st.blocks, this.partsOf(this.st.blocks, pid, at), at)])
   }
 
   private commit(pa: string, before: Paragraph[], next: Paragraph[], want?: boolean) {
@@ -662,13 +670,13 @@ export class DocxEditor implements RichHost<Paragraph> {
     next.forEach((p) => p.pid !== undefined && !pids.includes(p.pid) && pids.push(p.pid))
     const specs = pids.map((pid) => {
       const idx = c.at + next.findIndex((p) => p.pid === pid)
-      return paraSpec(this.partsOf(list, pid, idx))
+      return this.specOf(list, this.partsOf(list, pid, idx), idx)
     })
     const remove: number[] = []
     for (const b of before) {
       if (b.pid === undefined || pids.includes(b.pid) || remove.includes(b.pid)) continue
       const still = list.findIndex((x) => x.t === 'p' && (x as Paragraph).pid === b.pid)
-      if (still >= 0) specs.push(paraSpec(this.partsOf(list, b.pid, still)))
+      if (still >= 0) specs.push(this.specOf(list, this.partsOf(list, b.pid, still), still))
       else remove.push(b.pid)
     }
     const anchor = before[0].pid!
@@ -676,25 +684,10 @@ export class DocxEditor implements RichHost<Paragraph> {
     this.sendParas(anchor, specs, remove, structural)
   }
 
-  /** `list` with the section break each paragraph ends with: the one after it in the document now */
-  private ending(list: ParaSpec[]): ParaSpec[] {
-    const pids = new Set(list.map((x) => x.pid))
-    const ends = new Map<number, number | boolean>()
-    // (of a paragraph a page break cuts, the last part says)
-    const scan = (blocks: Block[]) =>
-      blocks.forEach((b, i) => {
-        if (b.t === 'p') pids.has(b.pid!) && ends.set(b.pid!, sectAfter(blocks, i))
-        else if (b.t === 'tbl') for (const r of b.rows) for (const c of r.cells) scan(c.blocks)
-      })
-    scan(this.st.blocks)
-    return list.map((x) => ({ ...x, keepSect: ends.get(x.pid) }))
-  }
-
   /** writes paragraphs (`remove`: taken out); `want`: their style or list changed, their conversion is needed */
   private sendParas(anchor: number, list: ParaSpec[], remove: number[] = [], want = false) {
     // also while an earlier conversion is still due: its answer comes back after this write and can't be applied (see applyResult)
     const convert = want || list.some((x) => this.stale.has(x.pid))
-    list = this.ending(list)
     const pids = list.map((x) => x.pid)
     this.send('docx.edit', { anchor, list, remove, want: convert }, [...pids, ...remove], convert ? pids : [])
   }
@@ -1734,7 +1727,8 @@ export class DocxEditor implements RichHost<Paragraph> {
     if (anchorP && whole) {
       // (a paragraph a page break cuts is written whole: all its parts, as they stand now)
       const pids = [...new Set(now.flatMap((b) => (b.t === 'p' && b.pid !== undefined ? [b.pid] : [])))]
-      const specs = pids.map((pid) => paraSpec(this.partsOf(this.st.blocks, pid, this.st.blocks.findIndex((b) => b.t === 'p' && b.pid === pid))))
+      const at = new Map(now.map((b, i) => [b.t === 'p' ? b.pid : undefined, bi + i]))
+      const specs = pids.map((pid) => this.specOf(this.st.blocks, this.partsOf(this.st.blocks, pid, at.get(pid)!), at.get(pid)))
       // (those after a section break that were there before stay where the file has them, each with the new ones after
       // it: put beside the first, one came into the content control that one is in, or out of its own)
       const sect = now.findIndex((b) => b.t === 'sect')
@@ -1763,12 +1757,12 @@ export class DocxEditor implements RichHost<Paragraph> {
           const b = this.st.blocks[i]
           return b?.t === 'p' && b.pid !== undefined ? this.partsOf(this.st.blocks, b.pid, i) : null
         }
-        const specs = [...new Set(added.map((p) => p.pid!))].map((pid) => paraSpec(added.filter((p) => p.pid === pid)))
+        const specs = [...new Set(added.map((p) => p.pid!))].map((pid) => this.specOf(this.st.blocks, added.filter((p) => p.pid === pid), bi))
         const right = at(bi + now.length)
         const prev = at(bi - 1) ?? (right ? null : near(bi - 1, -1))
         const after = prev ? null : (right ?? near(bi + now.length, 1))
-        if (prev) this.sendParas(prev[0].pid!, [paraSpec(prev), ...specs], [], convert)
-        else if (after) this.sendParas(after[0].pid!, [...specs, paraSpec(after)], [], convert)
+        if (prev) this.sendParas(prev[0].pid!, [this.specOf(this.st.blocks, prev), ...specs], [], convert)
+        else if (after) this.sendParas(after[0].pid!, [...specs, this.specOf(this.st.blocks, after)], [], convert)
       }
     }
     for (const b of before) if (b.t === 'tbl' && !nextKeys.has(key(b)) && (b.tid !== undefined || b.item !== undefined)) this.send('docx.table', { tid: b.tid ?? -1, item: b.item, spec: null }, [], [])

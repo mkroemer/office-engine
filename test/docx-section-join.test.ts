@@ -235,6 +235,16 @@ describe('section breaks of joined paragraphs', () => {
     x.client.destroy()
   })
 
+  test('an edit of a paragraph looks at what is next to it, not at the whole document', async () => {
+    const x = await load(await bareDocx(para('abcd').repeat(2000) + para('Two', A) + para('Three')))
+    let reads = 0
+    x.st.blocks = new Proxy(x.st.blocks, { get: (t, k, self) => (typeof k === 'string' && /^\d/.test(k) && reads++, Reflect.get(t, k, self)) })
+    opInsert(x.ed, at(1000, 1), 'X')
+    opInsert(x.ed, at(1000, 0, 1000, 1), 'Y')
+    expect(reads).toBeLessThan(200)
+    x.client.destroy()
+  })
+
   test('a paragraph pasted at the end of one that ends a section ends it now', async () => {
     const x = await load(await doc())
     paste(x, at(1, 3), '<p>p</p><p>q</p>')
