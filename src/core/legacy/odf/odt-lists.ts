@@ -74,10 +74,11 @@ export class OdtNumbering {
 
   private level(el: ONode | undefined, l: number): { level: Level; lvl: string } {
     if (!el) {
+      // (a level the style says nothing about: numbered, as LibreOffice does)
       const left = 36 * (l + 1)
       return {
-        level: { labeled: false, left, hanging: 0, relative: false, start: 1 },
-        lvl: `<w:lvl w:ilvl="${l}"><w:start w:val="1"/><w:numFmt w:val="none"/><w:lvlText w:val=""/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="${tw(left)}" w:hanging="0"/></w:pPr></w:lvl>`,
+        level: { labeled: true, left, hanging: 18, relative: false, start: 1 },
+        lvl: `<w:lvl w:ilvl="${l}"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%${l + 1}."/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="${tw(left)}" w:hanging="${tw(18)}"/></w:pPr></w:lvl>`,
       }
     }
     const a = el.attrs

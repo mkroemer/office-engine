@@ -394,6 +394,21 @@ describe('OpenDocument text → DOCX', () => {
     expect(paras.find((p) => textOf(p) === 'C')!.ps).toMatchObject({ indL: 36, indFirst: -18 })
   })
 
+  test('lists: levels that show no number count, and one the style does not have is numbered', async () => {
+    const level = (n: number, fmt: string) => `<text:list-level-style-number text:level="${n}" style:num-format="${fmt}"${fmt && ' style:num-suffix="."'}/>`
+    const auto = `<text:list-style style:name="E">${level(1, '1')}${level(2, 'a')}${level(3, '')}${level(4, '1')}</text:list-style><text:list-style style:name="T">${level(1, '1')}${level(2, 'a')}</text:list-style>`
+    const item = (...x: string[]) => `<text:list-item>${x.map((t) => (t.startsWith('<') ? t : `<text:p>${t}</text:p>`)).join('')}</text:list-item>`
+    const list = (...x: string[]) => `<text:list>${x.join('')}</text:list>`
+    const markers = async (style: string, ...x: string[]) => (await open(await odt({ auto, body: `<text:list text:style-name="${style}">${x.join('')}</text:list>` }))).paras.map((p) => `${p.marker?.text ?? ''}${textOf(p)}`)
+    // (the numbers LibreOffice shows)
+    const skipped = [item('A', list(item(list(item('X'), item('Y'))), item('B'), item('C'))), item('D')]
+    expect(await markers('E', ...skipped)).toEqual(['1.A', 'X', 'Y', 'b.B', 'c.C', '2.D'])
+    expect(await markers('T', ...skipped)).toEqual(['1.A', '1.X', '2.Y', 'b.B', 'c.C', '2.D'])
+    // the levels below one without a number begin again after it
+    const under = (t: string, ...x: string[]) => item(t, list(...x.map((y) => item(y))))
+    expect(await markers('E', item('A', list(item('B', list(under('X', 'U', 'V'), under('Y', 'W'))))))).toEqual(['1.A', 'a.B', 'X', '1.U', '2.V', 'Y', '1.W'])
+  })
+
   test('tables: columns, spans, covered cells, header rows, cell formatting, nested tables', async () => {
     const auto =
       style('T', 'table', '<style:table-properties style:width="6in" table:align="center"/>') +

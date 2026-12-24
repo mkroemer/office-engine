@@ -226,6 +226,46 @@ export function writeFlow(host: BlockHost, root: ONode, blocks: Block[]): string
     return out
   }
 
+  /** whether a block of the source is numbered as it was: it stays in its list */
+  const stays = (j: number): boolean => {
+    const was = blocks[j].id ? host.numOf(blocks[j].id!) : undefined
+    return matched[j] >= 0 && was?.id === blocks[j].num?.id && was?.level === blocks[j].num?.level
+  }
+  /**
+   * `p`, the new place of the numbered block `j`, in the lists the next block that stays is in, where they are of its
+   * numbering: in a list of its own beside such a one, each of the two would be numbered from its start.
+   */
+  const joined = (j: number, p: Cont[]): Cont[] => {
+    const num = blocks[j].num!
+    // (down to the level the blocks between them leave open)
+    let level = num.level
+    let to = j + 1
+    for (; to < blocks.length && !stays(to); to++) {
+      const n = blocks[to].num
+      if (n?.id !== num.id) return p
+      level = Math.min(level, n.level)
+    }
+    if (to >= blocks.length) return p
+    const next = paths[matched[to]]
+    const own = p.findIndex((c) => !c.node)
+    const from = own < 0 ? p.length : own
+    if (!p.slice(0, from).every((c, i) => next[i] === c)) return p
+    let at = p.slice(0, from).filter((c) => c.kind === 'list').length - 1
+    let end = -1
+    for (let i = from; i < next.length && at < level; i++) {
+      const c = next[i]
+      if (c.kind === 'box' || c.node?.name === 'text:numbered-paragraph') break
+      if (c.kind !== 'list') continue
+      if (!c.nums!.has(num.id)) break
+      at++
+      end = i
+    }
+    if (end < 0) return p
+    const out = [...next.slice(0, end + 1), newItem()]
+    for (; at < num.level; at++) out.push(newList(num, lastOf(out, 'list')), newItem())
+    return out
+  }
+
   const place: Cont[][] = []
   const master: (string | undefined)[] = []
   let before = -1
@@ -245,9 +285,8 @@ export function writeFlow(host: BlockHost, root: ONode, blocks: Block[]): string
     const section = ended && leaf < 0 ? (nextOuter ?? []).slice(0, (nextOuter ?? []).map((c) => c.node?.name).lastIndexOf('text:section') + 1) : undefined
     const base = leaf >= 0 ? outer(paths[leaf]) : home !== undefined && home === matched[next] && next !== j && nextOuter ? nextOuter : (section ?? prevOuter ?? nextOuter ?? [])
     const was = b.id ? host.numOf(b.id) : undefined
-    const kept = was?.id === b.num?.id && was?.level === b.num?.level
     let p: Cont[] | undefined
-    if (leaf >= 0 && kept) p = paths[leaf]
+    if (stays(j)) p = paths[leaf]
     else if (b.num) {
       if (prev && starts(prev, base)) p = beside(b.num, prev)
       if (!p && nextPath && starts(nextPath, base) && !prev?.includes(nextPath[base.length])) p = beside(b.num, nextPath)
@@ -255,6 +294,7 @@ export function writeFlow(host: BlockHost, root: ONode, blocks: Block[]): string
         p = [...base]
         for (let l = 0; l <= b.num.level; l++) p.push(newList(b.num, lastOf(p, 'list')), newItem())
       }
+      p = joined(j, p)
     } else if (home !== undefined && !was && paths[home].length > base.length) {
       // a paragraph of a list item without a number of its own goes on in the item
       const item = lastOf(paths[home], 'item')

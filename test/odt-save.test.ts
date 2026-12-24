@@ -450,6 +450,30 @@ describe('lists', () => {
     expect(out.content).toMatch(/<text:list text:style-name="[^"]+"><text:list-item><text:p[^>]*>One<\/text:p><text:list><text:list-item><text:p[^>]*>Two<\/text:p><\/text:list-item><\/text:list><\/text:list-item><text:list-item><text:p[^>]*>Three<\/text:p><\/text:list-item><\/text:list>/)
   })
 
+  test('an item put before a list of its numbering goes into it: two beside each other would each be numbered from the start', async () => {
+    const level = (n: number) => `<text:list-level-style-number text:level="${n}" style:num-suffix="." style:num-format="1"><style:list-level-properties text:list-level-position-and-space-mode="label-alignment"><style:list-level-label-alignment text:label-followed-by="space" fo:margin-left="${36 * n}pt"/></style:list-level-properties></text:list-level-style-number>`
+    const auto = `<text:list-style style:name="N">${[1, 2, 3, 4].map(level).join('')}</text:list-style>`
+    const item = (...x: string[]) => `<text:list-item>${x.join('')}</text:list-item>`
+    const list = (...x: string[]) => `<text:list>${x.join('')}</text:list>`
+    const top = (...x: string[]) => `<text:list text:style-name="N">${x.join('')}</text:list>`
+    const indented = async (src: string, items: string, n: number) => {
+      const file = await simple(src, auto)
+      const d = await open(file)
+      const pa = d.at(items)
+      d.ed.input.lastSel = { a: { pa, o: 0 }, f: { pa: String(Number(pa) + n - 1), o: 1 } }
+      d.ed.indent(1)
+      await d.settle()
+      const markers = d.st.blocks.flatMap((b) => (b.t === 'p' && b.marker ? [b.marker.text.trim()] : []))
+      return { markers, xml: /<office:text>(.*)<\/office:text>/s.exec((await check(d, await contentOf(file))).content)![1] }
+    }
+    // the first of a list, further in than the next one; and two of them
+    const three = top(item(P('A'), list(item(P('B')), item(P('C')), item(P('D')))), item(P('E')))
+    expect(await indented(three, 'B', 1)).toEqual({ markers: ['1.', '1.', '2.', '3.', '2.'], xml: top(item(P('A'), list(item(list(item(P('B')))), item(P('C')), item(P('D')))), item(P('E'))) })
+    expect(await indented(three, 'B', 2)).toEqual({ markers: ['1.', '1.', '2.', '2.', '2.'], xml: top(item(P('A'), list(item(list(item(P('B')), item(P('C')))), item(P('D')))), item(P('E'))) })
+    // into the list of its own old item
+    expect(await indented(top(item(P('A'), list(item(P('B'), list(item(P('C')))), item(P('D'))))), 'B', 1)).toEqual({ markers: ['1.', '1.', '2.', '2.'], xml: top(item(P('A'), list(item(list(item(P('B')), item(P('C')))), item(P('D'))))) })
+  })
+
   test('items of the file: added, moved in and out, taken out, deleted', async () => {
     const file = await rich()
     const original = await contentOf(file)
