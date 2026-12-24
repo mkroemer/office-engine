@@ -31,6 +31,8 @@ const header = (n: number) => `<w:headerReference w:type="default" r:id="rH${n}"
 const A = sect(10000, header(1))
 const B = sect(11000, header(2), 'continuous')
 const BREAK = '<w:r><w:br w:type="page"/></w:r>'
+/** a paragraph with a page break between two texts */
+const cut = (a: string, b: string, ppr = '') => para(a, ppr).replace('</w:p>', `${BREAK}<w:r><w:t>${b}</w:t></w:r></w:p>`)
 /** in a content control */
 const control = (xml: string) => `<w:sdt><w:sdtPr><w:tag w:val="c"/></w:sdtPr><w:sdtContent>${xml}</w:sdtContent></w:sdt>`
 
@@ -107,14 +109,14 @@ const CASES: Case[] = [
   },
   {
     name: 'a paragraph with a page break in it that ends a section, split after the page break',
-    src: () => bareDocx(para('One') + para('Two', A).replace('</w:p>', `${BREAK}<w:r><w:t>Too</w:t></w:r></w:p>`) + para('Three')),
+    src: () => bareDocx(para('One') + cut('Two', 'Too', A) + para('Three')),
     steps: [(x) => opEnter(x.ed, at(2, 1))],
     done: ['One', 'Two', '^T', 'oo', '§10000', 'Three'],
     oneWay: true,
   },
   {
     name: 'the same one joined to the paragraph before it, then split after the page break',
-    src: () => bareDocx(para('One') + para('Two', A).replace('</w:p>', `${BREAK}<w:r><w:t>Too</w:t></w:r></w:p>`) + para('Three')),
+    src: () => bareDocx(para('One') + cut('Two', 'Too', A) + para('Three')),
     steps: [(x) => opBackspace(x.ed, at(1, 0)), (x) => opEnter(x.ed, at(1, 1))],
     done: ['OneTwo', '^T', 'oo', '§10000', 'Three'],
     oneWay: true,
@@ -125,6 +127,18 @@ const CASES: Case[] = [
     steps: [(x) => opDelete(x.ed, at(0, 1, 2, 1))],
     done: ['Owo', '§10000', 'Three'],
     oneWay: true,
+  },
+  {
+    name: 'paragraphs with a page break in the middle, one of them left for its section break',
+    src: () => bareDocx(para('One') + para('Two', A) + cut('Three', 'Tee') + cut('Four', 'Too', B) + para('Five'), HEADERS),
+    steps: [(x) => opDelete(x.ed, at(0, 1, 8, 1))],
+    done: ['Oive', '§10000', '', '§11000'],
+  },
+  {
+    name: 'a paragraph with a page break in the middle joined to the one after the break',
+    src: () => bareDocx(cut('One', 'Oo', A) + para('Two', B) + para('Three'), HEADERS),
+    steps: [(x) => opDelete(x.ed, at(0, 1, 3, 1))],
+    done: ['Owo', '§10000', '', '§11000', 'Three'],
   },
   {
     name: 'a paragraph in a content control left for its section break, others around it gone',
@@ -323,6 +337,24 @@ describe('section breaks of joined paragraphs', () => {
     await same(x)
     x.client.destroy()
   })
+
+  test('a deletion from a paragraph a page break cuts over a table: taken back, made again and taken back, wherever it starts and ends', async () => {
+    const src = await bareDocx(cut('One', 'Oo') + table([['t']]) + para('Two') + para('End'))
+    for (const [i, len] of [[0, 3], [1, 2]] as const)
+      for (let from = 0; from <= len; from++)
+        for (let to = 0; to <= 3; to++) {
+          const x = await load(src)
+          const state = async () => [shows(x), await same(x)]
+          const start = await state()
+          opDelete(x.ed, at(i, from, 3, to))
+          const gone = await state()
+          for (const [k, want] of [['undo', start], ['redo', gone], ['undo', start]] as const) {
+            x.ed[k]()
+            expect([i, from, to, k, ...(await state())]).toEqual([i, from, to, k, ...want])
+          }
+          x.client.destroy()
+        }
+  })
 })
 
 describe('section breaks of joined paragraphs, several editors', () => {
@@ -394,6 +426,339 @@ describe('section breaks of joined paragraphs, several editors', () => {
       both[1 - first]()
       await r.agree()
       expect(shows(r.all[0]).filter((s) => s.startsWith('§'))).toEqual(['§10000', '§11000'])
+      r.close()
+    }
+  })
+
+  test('one takes a deletion over paragraphs with a page break back, and makes it again, while the other types', async () => {
+    for (const first of [0, 1]) {
+      const r = await room(await bareDocx(cut('One', 'Oo') + para('Two', A) + cut('Four', 'Too', B) + para('Five') + para('End'), HEADERS))
+      const [a, b] = r.all
+      opDelete(a.ed, at(0, 1, 7, 1))
+      await r.quiet()
+      const steps = [[() => a.ed.undo(), () => opInsert(b.ed, at(0, 0), 'x')], [() => a.ed.redo(), () => opInsert(b.ed, at(3, 0), 'y')]]
+      for (const both of steps) {
+        both[first]()
+        both[1 - first]()
+        await r.agree()
+      }
+      r.close()
+    }
+  })
+
+  /** One, Two and Three, each but the last the end of a section: A deletes from One into Two, B edits, A takes it back and makes it again */
+  const three = para('One', A) + para('Two', B) + para('Three')
+  const cutLast = para('One', A) + cut('Two', 'Too', B) + para('Three')
+  const four = para('One', A) + para('Two', B) + para('Three', sect(12000)) + para('Four')
+  const type = (i: number, o: number, s: string) => (x: E) => opInsert(x.ed, at(i, o), s)
+  for (const [name, src, end, theirs, undone, redone] of [
+    ['types in the paragraph left empty', three, at(2, 1), [type(2, 0, 'x')], 'One §10000 xTwo §11000 Three', 'Owo §10000 x §11000 Three'],
+    ['types in the joined paragraph', three, at(2, 1), [type(0, 1, 'x')], 'Oxne §10000 Two §11000 Three', 'Oxwo §10000  §11000 Three'],
+    ['types in both', three, at(2, 1), [type(0, 1, 'x'), type(2, 0, 'y')], 'Oxne §10000 yTwo §11000 Three', 'Oxwo §10000 y §11000 Three'],
+    ['splits the paragraph left empty', three, at(2, 1), [type(2, 0, 'xy'), (x: E) => opEnter(x.ed, at(2, 1))], 'One §10000 xTwo y §11000 Three', 'Owo §10000 x y §11000 Three'],
+    // (the two halves of what was joined are two paragraphs now: nothing goes back)
+    ['splits the joined paragraph', three, at(2, 1), [(x: E) => opEnter(x.ed, at(0, 2))], 'Ow o §10000  §11000 Three', 'Ow o §10000  §11000 Three'],
+    ['deletes from the joined paragraph over the one left empty', three, at(2, 1), [(x: E) => opDelete(x.ed, at(0, 2, 4, 1))], 'Owhree §10000 Two §11000', undefined],
+    ['types in the first of several left empty', four, at(6, 1), [type(2, 0, 'x')], 'One §10000 xTwo §11000 Three §12000 Four', 'Oour §10000 x §11000  §12000'],
+    // (what Three held cannot come back in its place: the joined paragraph keeps its part of it)
+    ['splits the first of several left empty', four, at(4, 1), [type(2, 0, 'xy'), (x: E) => opEnter(x.ed, at(2, 1))], 'Ohree §10000 xTwo y §11000  §12000 Four', 'Ohree §10000 x y §11000  §12000 Four'],
+    ['types in what is left of a paragraph with a page break', cutLast, at(3, 1), [type(2, 0, 'x')], 'One §10000 xTwo ^Too §11000 Three', undefined],
+  ] as const)
+    test(`undo and redo of a deletion after another ${name}`, async () => {
+      const r = await room(await bareDocx(src, HEADERS))
+      const [a, b] = r.all
+      opDelete(a.ed, { a: at(0, 1).a, f: end.a })
+      await r.quiet()
+      for (const step of theirs) step(b)
+      await r.agree()
+      a.ed.undo()
+      await r.agree()
+      expect(shows(a).join(' ')).toBe(undone)
+      a.ed.redo()
+      await r.agree()
+      if (redone !== undefined) expect(shows(a).join(' ')).toBe(redone)
+      a.ed.undo()
+      await r.agree()
+      r.close()
+    })
+
+  /** a deletion from One into Two */
+  const overBreak = (x: E) => opDelete(x.ed, at(0, 1, 2, 1))
+  for (const [name, src, theirs, undone, redone] of [
+    ['types a text that starts with what was deleted', three, type(2, 0, 'Two more'), 'One §10000 Two moreTwo §11000 Three', 'Owo §10000 Two more §11000 Three'],
+    ['types the very text that was deleted', three, type(2, 0, 'Two'), 'One §10000 TwoTwo §11000 Three', 'Owo §10000 Two §11000 Three'],
+    ['types a text with the letter that was deleted', para('One', A) + para('A', B) + para('Three'), type(2, 0, 'A new section'), 'One §10000 A new sectionA §11000 Three', 'O §10000 A new section §11000 Three'],
+    ['moves other text of the same letters there', para('One', A) + para('Two', B) + para('XTwo'), (x: E) => opDelete(x.ed, at(2, 0, 4, 1)), 'One §10000 TwoTwo §11000', 'Owo §10000 Two §11000'],
+    ['types the joined text before it', three, type(0, 0, 'Owo'), 'OneOwo §10000 Two §11000 Three', 'OwoOwo §10000  §11000 Three'],
+    ['types what One had after the O', three, type(0, 1, 'ne'), 'Onene §10000 Two §11000 Three', 'Onewo §10000  §11000 Three'],
+    ['types a letter next to the same one', three, type(0, 1, 'w'), 'Owne §10000 Two §11000 Three', 'Owwo §10000  §11000 Three'],
+    ['deletes a letter next to the same one', para('Oone', A) + para('Two', B) + para('Three'), (x: E) => opDelete(x.ed, at(0, 0, 0, 1)), 'one §10000 Two §11000 Three', 'wo §10000  §11000 Three'],
+  ] as const)
+    test(`undo and redo in turn after another ${name}: only the text of the deletion comes and goes`, async () => {
+      const r = await room(await bareDocx(src, HEADERS))
+      const [a, b] = r.all
+      overBreak(a)
+      await r.quiet()
+      theirs(b)
+      await r.agree()
+      for (const [k, want] of [['undo', undone], ['redo', redone], ['undo', undone], ['redo', redone]] as const) {
+        a.ed[k]()
+        await r.agree()
+        expect(shows(a).join(' ')).toBe(want)
+      }
+      r.close()
+    })
+
+  test('the undo of a letter another has deleted already does not take the same letter next to it', async () => {
+    const r = await room(await bareDocx(para('One', A) + para('ccc') + para('Three'), HEADERS))
+    const [a, b] = r.all
+    opInsert(a.ed, at(2, 2), 'c')
+    await r.quiet()
+    opDelete(b.ed, at(2, 2, 2, 4))
+    await r.agree()
+    a.ed.undo()
+    await r.agree()
+    expect(shows(a).join(' ')).toBe('One §10000 cc Three')
+    r.close()
+  })
+
+  const format = (sel: Sel) => (x: E) => {
+    ;(x.ed.input as { sel: () => Sel | null }).sel = () => sel
+    x.ed.format({ b: true }, { b: true })
+  }
+  for (const [name, theirs, undone, back] of [
+    ['typing in the paragraph left empty', type(2, 0, 'Two more'), 'One §10000 Two moreTwo §11000 Three', 'One §10000 Two §11000 Three'],
+    ['typing in the joined one', type(0, 1, 'x'), 'Oxne §10000 Two §11000 Three', 'One §10000 Two §11000 Three'],
+    ['typing in a paragraph the deletion did not touch', type(4, 0, 'x'), 'One §10000 Two §11000 xThree', 'One §10000 Two §11000 Three'],
+    ['a deletion', (x: E) => opDelete(x.ed, at(0, 0, 0, 1)), 'ne §10000 Two §11000 Three', 'One §10000 Two §11000 Three'],
+    // (a split, a look: what they are taken back from is another text now, they stay)
+    ['Enter', (x: E) => opEnter(x.ed, at(2, 0)), 'One §10000 Two  §11000 Three', 'One §10000 Two  §11000 Three'],
+    ['formatting', format(at(0, 0, 0, 1)), 'One §10000 Two §11000 Three', 'One §10000 Two §11000 Three'],
+    ['formatting of a paragraph the deletion did not touch', format(at(4, 0, 4, 5)), 'One §10000 Two §11000 Three', 'One §10000 Two §11000 Three'],
+  ] as const)
+    test(`an undo gave text back, then the other editor takes back ${name}: the text stays`, async () => {
+      const r = await room(await bareDocx(three, HEADERS))
+      const [a, b] = r.all
+      overBreak(a)
+      await r.quiet()
+      theirs(b)
+      await r.agree()
+      a.ed.undo()
+      await r.agree()
+      expect(shows(a).join(' ')).toBe(undone)
+      for (const [k, want] of [['undo', back], ['redo', undone], ['undo', back]] as const) {
+        b.ed[k]()
+        await r.agree()
+        expect(shows(a).join(' ')).toBe(want)
+      }
+      r.close()
+    })
+
+  test('an undo still takes back a split and a look when the deletion over the paragraph was taken back', async () => {
+    for (const theirs of [(x: E) => opEnter(x.ed, at(2, 1)), format(at(2, 0, 2, 3))]) {
+      const r = await room(await bareDocx(three, HEADERS))
+      const [a, b] = r.all
+      const file = await body(await b.client.call('save'))
+      theirs(b)
+      await r.agree()
+      overBreak(a)
+      await r.agree()
+      a.ed.undo()
+      await r.agree()
+      b.ed.undo()
+      await r.agree()
+      expect(shows(a).join(' ')).toBe('One §10000 Two §11000 Three')
+      expect(await body(await b.client.call('save'))).toBe(file)
+      r.close()
+    }
+  })
+
+  test('typing on after another took their deletion back is a step of its own', async () => {
+    const r = await room(await bareDocx(three, HEADERS))
+    const [a, b] = r.all
+    overBreak(a)
+    await r.quiet()
+    opInsert(b.ed, at(2, 0), 'x')
+    await r.quiet()
+    a.ed.undo()
+    await r.quiet()
+    opInsert(b.ed, at(2, 1), 'y')
+    await r.agree()
+    b.ed.undo()
+    await r.agree()
+    expect(shows(a).join(' ')).toBe('One §10000 xTwo §11000 Three')
+    b.ed.undo()
+    await r.agree()
+    expect(shows(a).join(' ')).toBe('One §10000 Two §11000 Three')
+    r.close()
+  })
+
+  test('a redo that joins a paragraph another has taken text out of since leaves no copy of it', async () => {
+    const r = await room(await bareDocx(three, HEADERS))
+    const [a, b] = r.all
+    opInsert(b.ed, at(4, 0), 'x')
+    await r.quiet()
+    opDelete(a.ed, at(2, 0, 4, 2))
+    await r.quiet()
+    a.ed.undo()
+    await r.agree()
+    b.ed.undo()
+    await r.agree()
+    expect(shows(a).join(' ')).toBe('One §10000 Two §11000 Three')
+    a.ed.redo()
+    await r.agree()
+    expect(shows(a).join(' ')).toBe('One §10000 hree §11000')
+    a.ed.undo()
+    await r.agree()
+    expect(shows(a).join(' ')).toBe('One §10000 Two §11000 Three')
+    r.close()
+  })
+
+  test('the undo of a table keeps what another typed in the paragraph after it', async () => {
+    for (const [o, i, want] of [[1, 2, 'Oxne'], [0, 2, 'xOne'], [3, 2, 'One x']] as const) {
+      const r = await room(await bareDocx(three, HEADERS))
+      const [a, b] = r.all
+      paste(a, at(0, o), '<table><tr><td>T</td></tr></table>')
+      await Bun.sleep(5)
+      await r.quiet()
+      opInsert(b.ed, at(i, 0), 'x')
+      await r.agree()
+      const both = shows(a)
+      a.ed.undo()
+      await r.agree()
+      expect(shows(a).join(' ')).toBe(`${want} §10000 Two §11000 Three`)
+      a.ed.redo()
+      await r.agree()
+      expect(shows(a)).toEqual(both)
+      r.close()
+    }
+  })
+
+  test('the undo of a table pasted into a paragraph keeps what another typed in its second half', async () => {
+    for (const [o, want] of [[0, 'Txwo'], [1, 'Twxo'], [2, 'Twox']] as const) {
+      const r = await room(await bareDocx(para('One') + table([['t']]) + para('Two') + para('End')))
+      const [a, b] = r.all
+      paste(a, at(2, 1), '<table><tr><td>new</td></tr></table>')
+      await Bun.sleep(5)
+      await r.quiet()
+      opInsert(b.ed, at(4, o), 'x')
+      await r.agree()
+      const both = shows(a)
+      expect(both.length).toBe(6)
+      a.ed.undo()
+      await r.agree()
+      expect(shows(a)).toEqual(['One', '[t]', want, 'End'])
+      a.ed.redo()
+      await r.agree()
+      expect(shows(a)).toEqual(both)
+      r.close()
+    }
+  })
+
+  test('a deletion over a table, taken back and made again, keeps what another typed after it in between', async () => {
+    for (const [o, typed] of [[0, 'YOUTwo'], [3, 'TwoYOU']] as const) {
+      const r = await room(await bareDocx(para('One') + table([['t']]) + para('Two') + para('End')))
+      const [a, b] = r.all
+      // (not `agree`: one who joins by a snapshot has a table of the file that came back in another form)
+      const both = async (want: string[]) => {
+        await r.quiet()
+        expect(shows(a)).toEqual(want)
+        expect(shows(b)).toEqual(want)
+        expect(await same(b)).toBe(await same(a))
+      }
+      opDelete(a.ed, at(0, 1, 2, 1))
+      await both(['Owo', 'End'])
+      a.ed.undo()
+      await both(['One', '[t]', 'Two', 'End'])
+      opInsert(b.ed, at(2, o), 'YOU')
+      await both(['One', '[t]', typed, 'End'])
+      for (let i = 0; i < 2; i++) {
+        a.ed.redo()
+        // (what they typed is no part of what was deleted: it is what is left of the paragraph)
+        await both(['Owo', 'YOU', 'End'])
+        a.ed.undo()
+        await both(['One', '[t]', typed, 'End'])
+      }
+      r.close()
+    }
+  })
+
+  test('another types the deleted text between undo and redo: theirs stays', async () => {
+    const r = await room(await bareDocx(three, HEADERS))
+    const [a, b] = r.all
+    overBreak(a)
+    a.ed.undo()
+    await r.quiet()
+    opInsert(b.ed, at(2, 0), 'Two')
+    await r.agree()
+    for (const [k, want] of [['redo', 'Owo §10000 Two §11000 Three'], ['undo', 'One §10000 TwoTwo §11000 Three'], ['redo', 'Owo §10000 Two §11000 Three']] as const) {
+      a.ed[k]()
+      await r.agree()
+      expect(shows(a).join(' ')).toBe(want)
+    }
+    r.close()
+  })
+
+  test('both delete the same and both take it back: the text is there once, and a redo leaves what the other typed since', async () => {
+    for (const range of [at(0, 1, 2, 1), at(0, 2, 2, 2)]) {
+      const r = await room(await bareDocx(three, HEADERS))
+      const [a, b] = r.all
+      overBreak(a)
+      opDelete(b.ed, range)
+      await r.agree()
+      b.ed.undo()
+      await r.agree()
+      expect(shows(a).join(' ')).toBe('One §10000 Two §11000 Three')
+      opInsert(b.ed, at(2, 3), 'x')
+      await r.agree()
+      for (const k of ['undo', 'redo', 'undo'] as const) {
+        a.ed[k]()
+        await r.agree()
+        expect(shows(a).join(' ')).toBe('One §10000 Twox §11000 Three')
+      }
+      r.close()
+    }
+  })
+
+  test('an undo that finds a table of another between its paragraphs changes nothing, and does its work once the table is gone', async () => {
+    const r = await room(await bareDocx(three, HEADERS))
+    const [a, b] = r.all
+    overBreak(a)
+    await r.quiet()
+    ;(b.ed.input as { sel: () => Sel | null }).sel = () => at(0, 3)
+    b.ed.insertTable(1, 1)
+    await r.agree()
+    const held = shows(a)
+    a.ed.undo()
+    await r.agree()
+    expect(shows(a)).toEqual(held)
+    a.ed.redo()
+    await r.agree()
+    expect(shows(a)).toEqual(held)
+    b.ed.undo()
+    await r.agree()
+    a.ed.undo()
+    await r.agree()
+    expect(shows(a).join(' ')).toBe('One §10000 Two §11000 Three')
+    r.close()
+  })
+
+  test('a deletion made again after another typed in what it takes: no text that was not deleted is lost', async () => {
+    for (const [i, o] of [[0, 2], [2, 1]]) {
+      const r = await room(await bareDocx(three, HEADERS))
+      const [a, b] = r.all
+      opDelete(a.ed, at(0, 1, 2, 1))
+      a.ed.undo()
+      await r.quiet()
+      opInsert(b.ed, at(i, o), 'x')
+      await r.quiet()
+      a.ed.redo()
+      await r.agree()
+      expect(shows(a).join(' ')).toMatch(/^O.*wo.*Three$/)
+      expect(shows(a).join(' ')).toContain('x')
+      a.ed.undo()
+      await r.agree()
+      expect(shows(a).join(' ')).toBe(i ? 'One §10000 Txwo §11000 Three' : 'Onxe §10000 Two §11000 Three')
       r.close()
     }
   })

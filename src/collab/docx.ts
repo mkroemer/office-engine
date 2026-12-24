@@ -16,7 +16,7 @@ import type { Methods } from '../core/worker/protocol'
 import type { DocState, DocxCommit, DocxEditor } from '../react/docx/DocxEditor'
 import { hadOf } from './docx-brought'
 import { domFromPos, paraRanges } from '../react/edit/input'
-import { notElsewhere } from '../react/docx/tables'
+import { notElsewhere, putBack } from '../react/docx/tables'
 import { normalize, plen, runsText, splitRuns, textDiff, type Pos, type RRun, type Sel } from '../react/edit/rich'
 import { watchHost } from './hosts'
 import type { Adapter, ApplyResult } from './session'
@@ -771,6 +771,10 @@ export class DocxCollab implements Adapter<DocxOp> {
         this.ed.remoteEdit(undo.flatMap((s) => (s.t === 'paras' ? [...s.before, ...s.next].flatMap((p) => (p.pid !== undefined ? [p.pid] : [])) : [])), joinOf(op))
         this.brought(op, undo)
       }
+      if (kind === 'remote' && undo && op.t === 'blocks' && Array.isArray(op.set)) {
+        const set = new Set(op.set)
+        this.ed.remoteStep(op.next.filter((b): b is Paragraph => b.t === 'p' && b.pid !== undefined && set.has(b.pid)))
+      }
       return { undo }
     } finally {
       this.merges.delete(op)
@@ -958,15 +962,9 @@ export class DocxCollab implements Adapter<DocxOp> {
     // the step was made, the steps after it being undone already)
     const bi = k ? this.topIndex(k) : prev >= 0 ? prev + 1 : u.at
     if (bi < 0) return
-    const cur = new Map(this.st.blocks.slice(bi, bi + u.next.length).flatMap((b) => (b.t === 'p' && b.pid !== undefined ? [[b.pid, b] as const] : [])))
     // a paragraph the step kept in place stays as it is now; one the step wrote (it put another object there) and
     // nobody edited since goes back to what it was: the paragraph a pasted table split is whole again
-    const back = u.before.map((b) => {
-      const now = b.t === 'p' && b.pid !== undefined ? cur.get(b.pid) : undefined
-      if (!now) return b
-      const put = u.next.find((x) => x.t === 'p' && x.pid === now.pid)
-      return put && put !== b && ed.sameNow(put, now) ? b : now
-    })
+    const back = putBack(u.before, u.next, this.st.blocks.slice(bi, bi + u.next.length), (was, now) => ed.sameNow(was, now))
     ed.replaceBlocks(bi, u.next.length, back, null, false)
   }
 

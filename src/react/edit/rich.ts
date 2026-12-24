@@ -144,9 +144,13 @@ export function rebaseRuns<R extends RRun>(cur: R[], from: R[], to: R[]): { runs
   const base = runsText(from)
   const mine = textDiff(base, runsText(to))
   if (!mine) return null
-  const theirs = textDiff(base, runsText(cur))
+  const now = runsText(cur)
+  const theirs = textDiff(base, now)
   let at = mine.at
   if (theirs) {
+    // (a `w` put in next to a `w`: either of the two may be the new one, so it may stand before what `to` replaced. Not
+    // so for one taken out: it may have been the very one `to` takes out)
+    if (!theirs.del && theirs.at < mine.at + mine.del) while (theirs.at > mine.at && now[theirs.at - 1] === now[theirs.at + theirs.ins - 1]) theirs.at--
     if (theirs.at + theirs.del <= mine.at) at = mine.at - theirs.del + theirs.ins
     else if (theirs.at < mine.at + mine.del) return null
   }

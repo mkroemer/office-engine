@@ -280,9 +280,11 @@ describe('with a collaborator', () => {
       a.ed[k]()
       await idle(all)
     }
-    expect(order(a)[1]).toBe('TYOU')
+    // (the undo of the paste joins the two halves again: `wo` was never deleted, and the undo of a table takes away the
+    // table only, whatever was typed in a half since)
+    expect(order(a)).toEqual(['One', 'TYOUwo', 'End', '[c]', 'Last'])
     await same(a, b)
-    // (the other half is gone with the undo of the paste, and back with its redo)
+    // (and its redo splits them where they were)
     a.ed.redo()
     expect(order(a)).toEqual(['One', 'TYOU', '[t]', 'wo', 'End', '[c]', 'Last'])
     await same(a, b)

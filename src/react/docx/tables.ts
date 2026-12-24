@@ -1,4 +1,5 @@
 import type { Block, Paragraph, Table, TableCell, TableRow } from '../../core/docx/types'
+import { normalize, rebaseRuns, runsText, textDiff, type RRun } from '../edit/rich'
 
 export interface GridCell {
   ri: number
@@ -150,6 +151,82 @@ export function notElsewhere(body: Block[], bi: number, count: number, next: Blo
   const range = body.slice(bi, bi + count)
   const outside = [...body.slice(0, bi), ...body.slice(bi + count)]
   return next.filter((b, i) => next.indexOf(b) === i && (!outside.some((x) => sameBlock(x, b)) || (b.t === 'p' && range.some((x) => sameBlock(x, b)))))
+}
+
+/** the text of paragraphs, or of the parts of one a page break cuts, one after the other */
+export const linesOf = (ps: Block[]) => ps.map((p) => (p.t === 'p' ? runsText(p.runs as RRun[]) : '')).join('\n')
+
+/**
+ * The blocks of `list`, which take the place of `now`: a step taken back, or made again, that had put `put` there. A
+ * paragraph the step kept stays as it is now. One it wrote becomes what `list` has, with what was changed in it since
+ * (`same`: nothing) where that can be told apart, else it stays too. A paragraph a page break cuts is one paragraph,
+ * whichever side has it cut.
+ *
+ * A step moves text from one paragraph to another (a join, a split). Where one that text goes to stays as it is, or is
+ * `held` elsewhere in the document, those the text comes from stay as well: it may be there twice, but it is not lost.
+ * (One held that the step had taken away is there because another edit kept it, with its text.)
+ *
+ * A paragraph of the step's own goes. What others put in it since stays: in the paragraph the step had split it off, else
+ * in what is left of it.
+ */
+export function putBack(list: Block[], put: Block[], now: Block[], same: (was: Block, now: Block) => boolean, held: Block[] = []): Block[] {
+  const byPid = (blocks: Block[]) => {
+    const out = new Map<number, Paragraph[]>()
+    for (const b of blocks) if (b.t === 'p' && b.pid !== undefined) out.set(b.pid, [...(out.get(b.pid) ?? []), b])
+    return out
+  }
+  const [cur, was, had, away] = [now, put, list, held].map(byPid)
+  const text = (parts: Paragraph[] = []) => linesOf(parts)
+  const gets = (pid: number, to: Paragraph[]) => !!textDiff(text(was.get(pid)), text(to))?.ins
+  const out = new Map<number, Paragraph[]>()
+  let short = [...away].some(([pid, parts]) => was.has(pid) && gets(pid, parts))
+  // the paragraphs that go and have been given text since
+  const left = new Map([...cur].filter(([pid, parts]) => !had.has(pid) && was.has(pid) && !!textDiff(text(was.get(pid)), text(parts))?.ins))
+  for (const [pid, parts] of cur) {
+    const [w, to] = [was.get(pid), had.get(pid)]
+    if (!to) continue
+    const half = w && left.size === 1 ? [...left][0] : undefined
+    if (half && parts.length + to.length + half[1].length === 3 && text(was.get(half[0])) && text(to) === text(w) + text(was.get(half[0]))) {
+      out.set(pid, [{ ...parts[0], runs: normalize([...parts[0].runs, ...half[1][0].runs] as RRun[]) as Paragraph['runs'], orig: to[0].orig, edited: true }])
+      left.clear()
+      continue
+    }
+    const wrote = w && (w.length !== to.length || w.some((p, i) => p !== to[i]))
+    const back = !wrote ? parts : w.length === parts.length && w.every((p, i) => same(p, parts[i])) ? to : withChange(parts, w, to)
+    out.set(pid, back ?? parts)
+    if (!back && gets(pid, to)) short = true
+  }
+  if (short) {
+    if ([...cur].some(([pid, parts]) => !had.has(pid) && text(parts))) return now
+    for (const [pid, parts] of cur) if (had.has(pid) && textDiff(text(was.get(pid)), text(had.get(pid)))?.del) out.set(pid, parts)
+  }
+  const next = list.flatMap((b) => {
+    const parts = b.t === 'p' && b.pid !== undefined ? out.get(b.pid) : undefined
+    return !parts ? [b] : b === had.get((b as Paragraph).pid!)![0] ? parts : []
+  })
+  for (const [pid, parts] of left) {
+    const w = was.get(pid)!
+    const r = text(w) && parts.length + w.length === 2 ? rebaseRuns(parts[0].runs as RRun[], w[0].runs as RRun[], []) : null
+    if (r && !r.runs.length) continue
+    // after the block it follows now
+    let at = 0
+    for (let i = now.indexOf(parts[0]) - 1; i >= 0 && !at; i--) at = next.map((b) => b === now[i] || sameBlock(b, now[i])).lastIndexOf(true) + 1
+    next.splice(at, 0, ...(r ? [{ ...parts[0], runs: r.runs as Paragraph['runs'], edited: true }] : parts))
+  }
+  return next
+}
+
+/**
+ * paragraph `to`, which a step takes back from `put`, with the change made to `put` since (it is `now`); nothing: the two
+ * are of the same text. (That `now` has the characters of `to` in it says nothing: someone may have typed the same.)
+ */
+function withChange(now: Paragraph[], put: Paragraph[], to: Paragraph[]): Paragraph[] | undefined {
+  if (linesOf(to) === linesOf(put)) return now
+  const last = now[now.length - 1]
+  // the step left it empty: what was put in since comes before what it had
+  if (!linesOf(put)) return [...now.slice(0, -1), { ...to[0], pb: last.pb, runs: normalize([...last.runs, ...to[0].runs] as RRun[]) as Paragraph['runs'], edited: true }, ...to.slice(1)]
+  const r = now.length + put.length + to.length === 3 && rebaseRuns(last.runs as RRun[], put[0].runs as RRun[], to[0].runs as RRun[])
+  return r ? [{ ...last, runs: r.runs as Paragraph['runs'], orig: to[0].orig, edited: true }] : undefined
 }
 
 /** New table model (rows × cols) with simple single borders. */
