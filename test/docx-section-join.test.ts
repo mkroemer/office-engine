@@ -763,6 +763,22 @@ describe('section breaks of joined paragraphs, several editors', () => {
     }
   })
 
+  test('a table pasted at the start of what follows a page break: the page break stays before it, the section break after it', async () => {
+    const r = await room(await bareDocx(para('Start') + cut('One', 'Oo', A) + para('Two'), HEADERS))
+    const [a] = r.all
+    paste(a, at(2, 0), '<table><tr><td>T</td></tr></table>')
+    await Bun.sleep(5)
+    await r.agree()
+    expect(shows(a)).toEqual(['Start', 'One', '^', '[T]', 'Oo', '§10000', 'Two'])
+    opInsert(a.ed, at(1, 0), 'x')
+    await r.agree()
+    a.ed.undo()
+    a.ed.undo()
+    await r.agree()
+    expect(shows(a)).toEqual(['Start', 'One', '^Oo', '§10000', 'Two'])
+    r.close()
+  })
+
   test('one puts a table after the paragraph that ends a section while the other splits it', async () => {
     for (const first of [0, 1]) {
       const r = await room(await doc())

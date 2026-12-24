@@ -2169,8 +2169,8 @@ export class DocxEditor implements RichHost<Paragraph> {
     const [l, r] = splitRuns(p.runs as RRun[], s.o)
     let next: Block[]
     let caret: string
-    if (!plen(l) && this.prevParaPid(bi) !== undefined) {
-      // the caret was at the start of the paragraph: the table goes before it
+    if (!plen(l) && this.prevParaPid(bi) !== undefined && !(this.st.blocks[bi - 1] && sameBlock(this.st.blocks[bi - 1], p))) {
+      // the caret was at the start of the paragraph (not of a part after a page break): the table goes before it
       next = [t, p]
       caret = String(bi + 1)
     } else {
