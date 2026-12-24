@@ -768,6 +768,55 @@ function sectFrom(doc: DocxDocument, spec: ParaSpec): number | undefined {
   return typeof pid === 'number' && sectOf(doc, pid) ? pid : undefined
 }
 
+/** the elements a paragraph of the file is in, within its body item, outermost first */
+function around(doc: DocxDocument, pid: number): RNode[] {
+  const { item, ord } = doc.origLoc.get(pid)!
+  const nodes = parseRaw(doc.items[item])
+  const p = collectParasRaw(nodes)[ord].node
+  const find = (list: RChild[]): RNode[] | undefined => {
+    for (const n of list) {
+      if (n === p) return []
+      const inner = isNode(n) ? find(n.c) : undefined
+      if (inner) return [n as RNode, ...inner]
+    }
+  }
+  return find(nodes) ?? []
+}
+
+const ATTRS = /([^\s=]+)\s*=\s*("[^"]*"|'[^']*')/g
+/** the namespaces that hold inside these elements, each in the one before, and all in the body: prefix ('': none) → the name, as written */
+function namespaces(doc: DocxDocument, els: (RNode | undefined)[]): Map<string, string> {
+  const root = rootEl(parseRaw(doc.prefix))
+  const all = [root, kidOf(root, 'body'), ...els].flatMap((n) => [...(n?.a ?? '').matchAll(ATTRS)])
+  return new Map(all.flatMap(([, q, name]) => (q === 'xmlns' ? [['', name]] : q.startsWith('xmlns:') ? [[q.slice(6), name]] : [])))
+}
+
+/**
+ * The section break of paragraph `pid` of the file, to be put in another one, inside the elements `to`. The namespaces
+ * it uses that do not hold there are declared on it: the file may declare them on what it leaves.
+ */
+function movedSect(doc: DocxDocument, pid: number, to: (RNode | undefined)[]): RNode {
+  const sect = clone(sectOf(doc, pid)!)
+  const p = origPara(doc, pid)
+  const here = namespaces(doc, [...around(doc, pid), p, kidOf(p, 'pPr')])
+  const there = namespaces(doc, to)
+  const visit = (n: RNode, own: string[]) => {
+    const names = [...n.a.matchAll(ATTRS)].map((m) => m[1])
+    own = [...own, ...names.flatMap((q) => (q === 'xmlns' ? [''] : q.startsWith('xmlns:') ? [q.slice(6)] : []))]
+    // (an attribute without a prefix is in no namespace)
+    for (const q of [n.q, ...names.filter((q) => q.includes(':') && !q.startsWith('xmlns:'))]) {
+      const pre = prefixOf(q).slice(0, -1)
+      const name = own.includes(pre) ? undefined : here.get(pre)
+      if (name === undefined || name === there.get(pre)) continue
+      sect.a += ` xmlns${pre && ':' + pre}=${name}`
+      there.set(pre, name)
+    }
+    for (const c of n.c) if (isNode(c)) visit(c, own)
+  }
+  visit(sect, [])
+  return sect
+}
+
 export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{ xml: string; map: GenRun[] }> {
   const tpl = origPara(doc, spec.from)
   const pq = tpl?.q ?? 'w:p'
@@ -775,7 +824,7 @@ export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{
   const pPr = clone(kidOf(tpl, 'pPr') ?? el(W + 'pPr'))
   if (spec.pd) await applyParaDirty(doc, pPr, spec.pd, W)
   const sect = sectFrom(doc, spec)
-  if (sect !== spec.from) setOrdered(pPr, sect === undefined ? undefined : clone(sectOf(doc, sect)!), 'sectPr', PPR_ORDER)
+  if (sect !== spec.from) setOrdered(pPr, sect === undefined ? undefined : movedSect(doc, sect, [tpl, kidOf(tpl, 'pPr')]), 'sectPr', PPR_ORDER)
   const markRPr = kidOf(pPr, 'rPr')
   // a copy of a paragraph (or the second half of a split one) is not the file's: its tracked changes get ids of their own
   const ids: TrackIds = { keep: spec.pid === spec.from, used: new Set() }

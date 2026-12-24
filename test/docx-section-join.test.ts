@@ -192,6 +192,34 @@ describe('section breaks of joined paragraphs', () => {
     x.client.destroy()
   })
 
+  test('a break is written with the namespaces declared on what it leaves', async () => {
+    const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
+    // the prefixes as the file has them, the relationships' declared on the paragraph properties, the paragraph, or what it is in
+    const two = para('Two', A)
+    const other = `<x:p xmlns:x="${W}" xmlns:q="${REL}">${two.slice(5, -6).replace(/<(\/?)w:/g, '<$1x:').replace(/ w:/g, ' x:').replace('r:id', 'q:id')}</x:p>`
+    const plain = `<p xmlns="${W}" xmlns:r='${REL}'>${two.slice(5, -6).replace(/<(\/?)w:/g, '<$1')}</p>`
+    const sources = [
+      two.replace('<w:pPr>', `<w:pPr xmlns:r="${REL}">`),
+      `<w:sdt xmlns:r="${REL}"><w:sdtContent>${two}</w:sdtContent></w:sdt>`,
+      other,
+      plain,
+    ]
+    for (const src of sources) {
+      const xml = wordPart('document', `<w:body>${para('One') + src + para('Three')}<w:sectPr/></w:body>`).replace(` xmlns:r="${REL}"`, '')
+      const x = await load(await bareDocx('', { ...HEADERS, files: { ...HEADERS.files, 'word/document.xml': xml } }))
+      expect(shows(x)).toEqual(['One', 'Two', '§10000', 'Three'])
+      opBackspace(x.ed, at(1, 0))
+      expect(shows(x)).toEqual(['OneTwo', '§10000', 'Three'])
+      const saved = await same(x)
+      const [, joined] = /<w:p>(<w:pPr>.*?<\/w:pPr>)/.exec(saved)!
+      const [, prefix] = /<(?:\w+:)?headerReference [^>]*?(\w+):id="rH1"/.exec(joined)!
+      expect(joined).toContain(`xmlns:${prefix}=${src === plain ? `'${REL}'` : `"${REL}"`}`)
+      if (src === other) expect(joined).toContain(`<x:sectPr xmlns:x="${W}"`)
+      if (src === plain) expect(joined).toContain(`<sectPr xmlns="${W}"`)
+      x.client.destroy()
+    }
+  })
+
   test('a paragraph left for a break stays in its content control, or out of the one before', async () => {
     const control = (x: string) => `<w:sdt><w:sdtPr><w:tag w:val="c"/></w:sdtPr><w:sdtContent>${x}</w:sdtContent></w:sdt>`
     const inside = (xml: string) => sects(/<w:sdtContent>([\s\S]*)<\/w:sdtContent>/.exec(xml)![1])
