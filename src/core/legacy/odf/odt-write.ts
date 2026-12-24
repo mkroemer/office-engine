@@ -929,7 +929,8 @@ class OdtWriter implements InlineHost, BlockHost, TableWriteHost {
       const key = `${id}.${Math.floor((ats[0] ?? 0) / parts.length)}`
       const done = this.drawn.get(key)
       const rest = !!done && !ats.some((at) => done.has(at))
-      this.drawn.set(key, new Set([...(done ?? []), ...ats]))
+      // (one of them again: a copy starts)
+      this.drawn.set(key, new Set([...(rest ? done : []), ...ats]))
       out = (left.size && this.regrouped(n, new Set(parts), left, rest)) || (this.source.content.slice(n) ?? '')
     } else out = one(n, runs[0], was.find((r) => drawingId(r) === drawingId(runs[0])) ?? was[0])
     if (!kept) this.warn('A change to a drawing could not be written to the OpenDocument file: it was saved as it was')
@@ -1200,10 +1201,9 @@ function manifestWith(xml: string, added: string[], removed: (path: string) => b
     list.push({ s, e: p.e, text: '' })
   }
   const p = /^<((?:[\w.-]+:)?)/.exec(tag)![1]
-  // (attributes have no namespace of their own accord: the prefix the entries' have, or one said here)
-  const has = p || children(root).map((e) => /[\s"']([\w.-]+:)full-path\s*=/.exec(map.tag(e) ?? '')?.[1]).find(Boolean)
-  const a = has || 'manifest:'
-  const said = has ? '' : ' xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"'
+  // (attributes do not take the namespace of a list without a prefix: one is said with them)
+  const a = p || 'manifest:'
+  const said = p ? '' : ' xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"'
   const entries = added.filter((path) => !listed.has(path)).map((path) => ` <${p}file-entry${said} ${a}full-path="${escAttr(path)}" ${a}media-type="${path.endsWith('.xml') ? 'text/xml' : escAttr(mimeOf(path))}"/>\n`)
   if (entries.length) list.push(at.close === at.e ? { s: at.s, e: at.e, text: `${tag}${entries.join('')}</${p}manifest>` } : { s: at.close, e: at.close, text: entries.join('') })
   return spliced(xml, list)
@@ -1292,17 +1292,19 @@ export async function docxToOdt(file: Blob, docx: Blob, warn: (text: string) => 
   const inner = gone.length ? zip.list().filter((e) => /.\/(?:content|styles)\.xml$/i.test(e.name)) : []
   for (let e = inner.find((x) => !under(x.name)); e; e = inner.find((x) => !under(x.name))) {
     inner.splice(inner.indexOf(e), 1)
-    const xml = await zip.text(e.name)
-    const map = new SourceMap(xml)
     let root: ONode | undefined
+    let whole = false
     try {
+      const xml = await zip.text(e.name)
+      const map = new SourceMap(xml)
       root = parseOdfXml(xml, map)
+      whole = !map.odd
     } catch {
       // (as one that is damaged)
     }
     hrefsOf(root, false, kept, e.name.replace(/\/[^/]*$/, ''))
     // (not all of it to be read: what it needs is not known)
-    gone = root && !map.odd ? gone.filter(free) : []
+    gone = whole ? gone.filter(free) : []
   }
   for (const e of zip.list()) if (under(e.name)) changes.set(e.name, null)
   if (changes.has('styles.xml') && !zip.has('styles.xml')) added.push('styles.xml')

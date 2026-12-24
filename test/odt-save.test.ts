@@ -744,6 +744,17 @@ describe('pictures', () => {
     const odd = await open(await odtFile({ body: P(`A${frame(1)}B`), files: { ...files, 'Object 1/content.xml': new TextEncoder().encode('<a><b></a') } }))
     opDelete(odd.ed, odd.select('A', 1, 2))
     expect((await odd.save()).zip.has('Pictures/a.png')).toBe(true)
+    // nor one packed in a way that is not known
+    const packed = await bytesOf(await odtFile({ body: P(`A${frame(1)}B`), files: { ...files, 'Object 1/content.xml': await inner(P('x')) } }))
+    const view = new DataView(packed.buffer, packed.byteOffset, packed.length)
+    const name = new TextEncoder().encode('Object 1/content.xml')
+    for (let i = 0; i + 46 + name.length <= packed.length; i++) {
+      const at = view.getUint32(i, true) === 0x02014b50 ? 46 : view.getUint32(i, true) === 0x04034b50 ? 30 : 0
+      if (at && name.every((c, k) => packed[i + at + k] === c)) view.setUint16(i + (at === 46 ? 10 : 8), 12, true)
+    }
+    const zipped = await open(new Blob([packed]))
+    opDelete(zipped.ed, zipped.select('A', 1, 2))
+    expect((await zipped.save()).zip.has('Pictures/a.png')).toBe(true)
   })
 
   test('a drawing of a group in a row that repeats: in that row alone', async () => {
@@ -780,6 +791,15 @@ describe('pictures', () => {
     const runs = p.runs.filter((r) => r.t !== 'text')
     await d.client.call('docx.edit', { anchor: p.pid!, list: [paraSpec([{ ...p, edited: true, runs: [p.runs[0], ...runs.slice(1), p.runs[p.runs.length - 1], ...runs.slice(1)] }])], want: true })
     expect(body((await d.save()).content)).toBe(P(`A${g(line + f(2) + g(line) + f(3))}B${g(line + f(2) + g(line) + f(3))}`))
+    // the group (as it was, and without a drawing), and a copy of it in parts
+    d = await make()
+    const q = d.st.blocks[0] as Paragraph
+    const [a, b] = [q.runs[0], q.runs[q.runs.length - 1]]
+    const all = q.runs.slice(1, -1)
+    await d.client.call('docx.edit', { anchor: q.pid!, list: [paraSpec([{ ...q, edited: true, runs: [a, ...all, b, all[0], b, ...all.slice(1)] }])], want: true })
+    expect(body((await d.save()).content)).toBe(P(`A${g(f(1) + line + f(2) + g(line) + f(3))}B${g(f(1) + line + g(line))}B${g(f(2) + f(3))}`))
+    await d.client.call('docx.edit', { anchor: q.pid!, list: [paraSpec([{ ...q, edited: true, runs: [a, all[0], all[2], b, all[0], b, all[2]] }])], want: true })
+    expect(body((await d.save()).content)).toBe(P(`A${g(f(1) + line + g(line) + f(3))}B${g(f(1) + line + g(line))}B${g(f(3))}`))
   })
 
   /** a manifest whose elements have no prefix, and their attributes `p` */
@@ -795,13 +815,16 @@ describe('pictures', () => {
         await d.ed.insertImages([new File([PNG], 'x.png', { type: 'image/png' })])
         return d.save()
       }
-      for (const manifest of [`${whole}<!-- </manifest:manifest> end -->\n`, whole.replace(/<manifest:manifest([^>]*)>.*$/s, '<manifest:manifest$1/>'), whole.replaceAll('manifest:', 'm:').replace('xmlns:m:', 'xmlns:').replace('xmlns:manifest', 'xmlns:m'), defaults(whole, 'm'), defaults(whole, 'm').replace(/<file-entry[^>]*\/>\s*/g, '')]) {
+      // (a prefix each entry says for itself)
+      const locals = defaults(whole, 'm').replace(/ xmlns:m="[^"]+" m:version="[^"]+"/, '').replaceAll('<file-entry', '<file-entry xmlns:m="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"')
+      for (const manifest of [`${whole}<!-- </manifest:manifest> end -->\n`, whole.replace(/<manifest:manifest([^>]*)>.*$/s, '<manifest:manifest$1/>'), whole.replace(/(<\/?|\s)manifest:/g, '$1m:').replace('xmlns:manifest=', 'xmlns:m='), defaults(whole, 'm'), locals, defaults(whole, 'm').replace(/<file-entry[^>]*\/>\s*/g, '')]) {
         const out = await insert(manifest)
         const path = /xlink:href="(Pictures\/[0-9A-F]+\.png)"/.exec(out.content)![1]
         parseXml(out.manifest)
         expect(out.manifest.split(`full-path="${path}"`).length).toBe(2)
-        // (the prefix of its attributes is one the list, or the entry, says)
-        expect(out.manifest).toContain(` xmlns:${/([\w.-]+):full-path="Pictures/.exec(out.manifest)![1]}="`)
+        // (the prefix of its attributes is one the entry, or the list around it, says)
+        const [, entry, prefix] = /(<[^<]*?\s([\w.-]+):full-path="Pictures[^>]*>)/.exec(out.manifest)!
+        expect(/<(?:[\w.-]+:)?manifest\s[^>]*>/.exec(out.manifest)![0] + entry).toContain(` xmlns:${prefix}="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"`)
         if (manifest.includes('end -->')) expect(out.manifest).toEndWith('<!-- </manifest:manifest> end -->\n')
       }
       await expect(insert(whole.replace('</manifest:manifest>', ''))).rejects.toThrow('manifest.xml')
