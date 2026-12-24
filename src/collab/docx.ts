@@ -28,8 +28,8 @@ export interface DocxHost {
   st: DocState
 }
 
-/** top-level block identity: paragraph id, or table (regenerated id / original body item) */
-export type BKey = { p: number } | { tid?: number; item?: number }
+/** top-level block identity: paragraph id, table (regenerated id / original body item), or section break (the paragraph of the file that has it) */
+export type BKey = { p: number } | { s: number } | { tid?: number; item?: number }
 
 export type DocxOp =
   /** `over`: the edit replaced more than the op says, characters by the same ones (see `replacedAlike`); only told, for `hadOf` */
@@ -144,11 +144,13 @@ function checkOp(op: DocxOp): void {
   }
 }
 
-const bkey = (b: Block): BKey | null => (b.t === 'p' ? (b.pid !== undefined ? { p: b.pid } : null) : b.t === 'tbl' ? { tid: b.tid, item: b.item } : null)
+export const bkey = (b: Block): BKey | null =>
+  b.t === 'p' ? (b.pid !== undefined ? { p: b.pid } : null) : b.t === 'tbl' ? { tid: b.tid, item: b.item } : b.from !== undefined ? { s: b.from } : null
 
 function matches(b: Block | undefined, k: BKey): boolean {
   if (!b) return false
   if ('p' in k) return b.t === 'p' && b.pid === k.p
+  if ('s' in k) return b.t === 'sect' && b.from === k.s
   return b.t === 'tbl' && ((k.tid !== undefined && b.tid === k.tid) || (k.item !== undefined && b.item === k.item))
 }
 
@@ -371,7 +373,6 @@ const sameProps = (a: Paragraph, b: Paragraph) =>
   a.from === b.from &&
   a.sid === b.sid &&
   !!a.pb === !!b.pb &&
-  a.keepSect === b.keepSect &&
   JSON.stringify(a.pd ?? null) === JSON.stringify(b.pd ?? null) &&
   JSON.stringify(a.ps) === JSON.stringify(b.ps) &&
   JSON.stringify(a.orig ?? null) === JSON.stringify(b.orig ?? null)
@@ -696,7 +697,7 @@ export class DocxCollab implements Adapter<DocxOp> {
         return ['c' + op.cid]
       case 'blocks': {
         const keys = [...op.before, ...(op.prev ? [op.prev] : []), ...op.next.map(bkey).filter((k): k is BKey => !!k)]
-        const out = keys.map((k) => ('p' in k ? 'p' + k.p : 't' + (k.item ?? 'n' + k.tid)))
+        const out = keys.map((k) => ('p' in k ? 'p' + k.p : 's' in k ? 's' + k.s : 't' + (k.item ?? 'n' + k.tid)))
         for (const pid of pidsOf(op.next)) out.push('p' + pid)
         // the cells of a table it takes away too: typing in one of them, received while the removal is still on its
         // way, went to a table that was not there, and was missing from the table when the removal did not hold

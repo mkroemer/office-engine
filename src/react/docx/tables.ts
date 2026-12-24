@@ -132,11 +132,11 @@ export function deleteCol(t: Table, g: number): Table | null {
   return { ...t, rows: left, cols: total && cols.length ? scaleCols(cols, total) : cols }
 }
 
-/** whether two top-level blocks are the same one: a paragraph by its id, a table by its id or its body item */
+/** whether two top-level blocks are the same one: a paragraph by its id, a table by its id or its body item, a section break by the paragraph of the file that has it */
 export function sameBlock(a: Block, b: Block): boolean {
   if (a.t === 'p') return b.t === 'p' && a.pid !== undefined && a.pid === b.pid
   if (a.t === 'tbl') return b.t === 'tbl' && ((a.tid !== undefined && a.tid === b.tid) || (a.item !== undefined && a.item === b.item))
-  return false
+  return b.t === 'sect' && a.from !== undefined && a.from === b.from
 }
 
 /**

@@ -685,7 +685,7 @@ export class Converter {
     }
     if (d.sectPr) {
       this.hooks.section?.(d.sectPr)
-      out.push({ t: 'sect', page: pageSetup(d.sectPr), kind: kid(d.sectPr, 'type')?.a.val ?? 'nextPage', sx: sectExtra(d.sectPr) })
+      out.push({ t: 'sect', page: pageSetup(d.sectPr), kind: kid(d.sectPr, 'type')?.a.val ?? 'nextPage', sx: sectExtra(d.sectPr), ...(pid !== undefined ? { from: pid } : {}) })
     }
   }
 

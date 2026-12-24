@@ -15,9 +15,7 @@
  *     paragraph: all its parts are in one region.
  */
 import type { Block, Paragraph } from '../core/docx/types'
-import type { BKey, DocxOp } from './docx'
-
-const keyOf = (b: Block): BKey | null => (b.t === 'p' ? (b.pid !== undefined ? { p: b.pid } : null) : b.t === 'tbl' ? { tid: b.tid, item: b.item } : null)
+import { bkey, type BKey, type DocxOp } from './docx'
 
 /**
  * `initial`: the top-level blocks of the model as the upload was read; `final`: as they are after `history`, the
@@ -60,14 +58,14 @@ export function docxInit(initial: readonly Block[], final: readonly Block[], his
     // as the copy that receives it has them, but for the ones it says it wrote, `set`)
     const was = new Set(removed.flatMap((b) => (b.t === 'p' && b.pid !== undefined ? [b.pid] : [])))
     const set = [...new Set(added.flatMap((b) => (b.t === 'p' && b.pid !== undefined && was.has(b.pid) ? [b.pid] : [])))]
-    ops.push({ t: 'blocks', before: removed.map(keyOf).filter((k): k is BKey => !!k), prev, next: added.map((b) => structuredClone(b)), ...(set.length ? { set } : {}) })
+    ops.push({ t: 'blocks', before: removed.map(bkey).filter((k): k is BKey => !!k), prev, next: added.map((b) => structuredClone(b)), ...(set.length ? { set } : {}) })
   }
   for (const b of final) {
     if (!kept.has(b)) continue
     const ii = initial.indexOf(b, i)
     const jj = final.indexOf(b, j)
     region(ii, jj)
-    prev = keyOf(b)
+    prev = bkey(b)
     i = ii + 1
     j = jj + 1
   }

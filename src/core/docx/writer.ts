@@ -758,14 +758,24 @@ function linkOf(doc: DocxDocument, src: SrcRef | undefined, lk: string): RNode |
   return (rid ? 'r:' + rid : anchor ? 'a:' + anchor : undefined) === lk ? hl : undefined
 }
 
+/** the w:sectPr of a paragraph of the file */
+const sectOf = (doc: DocxDocument, pid: number): RNode | undefined => kidOf(kidOf(origPara(doc, pid), 'pPr'), 'sectPr')
+
+/** the paragraph of the file whose section break `spec` ends with (none: it ends no section, or names one that has none: a peer's may) */
+function sectFrom(doc: DocxDocument, spec: ParaSpec): number | undefined {
+  const keep = spec.keepSect ?? spec.pid === spec.from
+  const pid = keep === true ? spec.from : keep
+  return typeof pid === 'number' && sectOf(doc, pid) ? pid : undefined
+}
+
 export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{ xml: string; map: GenRun[] }> {
   const tpl = origPara(doc, spec.from)
   const pq = tpl?.q ?? 'w:p'
   const W = prefixOf(pq) || 'w:'
   const pPr = clone(kidOf(tpl, 'pPr') ?? el(W + 'pPr'))
   if (spec.pd) await applyParaDirty(doc, pPr, spec.pd, W)
-  const keepSect = spec.keepSect ?? spec.pid === spec.from
-  if (!keepSect) removeKids(pPr, 'sectPr')
+  const sect = sectFrom(doc, spec)
+  if (sect !== spec.from) setOrdered(pPr, sect === undefined ? undefined : clone(sectOf(doc, sect)!), 'sectPr', PPR_ORDER)
   const markRPr = kidOf(pPr, 'rPr')
   // a copy of a paragraph (or the second half of a split one) is not the file's: its tracked changes get ids of their own
   const ids: TrackIds = { keep: spec.pid === spec.from, used: new Set() }
@@ -981,7 +991,8 @@ export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{
  */
 async function paraXml(doc: DocxDocument, spec: ParaSpec): Promise<{ xml: string; map: GenRun[]; read: boolean; file: boolean }> {
   const orig = origPara(doc, spec.pid)
-  if (orig && spec.pristine) return { xml: serialize(orig), map: srcMap(spec.pid, orig), read: true, file: true }
+  // (not edited, but it may end another section than in the file, or none now: what follows it changed)
+  if (orig && spec.pristine && sectFrom(doc, spec) === (sectOf(doc, spec.pid) && spec.pid)) return { xml: serialize(orig), map: srcMap(spec.pid, orig), read: true, file: true }
   const gen = await genParagraph(doc, spec)
   return { ...gen, read: !!orig && gen.xml === (await writtenAsRead(doc, spec.pid)), file: false }
 }
