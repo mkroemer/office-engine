@@ -92,6 +92,19 @@ interface Leaf {
 
 const LISTS = new Set(['text:list', 'text:numbered-paragraph'])
 const ITEMS = new Set(['text:list-item', 'text:list-header'])
+/** what a document's text begins with: no paragraph goes before it (ODF 1.3 part 3, 3.4) */
+const PRELUDE = new Set([
+  'office:forms',
+  'text:tracked-changes',
+  'text:variable-decls',
+  'text:sequence-decls',
+  'text:user-field-decls',
+  'text:dde-connection-decls',
+  'text:alphabetical-index-auto-mark-file',
+  'table:calculation-settings',
+  'table:content-validations',
+  'table:label-ranges',
+])
 
 function leavesOf(host: BlockHost, root: ONode): Leaf[] {
   const out: Leaf[] = []
@@ -280,6 +293,7 @@ export function writeFlow(host: BlockHost, root: ONode, blocks: Block[]): string
       entries.push({ path: paths[done], leaf: done })
     }
   }
+  while (done < leaves.length && !leaves[done].path.length && PRELUDE.has(leaves[done].node.name)) keep(done + 1)
   blocks.forEach((_, j) => {
     if (matched[j] >= 0) {
       keep(matched[j])

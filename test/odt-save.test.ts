@@ -334,6 +334,35 @@ describe('paragraphs', () => {
     }
   })
 
+  test('nothing goes before what the text of a document begins with', async () => {
+    // (LibreOffice writes the sequences into every file)
+    const first =
+      '<office:forms form:automatic-focus="false" form:apply-design-mode="false"/>' +
+      `<text:tracked-changes><text:changed-region text:id="c1"><text:deletion><office:change-info><dc:creator>A</dc:creator><dc:date>2026-01-01T00:00:00</dc:date></office:change-info>${P('gone')}</text:deletion></text:changed-region></text:tracked-changes>` +
+      '<text:variable-decls><text:variable-decl text:name="v" office:value-type="string"/></text:variable-decls>\n' +
+      '<text:sequence-decls><text:sequence-decl text:display-outline-level="0" text:name="Table"/></text:sequence-decls>' +
+      '<text:user-field-decls><text:user-field-decl text:name="u" office:value-type="string" office:string-value="x"/></text:user-field-decls>'
+    const file = await simple(first + P('One two') + P('Three'))
+    const before = await contentOf(file)
+    const text = async (d: Doc) => /<office:text>(.*)<\/office:text>/s.exec((await check(d, before)).content)![1]
+    const now = async (edit: (d: Doc) => void) => {
+      const d = await open(file)
+      edit(d)
+      await d.settle()
+      const xml = await text(d)
+      expect(d.warnings).toEqual([])
+      expect(xml.startsWith(first)).toBe(true)
+      return xml.slice(first.length)
+    }
+    // split, and one put before it
+    expect(await now((d) => opEnter(d.ed, d.select('One', 3)))).toBe(P('One') + P('<text:s/>two') + P('Three'))
+    expect(await now((d) => opEnter(d.ed, d.select('One', 0)))).toBe('<text:p text:style-name="Standard"/>' + P('One two') + P('Three'))
+    // joined with the next, the first of a list, a table
+    expect(await now((d) => opDelete(d.ed, (d.ed.input.lastSel = { a: { pa: '0', o: 3 }, f: { pa: '1', o: 2 } })))).toBe(P('Oneree'))
+    expect(await now((d) => (d.select('One', 0), d.ed.toggleList('bullet')))).toStartWith('<text:list ')
+    expect(await now((d) => (d.select('One', 0), d.ed.insertTable(1, 1)))).toContain('<table:table ')
+  })
+
   test('styles: a heading made of a paragraph, a paragraph of a heading, one the file does not have', async () => {
     const file = await simple(P('Plain') + '<text:h text:style-name="Heading_20_1" text:outline-level="1">Head</text:h>' + P('Last'))
     const d = await open(file)
