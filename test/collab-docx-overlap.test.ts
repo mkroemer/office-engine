@@ -537,6 +537,58 @@ describe('collab docx: an undo that takes nothing of the other person along, or 
           })
   })
 
+  test('steps in one paragraph changed at the same moment: only what gives back text they deleted too is left out', async () => {
+    // `+1p`: p typed at 1, `-1,3`: that deleted, `=0,2u`: u typed over it, `*0,2`: that made bold; places in characters
+    const edits = (l: string, cs: string[]): Step => (c) => {
+      let now = [...cs]
+      for (const [, k, x, y, t] of l.matchAll(/([-+=*])(\d)(?:,(\d))?(\S*)/gu)) {
+        const [from, to] = [x, y ?? x].map((n) => Math.min(Number(n), now.length))
+        if (k !== '+' && from === to) continue
+        const off = (n: number) => now.slice(0, n).join('').length
+        const sel = at(0, off(from), 0, off(to))
+        if (k === '*') {
+          c.ed.input.lastSel = sel
+          c.ed.toggle('b')
+          continue
+        }
+        if (k === '-') opDelete(c.ed, sel)
+        else opInsert(c.ed, sel, t)
+        now = [...now.slice(0, from), ...(t ? [t] : []), ...now.slice(to)]
+        // (each a step of its own)
+        for (const e of c.ed['history']) e.t = 0
+      }
+    }
+    for (const cs of [['a', 'b', 'c'], ['a', '😁', 'b']])
+      for (const [a, b, first, ...want] of [
+        // (another look is no deletion)
+        ['+1p', '*0,2', 0, 'apbc', 'abc'],
+        ['=0,2p', '*0,2', 0, 'pc', 'abc'],
+        ['=1,3p', '*1,3', 0, 'ap', 'abc'],
+        ['+2p', '*0,3', 0, 'abpc', 'abc'],
+        ['=1,2p -2,3', '*1,3', 1, 'ap', 'apc', 'abc'],
+        ['=0,2p', '*0,3 =2,3v', 1, 'pv', 'abv'],
+        // (a step before the one undone deleted some of what they deleted)
+        ['-0,1 =2,3q +2r', '-1,2 =0,2v', 0, 'vr', 'v'],
+        ['-1,3 +1q', '=0,2u', 1, 'uq', 'u'],
+        ['-0,2 =0,1q', '-0,1', 1, 'q', 'c'],
+        ['-0,2 -0,1', '+0u =1,3v', 0, 'uv', 'uvc'],
+        // (the step did: it would bring back what they deleted)
+        ['-0,2', '-1,2', 0, 'c', 'c'],
+        ['-1,2', '*1,2 -1,2 -0,2', 0, '', ''],
+        ['-0,2 *0,1 -0,1', '-1,3 +1v', 1, 'v', 'v'],
+      ] as [string, string, number, ...string[]][])
+        await room(para(cs.join('')), 2, async (copies, hub, src) => {
+          const text = (t: string) => [...t].map((x) => cs['abc'.indexOf(x)] ?? x).join('')
+          await race(copies, first ? [1, 0] : [0, 1], [edits(a, cs), edits(b, cs)])
+          for (const [i, t] of want.entries()) {
+            if (i) copies[0].ed.undo()
+            await settle(copies)
+            for (const c of copies) expect([a, b, i, ...said(c.st.blocks)]).toEqual([a, b, i, text(t)])
+          }
+          await same(copies, [text(want[want.length - 1])], hub, src)
+        })
+  })
+
   test('text the other took out and typed anew is theirs: the step is left out, unless they undid it', async () => {
     const b = [{ t: 'text', text: 'X', s: { b: true }, d: { b: true } } as unknown as RRun & Inline]
     const paged = para('ab') + CUT('c', 'd')
@@ -794,6 +846,49 @@ describe('collab docx: ops of other editors', () => {
     const told = text(adapter.transform(join(undefined), typed))
     for (const wrong of [null, 'x', 7, {}, [1], [[0]], [[0, 3]], [[-1, 3, 0]], [[0, 2, 0]], [[0, 3.5, 0]], [[0, '3', 0]], [[0, 99, 0]], [[1e300, 3, 0]], [[0, 3, 1e9]], [[4, 3, 0], [0, 0, 0]], [[NaN, 3, 0]]])
       expect(text(adapter.transform(join(wrong), typed))).toEqual(told)
+  })
+
+  test('an op that gives text another look is told as one as long as it puts back what it takes, and no longer', () => {
+    const op = (at: number, del: number, t: string, look?: boolean): DocxOp => ({ t: 'text', pid: 1, at, del, ins: t ? line(t) : [], ...(look ? { look } : {}) })
+    const look = op(0, 3, 'abc', true)
+    type Told = [at: number, del: number, ins: string, look: boolean]
+    const is = (r: DocxOp | null): Told | false => r?.t === 'text' && [r.at, r.del, runsText(r.ins as RRun[]), !!r.look]
+    for (const [prior, later, seen] of [
+      [op(4, 1, 'X'), [0, 3, 'abc', true], [0, 3, 'abc', true]],
+      // (typed inside: it is of that text too, but not where that text goes after it)
+      [op(1, 0, 'X'), [0, 4, 'aXbc', true], [0, 4, 'abcX', false]],
+      [op(1, 1, 'X'), [0, 3, 'aXc', true], undefined],
+      // (some of its text is gone: it puts that back)
+      [op(2, 2, ''), [0, 2, 'abc', false], undefined],
+    ] as [DocxOp, Told, Told | undefined][]) {
+      expect(is(adapter.transform(look, prior))).toEqual(later)
+      if (seen) expect(is(adapter.transform(look, prior, true))).toEqual(seen)
+    }
+    // (a peer may say anything)
+    const t = performance.now()
+    adapter.transform(op(0, 1e9, 'abc', true), op(1, 1, 'X'), true)
+    expect(performance.now() - t).toBeLessThan(500)
+  })
+
+  test('which ops deleted some of the same text is told by what they were made of', () => {
+    const op = (pid: number, at: number, del: number, t = ''): DocxOp => ({ t: 'text', pid, at, del, ins: t ? line(t) : [] })
+    const alike = (ops: DocxOp[], prior: DocxOp[]) => adapter.alike(ops, prior).map((l) => l.map((x) => prior.indexOf(x)))
+    // (the second of each is of the text the first left)
+    expect(alike([op(1, 0, 1), op(1, 0, 1)], [op(1, 2, 1), op(1, 1, 1, 'xy'), op(1, 1, 2)])).toEqual([[], [1]])
+    expect(alike([op(1, 0, 4)], [op(1, 1, 0, 'x'), op(1, 1, 1)])).toEqual([[]])
+    // (in paragraphs that were joined, or split; a join is one of the end of a paragraph)
+    const [join, split] = [paras([1, 2], ['ab', 'cd'], [p(1, 'abcd')]), paras([1], ['abcd'], [p(1, 'ab'), p(9, 'cd', 1)])]
+    expect(alike([join, op(1, 2, 1)], [op(2, 0, 1), op(2, 0, 1), join])).toEqual([[2], [0]])
+    expect(alike([split, op(9, 0, 1)], [op(1, 2, 1), op(1, 0, 1)])).toEqual([[], [0]])
+    // (parts a page break cuts are one text)
+    const paged = paras([1, 1], ['ab', 'cd'], [p(1, 'ab'), { ...p(1, 'd'), pb: true } as Paragraph])
+    expect(alike([paged], [op(1, 3, 1), op(1, 4, 1)])).toEqual([[0]])
+    const n = 20_000
+    const ids = Array.from({ length: n }, (_, i) => i + 1)
+    const many = paras(ids, ids.map(() => 'abcd'), ids.map((i) => p(i, 'ad')))
+    const t = performance.now()
+    expect(alike([many], [many])).toEqual([[0]])
+    expect(performance.now() - t).toBeLessThan(3000)
   })
 
   test('ops of an odd shape are no reason to stop', () => {

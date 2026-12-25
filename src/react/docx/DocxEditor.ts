@@ -959,8 +959,11 @@ export class DocxEditor implements RichHost<Paragraph> {
   private remoteLast = 0
   /** paragraph → when it was last changed here */
   private ownAt = new Map<number, number>()
-  /** the changes collaborators made of paragraphs, in order; no `edit`: what it did to those is not known; null: it deleted text the last step here had deleted too (`shared`: one before that); `past`: paragraphs the last step here had taken away from under it */
-  private theirs: { t: number; pids: number[]; edit?: Theirs | null; shared?: boolean; past?: true }[] = []
+  /**
+   * the changes collaborators made of paragraphs, in order; no `edit`: what it did to those is not known; null: nothing.
+   * `shared`: when the steps here were made that deleted some of the text it deleted (undefined: not known which did)
+   */
+  private theirs: { t: number; pids: number[]; edit?: Theirs | null; shared: (number | undefined)[] }[] = []
   /** when `theirs` was last added to, and until when it has not all */
   private told = 0
   private untold = 0
@@ -995,7 +998,7 @@ export class DocxEditor implements RichHost<Paragraph> {
   }
 
   /** what a collaborator's edits replaced (collaboration hook), as changes of the document with all edits made here in it */
-  remoteCuts(edits: { pids: number[]; edit?: Theirs | null; shared?: boolean; past?: true }[]) {
+  remoteCuts(edits: { pids: number[]; edit?: Theirs | null; shared: (number | undefined)[] }[]) {
     const t = ++this.tick
     for (const x of edits) {
       this.theirs.push({ t, ...x })
@@ -1008,6 +1011,15 @@ export class DocxEditor implements RichHost<Paragraph> {
     this.told = t
     if (this.theirs.length > 5000) this.untold = this.theirs.splice(0, 1000)[999].t
     this.forget()
+  }
+
+  /** what they did since `e` was applied; `edit` null: it deleted text `e` had deleted too, so what `e` gives back is not known */
+  private since(e: Entry): { pids: number[]; edit?: Theirs | null }[] {
+    return this.theirs.flatMap(({ t, pids, edit, shared }): { pids: number[]; edit?: Theirs | null }[] => {
+      if (t <= (e.at ?? 0)) return []
+      const both = shared.includes(undefined) || shared.includes(e.made)
+      return both ? [{ pids, edit: null }] : edit === null ? [] : [{ pids, edit }]
+    })
   }
 
   /** a collaborator's edit took away paragraphs (collaboration hook), with the text each held */
@@ -1311,7 +1323,7 @@ export class DocxEditor implements RichHost<Paragraph> {
     const exact = this.rebasedParas(e, pas[0], from, to)
     if (exact) return exact
     // (they deleted some of the same text; or the step puts text back, and where it goes is not told from the text)
-    const theirs = this.theirs.filter((x) => x.t > (e.at ?? 0) && x.pids.includes(from[0].pid!))
+    const theirs = this.since(e).filter((x) => x.pids.includes(from[0].pid!))
     const text = runsText(from[0].runs as RRun[])
     const mine = textDiff(text, runsText(to[0].runs as RRun[]))
     const longer = theirs.map(({ edit: x }) => (x && 'next' in x ? x.next.length - x.before.length : 0))
@@ -1319,9 +1331,8 @@ export class DocxEditor implements RichHost<Paragraph> {
     // (the text is what the step left: whoever typed it, there is one place for it)
     const again = !mine?.del && level(edits) && !!cur && runsText(cur.runs as RRun[]) === text
     const puts = cur?.runs.length && mine?.ins && !again
-    const last = (this.ownAt.get(from[0].pid!) ?? 0) <= (e.at ?? 0)
     const step = puts && (!from[0].pb || e.part) ? { text, at: mine.at, part: e.part ?? 0, now: runsText(cur.runs as RRun[]) } : undefined
-    if (theirs.some((x) => x.edit === null || (x.shared && !last)) || (puts && spread(edits, from[0].pid!, step))) return undefined
+    if (theirs.some((x) => x.edit === null) || (puts && spread(edits, from[0].pid!, step))) return undefined
     // (the step's part after a page break is in this one only when they took out the break, and made none)
     if (!cur || (!cur.pb !== !from[0].pb && !(Math.min(...longer) < 0 && Math.max(...longer) <= 0)) || !this.holds(e, from[0], to[0])) return undefined
     const r = rebaseRuns(cur.runs as RRun[], from[0].runs as RRun[], to[0].runs as RRun[])
@@ -1337,10 +1348,10 @@ export class DocxEditor implements RichHost<Paragraph> {
   private rebasedParas(e: Entry, where: string, from: Paragraph[], to: Paragraph[]): Entry | undefined {
     const since = e.at ?? 0
     if (since < this.untold) return undefined
-    const theirs = this.theirs.filter((x) => x.t > since)
+    const theirs = this.since(e)
     // (changed here too since: theirs are not of what the step left)
     const later = (pids: number[]) => pids.some((pid) => (this.ownAt.get(pid) ?? 0) > since)
-    const hit = (pids: number[]) => theirs.filter((x) => !x.edit && !x.past && x.pids.some((pid) => pids.includes(pid)))
+    const hit = (pids: number[]) => theirs.filter((x) => !x.edit && x.pids.some((pid) => pids.includes(pid)))
     // (what one of theirs did is not known: the step is made if all is as it left it, see `fits`)
     const all = [...from, ...to].map((p) => p.pid!)
     const unknown = later(all) || hit(all).length > 0
