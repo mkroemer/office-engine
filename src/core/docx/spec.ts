@@ -94,3 +94,10 @@ export function tableSpec(t: Table): TableSpec {
     })),
   }
 }
+
+/**
+ * What names a table of the file (`Table.item`) where blocks are named by id (see `BlockPlace`): below the ids of
+ * paragraphs and new tables.
+ */
+export const fileTable = (item: number): number => -1 - item
+export const tableOf = (id: number): number => -1 - id

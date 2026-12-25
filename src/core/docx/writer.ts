@@ -15,11 +15,11 @@ import type { Theme } from '../theme'
 import { DOCX_UNDERSTOOD, kid, parseXml, type XEl } from '../xml'
 import { Numbering } from './numbering'
 import { docxCommentFiles, fixCommentMarks, markEnd, markStart, numbering as commentNumbering, refsIn, writeDocxComments, type DocxCommentFile } from './comments'
-import { PAGE_FIELD, paraSpec, placeOfTable, TRACK_SLOT } from './spec'
+import { fileTable, PAGE_FIELD, paraSpec, placeOfTable, tableId, tableOf, TRACK_SLOT } from './spec'
 import { markerLook, type DocxDocument, type GenRun } from './parser'
 import { fontName, HIGHLIGHT, readPPr, readRPr } from './styles'
 import type {
-  Block, CanonStyle, CellSpec, EditOp, EditResult, ParaDirty, ParaSpec, ParaStyle, Paragraph, RunSet, RunStyle, SpecRun, SrcRef, StyleInfo, StyleLook, StyleSetResult,
+  Block, BlockPlace, CanonStyle, CellSpec, EditOp, EditResult, ParaDirty, ParaSpec, ParaStyle, Paragraph, RunSet, RunStyle, SpecRun, SrcRef, StyleInfo, StyleLook, StyleSetResult,
   TableOp, TableSpec, PageSet, PageSetResult, PageSetup, HFKind, HFLine, HFSet, HFSetResult, TrackMark,
 } from './types'
 import { RUN_OBJECTS, RUN_TEXT } from './types'
@@ -1129,27 +1129,222 @@ export async function convertParas(doc: DocxDocument, specs: ParaSpec[], bare = 
 
 // ---------------------------------------------------------------- edit operations
 
-function groupFor(doc: DocxDocument, key: string): number[] {
-  let g = doc.groups.get(key)
+/** a place for blocks: a paragraph of the file, or (`ord` -1, -2…) the first, second… table of body item `item` (see `DocxDocument.groups`) */
+interface Place {
+  item: number
+  ord: number
+}
+
+const keyOf = (p: Place) => `${p.item}:${p.ord}`
+/** what the file has at a place */
+const ownAt = (doc: DocxDocument, p: Place): number | undefined => (p.ord < 0 ? fileTable(tableId(p.item, -1 - p.ord)) : doc.ordPid.get(keyOf(p)))
+
+function groupFor(doc: DocxDocument, p: Place): number[] {
+  let g = doc.groups.get(keyOf(p))
   if (!g) {
-    const p = doc.ordPid.get(key)
-    g = p !== undefined ? [p] : []
-    doc.groups.set(key, g)
+    const own = ownAt(doc, p)
+    g = own !== undefined ? [own] : []
+    doc.groups.set(keyOf(p), g)
   }
   return g
 }
 
-/** the group that holds block `id`: a paragraph, or a table new to the file (that of its own place, for a paragraph of the file no edit reached) */
-function groupOf(doc: DocxDocument, id: number): number[] | undefined {
-  for (const g of doc.groups.values()) if (g.includes(id)) return g
-  const inf = doc.info.get(id)
-  return inf ? groupFor(doc, `${inf.item}:${inf.ord}`) : undefined
+/** the places of body item `item`, in order */
+function placesIn(doc: DocxDocument, item: number): Place[] {
+  const out: Place[] = []
+  const pids = doc.itemParas.get(item) ?? []
+  let ord = 0
+  const paras = (to: number) => {
+    for (; ord < to; ord++) if (pids[ord] !== undefined && !doc.origLoc.get(pids[ord])!.inner) out.push({ item, ord })
+  }
+  doc.tables.get(item)?.forEach((t, nth) => {
+    paras(t.from)
+    out.push({ item, ord: -1 - nth })
+    ord = t.to
+  })
+  paras(pids.length)
+  return out
+}
+
+/** where the file has the table that `id` names (`Table.item`); undefined when it has no such table */
+function homeOf(doc: DocxDocument, id: number): Place | undefined {
+  const { item, nth } = placeOfTable(id)
+  return doc.tables.get(item)?.[nth] && { item, ord: -1 - nth }
+}
+
+/** where block `id` stands (see `BlockPlace`), or for a paragraph that is gone, stood; undefined for a table that is not in the document */
+function placeOf(doc: DocxDocument, id: number): Place | undefined {
+  for (const [key, g] of doc.groups)
+    if (g.includes(id)) {
+      const [item, ord] = key.split(':').map(Number)
+      return { item, ord }
+    }
+  // (no edit reached its place yet)
+  if (id >= 0) return doc.info.get(id)
+  const own = homeOf(doc, tableOf(id))
+  return own && !doc.groups.has(keyOf(own)) ? own : undefined
+}
+
+/**
+ * Puts blocks next to the first block `op` names that has a place (see `BlockPlace`); tells where, undefined when none has.
+ * `own`: where the file has the table that comes back, which goes there when neither block next to it has a place,
+ * unless `near` stands in an item after that.
+ */
+function putBy(doc: DocxDocument, ids: number[], op: BlockPlace, own?: Place): Place | undefined {
+  for (const [by, after] of [['anchor', 1], ['before', 0], ['near', 1]] as const) {
+    const ref = op[by]
+    const at = ref !== undefined ? placeOf(doc, ref) : undefined
+    if (!at) continue
+    if (own && by === 'near' && at.item <= own.item) break
+    const g = groupFor(doc, at)
+    const i = g.indexOf(ref as number)
+    g.splice(i < 0 ? (after ? 0 : g.length) : i + after, 0, ...ids)
+    return { item: at.item, ord: at.ord }
+  }
+  if (own) groupFor(doc, own).unshift(...ids)
+  return own
+}
+
+/** the longest part of `xs` that never falls, as a set of its indexes */
+function rising(xs: number[]): Set<number> {
+  const ends: number[] = []
+  const prev: number[] = []
+  xs.forEach((x, i) => {
+    let a = 0
+    let b = ends.length
+    while (a < b) {
+      const m = (a + b) >> 1
+      if (xs[ends[m]] <= x) a = m + 1
+      else b = m
+    }
+    prev[i] = a ? ends[a - 1] : -1
+    ends[a] = i
+  })
+  const out = new Set<number>()
+  for (let i = ends.length ? ends[ends.length - 1] : -1; i >= 0; i = prev[i]) out.add(i)
+  return out
+}
+
+/**
+ * The paragraph groups as a save writes them, worked out from the order the blocks stand in, which is all the groups
+ * edits leave say: two paragraphs joined, and split again by undo, are both at the first one's place, and a bookmark
+ * between them (or the edge of a content control), which the editor does not show, would come after both; where an edit
+ * put a block differs from one copy of a shared document to another, too.
+ *
+ * A block of the file is where the file has it, as far as the order allows, and one new to the file where the paragraph
+ * is (or was) that it was made from, if that is between the blocks of the file around it. Any other is at the place of
+ * the block before it, but in front of the next one after a table of the file or a paragraph that ends a section: what
+ * ends there, a bookmark or a content control, ends before it.
+ *
+ * `ranges`: the body items looked at. All of them give the same (see `unsettled`), which the test compares.
+ */
+export function settled(doc: DocxDocument, ranges = unsettled(doc)): Map<string, number[]> {
+  const out = new Map(doc.groups)
+  for (const [from, to] of ranges) settleRange(doc, from, to, out)
+  return out
+}
+
+/**
+ * The ranges of body items `settled` has something to work out in, in order (a save after one edit in a long document
+ * looks at the few blocks around it). A block no edit moved, with none that belongs on its other side, parts what is
+ * before it from what is after: every range begins and ends with such a block's item, or with the body.
+ */
+function unsettled(doc: DocxDocument): [number, number][] {
+  const out: [number, number][] = []
+  /** from the item a block stands in now to the one the file has it in */
+  const moved: [number, number][] = []
+  const emptied = new Set<string>()
+  for (const [key, g] of doc.groups) {
+    const item = parseInt(key)
+    if (!g.length) emptied.add(key)
+    else if (g.length > 1 || g[0] !== ownAt(doc, { item, ord: Number(key.slice(key.indexOf(':') + 1)) })) {
+      const range: [number, number] = [item, item]
+      for (const id of g) {
+        const home = id < 0 ? placeOfTable(tableOf(id)).item : (doc.origLoc.get(id)?.item ?? item)
+        range[0] = Math.min(range[0], home)
+        range[1] = Math.max(range[1], home)
+      }
+      moved.push(range)
+    }
+  }
+  moved.sort((a, b) => a[0] - b[0])
+  /** whether an item none moved in or out of has a block that is where the file has it */
+  const holds = (item: number) => placesIn(doc, item).some((p) => !emptied.has(keyOf(p)))
+  for (let i = 0; i < moved.length; i++) {
+    let [from, to] = moved[i]
+    while (from > 0 && !holds(--from));
+    for (let ended = false; ; ) {
+      if (moved[i + 1]?.[0] <= to) {
+        to = Math.max(to, moved[++i][1])
+        ended = false
+      } else if (ended || to >= doc.items.length - 1) break
+      else ended = holds(++to)
+    }
+    const last = out[out.length - 1]
+    if (last && from <= last[1]) last[1] = to
+    else out.push([from, to])
+  }
+  return out
+}
+
+/** `settled`, for the body items `from` to `to`: puts the groups of their places in `out` */
+function settleRange(doc: DocxDocument, from: number, to: number, out: Map<string, number[]>) {
+  const places: string[] = []
+  const blocks: number[] = []
+  /** the file's block → its place, by number */
+  const homes = new Map<number, number>()
+  for (let item = from; item <= to; item++)
+    for (const p of placesIn(doc, item)) {
+      const own = ownAt(doc, p)!
+      homes.set(own, places.length)
+      places.push(keyOf(p))
+      for (const id of doc.groups.get(keyOf(p)) ?? [own]) blocks.push(id)
+    }
+  const next = places.map((): number[] => [])
+  /** whether something may end with block `id` that what is new after it is not in */
+  const ends = (id: number) => id < 0 || /<(?:[\w.-]+:)?sectPr\b/.test(doc.genXml.get(id) ?? (origPara(doc, id) ? serialize(origPara(doc, id)!) : ''))
+  const madeAt = (id: number) => homes.get(doc.madeFrom.get(doc.newTables.get(id)?.[0] ?? id) ?? id)
+  /** block → its place: the file's blocks that stay where they are, then what was made from a paragraph whose place is between those */
+  const home = new Map<number, number>()
+  const settle = (ids: number[], of: (id: number) => number | undefined, from: number, to: number) => {
+    const known = ids.filter((id) => of(id)! >= from && of(id)! < to)
+    const stay = rising(known.map((id) => of(id)!))
+    known.forEach((id, i) => stay.has(i) && home.set(id, of(id)!))
+  }
+  settle(blocks, (id) => homes.get(id), 0, places.length)
+  let run: number[] = []
+  let at = 0
+  for (const id of [...blocks, undefined]) {
+    const own = id === undefined ? places.length : home.get(id)
+    if (own === undefined) run.push(id!)
+    else {
+      settle(run, madeAt, at, own)
+      run = []
+      at = own
+    }
+  }
+  /** the place of the first block from the `i`th on that has one */
+  const ahead: (number | undefined)[] = []
+  for (let i = blocks.length - 1; i >= 0; i--) ahead[i] = home.get(blocks[i]) ?? ahead[i + 1]
+  at = 0
+  /** whether what is new goes on to the next block that has a place: at the start, and after a block that `ends` something, all its parts */
+  let over = true
+  blocks.forEach((id, i) => {
+    const to = home.get(id) ?? (over ? ahead[i] : undefined) ?? at
+    const then = blocks[i + 1]
+    // (not looked at when a block of the file follows, as nearly everywhere)
+    over = !(homes.has(then) && home.has(then)) && (ends(id) || (over && to === at && !homes.has(id)))
+    next[(at = to)].push(id)
+  })
+  places.forEach((key, i) => {
+    if (out.has(key) || next[i].length !== 1 || homes.get(next[i][0]) !== i) out.set(key, next[i])
+  })
 }
 
 function detach(doc: DocxDocument, pid: number) {
   const inf = doc.info.get(pid)
   if (!inf) return
-  const g = groupFor(doc, `${inf.item}:${inf.ord}`)
+  const g = groupFor(doc, inf)
   const i = g.indexOf(pid)
   if (i >= 0) g.splice(i, 1)
 }
@@ -1162,13 +1357,17 @@ export async function applyEdit(doc: DocxDocument, op: EditOp): Promise<EditResu
   // list numbering only needs recomputing when list paragraphs or paragraph properties are involved
   const involved = [op.anchor, ...op.list.map((x) => x.pid), ...(op.remove ?? [])]
   const listy = op.list.some((x) => x.pd) || involved.some((pid) => doc.info.get(pid)?.num)
-  const item = anchor.item
-  const ord = anchor.ord
   const listPids = op.list.map((s) => s.pid)
-  for (const pid of [...listPids, ...(op.remove ?? [])]) if (pid !== op.anchor) detach(doc, pid)
-  const group = groupFor(doc, `${item}:${ord}`)
+  for (const pid of [...listPids, ...(op.remove ?? [])]) if (pid !== op.anchor || op.beside) detach(doc, pid)
+  let at: Place = anchor
+  const group = op.beside ? [] : groupFor(doc, at)
   const idx = group.indexOf(op.anchor)
-  if (idx >= 0) {
+  if (op.beside) {
+    const put = putBy(doc, listPids, op.beside)
+    // (no block next to them has a place: where the file had them)
+    if (put) at = put
+    else groupFor(doc, at).unshift(...listPids)
+  } else if (idx >= 0) {
     // nothing takes its place: remember where it stood
     if (!listPids.length) doc.gone.set(op.anchor, group[idx - 1])
     group.splice(idx, 1, ...listPids)
@@ -1180,8 +1379,9 @@ export async function applyEdit(doc: DocxDocument, op: EditOp): Promise<EditResu
     doc.gone.delete(op.anchor)
     group.splice(after === undefined ? 0 : group.indexOf(after) + 1, 0, ...listPids)
   }
-  for (const pid of [op.anchor, ...(op.remove ?? [])]) if (!listPids.includes(pid)) doc.genXml.delete(pid)
+  for (const pid of [...(op.beside ? [] : [op.anchor]), ...(op.remove ?? [])]) if (!listPids.includes(pid)) doc.genXml.delete(pid)
 
+  const { item, ord } = at
   const blocks: Record<number, Block[]> = {}
   for (const spec of op.list) {
     const tplInfo = doc.info.get(spec.from) ?? anchor
@@ -1190,6 +1390,7 @@ export async function applyEdit(doc: DocxDocument, op: EditOp): Promise<EditResu
     keepPara(doc, spec.pid, x)
     const { blocks: bl, rec } = doc.reconvert(spec.pid, x.xml, x.map, tplInfo.layer, prev?.marker, x.file)
     doc.info.set(spec.pid, { ...rec, item, ord, marker: prev?.marker, lst: prev?.lst })
+    if (!doc.origLoc.has(spec.pid)) doc.madeFrom.set(spec.pid, spec.from)
     if (op.want) blocks[spec.pid] = bl
   }
   return editResult(doc, blocks, listy || op.list.some((x) => doc.info.get(x.pid)?.num))
@@ -1551,6 +1752,13 @@ export async function applyTable(doc: DocxDocument, op: TableOp): Promise<EditRe
   const was = (op.item !== undefined ? (doc.itemTables.get(op.item) ?? doc.itemParas.get(placeOfTable(op.item).item)) : doc.newTables.get(op.tid)) ?? []
   const listy = paras.some((p) => p.spec.pd) || was.some((pid) => doc.info.get(pid)?.num)
   if (op.item !== undefined) {
+    const id = fileTable(op.item)
+    const own = homeOf(doc, op.item)
+    const at = own && placeOf(doc, id)
+    if (at && !op.spec) {
+      const g = groupFor(doc, at)
+      g.splice(g.indexOf(id), 1)
+    } else if (own && !at && op.spec) putBy(doc, [id], op, own)
     doc.itemXml.set(op.item, xml)
     doc.itemTables.set(op.item, pids)
   } else {
@@ -1562,17 +1770,10 @@ export async function applyTable(doc: DocxDocument, op: TableOp): Promise<EditRe
       doc.genXml.delete(op.tid)
       doc.newTables.delete(op.tid)
     } else {
-      if (!key) {
-        // next to the block it follows (or comes before): a table new to the file has its place in a paragraph group,
-        // as a paragraph does, so one that follows another goes after it, not after the paragraph before them both
-        // (the one before first; the one after when the worker has no place for that one)
-        const after = op.anchor !== undefined ? groupOf(doc, op.anchor) : undefined
-        const ref = after ? op.anchor! : op.before
-        const g = after ?? (ref !== undefined ? groupOf(doc, ref) : undefined)
-        if (!g || ref === undefined) throw new Error('Table anchor paragraph not found')
-        const i = g.indexOf(ref)
-        g.splice(i < 0 ? (after ? 0 : g.length) : after ? i + 1 : i, 0, op.tid)
-      }
+      // next to the block it follows (or comes before): a table new to the file has its place in a paragraph group, as a
+      // paragraph does, so one that follows another goes after it, not after the paragraph before them both (the one
+      // before first; the one after when the worker has no place for that one)
+      if (!key && !putBy(doc, [op.tid], op)) throw new Error('Table anchor paragraph not found')
       doc.genXml.set(op.tid, xml)
       doc.newTables.set(op.tid, pids)
     }
@@ -1580,6 +1781,7 @@ export async function applyTable(doc: DocxDocument, op: TableOp): Promise<EditRe
   const want = new Set(op.want)
   const blocks: Record<number, Block[]> = {}
   for (const { spec, xml, map, file } of paras) {
+    if (!doc.origLoc.has(spec.pid)) doc.madeFrom.set(spec.pid, spec.from)
     const prev = doc.info.get(spec.pid)
     const tpl = doc.info.get(spec.from) ?? prev
     if (!tpl || (prev?.xml === xml && !want.has(spec.pid))) continue
@@ -1833,6 +2035,13 @@ async function bodyXml(doc: DocxDocument): Promise<string | undefined> {
   if (!doc.groups.size && !doc.itemXml.size) return undefined
   const regen = await remarked(doc, bodyOrder(doc))
   const written = async (pid: number): Promise<string> => {
+    // (a table of the file, next to the block it stands by now)
+    if (pid < 0) {
+      const { item, nth } = placeOfTable(tableOf(pid))
+      if (doc.tableItems.has(item)) return (await itemXml(item)).trimEnd()
+      const xml = doc.itemXml.get(tableOf(pid))
+      return xml !== undefined ? fill(xml) : itemXml(item, nth)
+    }
     const xml = doc.genXml.get(pid)
     // (a new table: the paragraphs of its cells go in their places)
     if (xml !== undefined) return fill(xml)
@@ -1848,41 +2057,68 @@ async function bodyXml(doc: DocxDocument): Promise<string | undefined> {
     return parts.join('')
   }
   const touched = new Set<number>()
-  for (const key of doc.groups.keys()) touched.add(Number(key.split(':')[0]))
+  const groups = settled(doc)
+  /** the items that are a table, where something else than that table stands */
+  const placed = new Set<number>()
+  for (const key of groups.keys()) {
+    const item = parseInt(key)
+    ;(key.endsWith(':-1') && doc.tableItems.has(item) ? placed : touched).add(item)
+  }
+  for (const id of doc.itemXml.keys()) touched.add(placeOfTable(id).item)
   for (const pid of regen) {
     const at = doc.origLoc.get(pid)
     if (at) touched.add(at.item)
   }
-  const out: string[] = [doc.prefix]
-  for (let i = 0; i < doc.items.length; i++) {
+  /** body item `i` with its paragraphs and tables as they are now; `only`: just that one of its tables, as the file has it but for its paragraphs (it stands elsewhere) */
+  const itemXml = async (i: number, only?: number): Promise<string> => {
+    if (only === undefined && !touched.has(i)) return doc.items[i]
+    const nodes = parseRaw(doc.items[i])
     const tables = doc.tables.get(i) ?? []
-    const regenerated = tables.filter((t) => doc.itemXml.has(t.id))
-    if (!regenerated.length && !touched.has(i)) {
-      out.push(doc.items[i])
-      continue
-    }
-    let nodes = parseRaw(doc.items[i])
-    const locs = regenerated.length ? rawTables(nodes) : []
+    const locs = tables.length ? rawTables(nodes) : []
+    // (the paragraphs of a regenerated table are written with it)
+    const skipped = only === undefined ? tables.filter((t) => doc.itemXml.has(t.id)) : [{ from: 0, to: tables[only].from }, { from: tables[only].to, to: Infinity }]
     const paras = collectParasRaw(nodes)
     let next = 0
     for (let o = 0; o < paras.length; o++) {
-      // (the paragraphs of a regenerated table are written with it)
-      while (next < regenerated.length && o >= regenerated[next].to) next++
-      if (next < regenerated.length && o >= regenerated[next].from) continue
+      while (next < skipped.length && o >= skipped[next].to) next++
+      if (next < skipped.length && o >= skipped[next].from) continue
       const own = doc.ordPid.get(`${i}:${o}`)
-      const g = doc.groups.get(`${i}:${o}`) ?? (own !== undefined && regen.has(own) ? [own] : undefined)
+      const g = groups.get(`${i}:${o}`) ?? (own !== undefined && regen.has(own) ? [own] : undefined)
       if (!g) continue
       const loc = paras[o]
       const xml: string[] = []
       for (const pid of g) xml.push(await written(pid))
       loc.list[loc.index] = xml.join('')
     }
-    if (regenerated.length) {
-      const xml: (string | undefined)[] = []
-      for (const t of tables) xml.push(doc.itemXml.has(t.id) ? await fill(doc.itemXml.get(t.id)!) : undefined)
-      nodes = putTables(nodes, locs, xml)
+    if (only !== undefined) {
+      const { node } = locs[only]
+      const parents = parentsOf(nodes)
+      for (let p = parents.get(node); p; p = parents.get(p)) takenOut(node, p)
+      return serialize(node)
     }
-    out.push(serialize(nodes))
+    const xml: (string | undefined)[] = []
+    for (const [nth, t] of tables.entries()) {
+      const id = fileTable(t.id)
+      // (what is put next to a table that is the whole item goes next to the item, see below)
+      const g = (doc.tableItems.has(i) ? undefined : groups.get(`${i}:${-1 - nth}`)) ?? [id]
+      const parts: string[] = []
+      for (const x of g) parts.push(x !== id ? await written(x) : doc.itemXml.has(t.id) ? await fill(doc.itemXml.get(t.id)!) : serialize(locs[nth].node))
+      xml.push(g.length === 1 && g[0] === id && !doc.itemXml.has(t.id) ? undefined : parts.join(''))
+    }
+    return serialize(tables.length ? putTables(nodes, locs, xml) : nodes)
+  }
+  const out: string[] = [doc.prefix]
+  for (let i = 0; i < doc.items.length; i++) {
+    const g = placed.has(i) ? groups.get(`${i}:-1`) : undefined
+    if (!g) {
+      // (nearly every item of a long document: not waited for)
+      out.push(touched.has(i) ? await itemXml(i) : doc.items[i])
+      continue
+    }
+    // the place of a table that is the whole item: that item, and what was put next to it (of a deleted one, the marks beside it stay)
+    if (doc.itemXml.get(i) === '') out.push((await itemXml(i)).trimEnd())
+    for (const id of g) out.push(await written(id))
+    out.push(/\s*$/.exec(doc.items[i])?.[0] ?? '')
   }
   out.push(doc.suffix)
   return numberDrawings(numberChanges(out.join(''), doc.nextTrackId), drawingBase(doc))
