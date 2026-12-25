@@ -8,7 +8,7 @@
  * is there (with its id, its style) as long as its start is, and holds the text from there to the next start.
  */
 import type { Inline, Paragraph } from '../../core/docx/types'
-import { normalize, plen, runsText, sliceRuns, textDiff, type RRun } from '../edit/rich'
+import { normalize, placeAfter, plen, runsText, sliceRuns, textDiff, type RRun } from '../edit/rich'
 
 /** what a change replaced: `del` characters at `at` of the paragraphs as one text, by `ins` others */
 export type Cut = [at: number, del: number, ins: number]
@@ -274,12 +274,34 @@ export function wrote(theirs: Theirs[]): boolean {
   return lasting(theirs).some((op) => 'pid' in op || op.cuts.some(([, del]) => del) || texted(op).includes(true))
 }
 
-/** whether they joined the paragraph `pid` to another, or put text into both, or into a part after a page break they made of it, at once (not when all of that was after place `at` of it) */
-export function spread(theirs: Theirs[], pid: number, at?: number): boolean {
+/** where a step puts text in: at `at` of `text`, the part `part` of its paragraph, which is `now` by now */
+interface PutsIn {
+  text: string
+  at: number
+  part: number
+  now: string
+}
+
+/**
+ * Whether `op`, which starts with that paragraph, leaves the place where `rebaseRuns` finds it: `op` took out what was
+ * around it, or is all after it, what was before it being there still. (What `op` put in right there is after it only if
+ * the place is as far on as it was; paragraphs an undo put back there may belong on either side.)
+ */
+function clear(op: ParaEdit, { text, at, part, now }: PutsIn): boolean {
+  if (!op.cuts.length || op.before[part] !== op.before[0]) return false
+  const place = (t: string, n = 0) => placeAfter(text, t, at - n, n) ?? NaN
+  const [x, del, ins] = op.cuts[0]
+  const p = startsOf(op.base)[part] + place(op.base[part])
+  if (!ins && x <= p && x + del >= p && now.length - place(now) === placeOf(op.before, op.base, x + del)[1]) return true
+  const starts = startsOf(op.next.map(textOf))
+  const old = op.next.some((q, j) => starts[j] > x && starts[j] <= x + ins && (q.pb || (q.from ?? q.pid) === q.pid))
+  return place(now, Math.min(1, at)) >= 0 && x >= p + (place(now) === at && !old ? 0 : 1)
+}
+
+/** whether they joined the paragraph `pid` to another, or put text into both, or into a part after a page break they made of it, at once (not when `step` is clear of that) */
+export function spread(theirs: Theirs[], pid: number, step?: PutsIn): boolean {
   return lasting(theirs).some((op) => {
-    if ('pid' in op) return false
-    const [x, , ins] = op.cuts[0] ?? [-1, 0, 0]
-    if (at !== undefined && op.before[0] === pid && (x > at || (x === at && !ins))) return false
+    if ('pid' in op || (step && op.before[0] === pid && clear(op, step))) return false
     const pids = [...op.before, ...op.next.map((p) => p.pid)]
     const [had, has] = [op.before.length, op.next.length]
     return pids.includes(pid) && (pids.some((p) => p !== pid) ? has < had || texted(op, true).includes(true) : has > had && texted(op).includes(true))

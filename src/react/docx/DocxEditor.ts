@@ -1320,7 +1320,8 @@ export class DocxEditor implements RichHost<Paragraph> {
     const again = !mine?.del && level(edits) && !!cur && runsText(cur.runs as RRun[]) === text
     const puts = cur?.runs.length && mine?.ins && !again
     const last = (this.ownAt.get(from[0].pid!) ?? 0) <= (e.at ?? 0)
-    if (theirs.some((x) => x.edit === null || (x.shared && !last)) || (puts && spread(edits, from[0].pid!, from[0].pb || !text ? undefined : mine!.at))) return undefined
+    const step = puts && (!from[0].pb || e.part) ? { text, at: mine.at, part: e.part ?? 0, now: runsText(cur.runs as RRun[]) } : undefined
+    if (theirs.some((x) => x.edit === null || (x.shared && !last)) || (puts && spread(edits, from[0].pid!, step))) return undefined
     // (the step's part after a page break is in this one only when they took out the break, and made none)
     if (!cur || (!cur.pb !== !from[0].pb && !(Math.min(...longer) < 0 && Math.max(...longer) <= 0)) || !this.holds(e, from[0], to[0])) return undefined
     const r = rebaseRuns(cur.runs as RRun[], from[0].runs as RRun[], to[0].runs as RRun[])

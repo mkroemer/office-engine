@@ -449,6 +449,8 @@ describe('collab docx: an undo that takes nothing of the other person along, or 
       [body('ab', 'cd'), [[0, paste(0, 2, 'X')], [0, type(0, 0, 'T')], [0, undo], [0, undo], [1, del(0, 1, 1, 2)], [0, redo], [0, redo]], ['TaX']],
       [para('ab') + CUT('c', 'd'), [[0, del(0, 1, 0, 2)], [1, del(0, 1, 1, 1)], [0, type(1, 1, 'T')], [0, undo], [0, undo]], ['ab', '^d']],
       [body('ab', 'cd'), [[0, enter(0, 1)], [0, type(1, 0, 'T')], [0, undo], [1, enter(1, 1)], [0, undo]], ['ab', '', 'cd']],
+      // (they took out what was around the place of the redone T)
+      [body('abcd', 'ef'), [[0, paste(0, 3, 'X')], [0, type(0, 5, 'T')], [0, undo], [1, del(0, 4, 1, 2)], [0, undo], [0, redo], [0, redo]], ['abcXT']],
     ] as [string, [number, Step][], string[]][])
       await room(doc, 2, async (cs, hub, src) => {
         for (const [who, step] of steps) {
@@ -457,6 +459,37 @@ describe('collab docx: an undo that takes nothing of the other person along, or 
         }
         await same(cs, want, hub, src)
       })
+  })
+
+  test('a step in the part after a page break is taken back and made again when the others changed only what is after it', async () => {
+    const doc = CUT('ab', 'cde') + para('fg')
+    const cellOf = (blocks: Block[]) => (blocks[0] as Table).rows[0].cells[0].blocks as Block[]
+    for (const cell of [false, true]) {
+      const to = (p: number, o: number, q = o): Sel => (cell ? { a: { pa: `0.0.0.${p}`, o }, f: { pa: `0.0.0.${p}`, o: q } } : at(p, o, p, q))
+      const put = (p: number, o: number, ...ls: string[]): Step => (c) => opInsertRuns(c.ed, to(p, o), ls.map(line))
+      const typed = (p: number, o: number, t: string): Step => (c) => opInsert(c.ed, to(p, o), t)
+      const gone: Step = (c) => opDelete(c.ed, to(1, 0, 1))
+      const [undo, redo]: Step[] = [(c) => c.ed.undo(), (c) => c.ed.redo()]
+      for (const [steps, want] of [
+        [[[0, gone], [0, typed(1, 0, 'T')], [0, undo], [1, put(1, 1, 'M', 'N')], [0, undo]], ['ab', '^cdM', 'Ne', 'fg']],
+        [[[0, typed(0, 1, 'X')], [0, typed(1, 0, 'T')], [0, undo], [1, put(1, 1, 'M', 'N')], [0, undo], [0, redo], [0, redo]], ['aXb', '^TcM', 'Nde', 'fg']],
+        // (right at the place of the step)
+        [[[0, gone], [1, put(1, 0, 'M', 'N')], [0, undo]], ['ab', '^cM', 'Nde', 'fg']],
+      ] as [[number, Step][], string[]][])
+        await room(cell ? table([['#']]).replace(para('#'), doc) + para('End') : doc, 2, async (cs, hub, src) => {
+          for (const [who, step] of steps) {
+            step(cs[who])
+            await settle(cs)
+          }
+          if (!cell) return same(cs, want, hub, src)
+          for (const c of cs) {
+            expect(said(cellOf(c.st.blocks))).toEqual(want)
+            const again = await load(await c.client.call('save'))
+            expect(said(cellOf(again.st.blocks))).toEqual(want)
+            again.client.destroy()
+          }
+        })
+    }
   })
 
   test('text the other took out and typed anew is theirs: the step is left out, unless they undid it', async () => {
