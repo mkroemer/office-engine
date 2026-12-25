@@ -583,7 +583,11 @@ async function applyParaDirty(doc: DocxDocument, pPr: RNode, pd: ParaDirty, W: s
   if (pd.style !== undefined) put('pStyle', pd.style && pd.style !== doc.styles.defaultPara ? el(W + 'pStyle', { [val]: pd.style }) : undefined)
   if (pd.align !== undefined) put('jc', pd.align ? jcEl(W, pd.align) : undefined)
   putSpacing(pPr, W, pd)
-  if (pd.pageBreak !== undefined) put('pageBreakBefore', pd.pageBreak ? el(W + 'pageBreakBefore') : undefined)
+  if (pd.pageBreak !== undefined) {
+    // (turned off in so many words only where the style would turn it on)
+    const off = pd.pageBreak === false && doc.styles.para(readStyle(pPr)).ps.pageBreakBefore
+    put('pageBreakBefore', pd.pageBreak ? el(W + 'pageBreakBefore') : off ? el(W + 'pageBreakBefore', { [val]: '0' }) : undefined)
+  }
   if (pd.indL !== undefined) {
     const ind = clone(kidOf(pPr, 'ind') ?? el(W + 'ind'))
     setAttr(ind, W + 'start', undefined)
