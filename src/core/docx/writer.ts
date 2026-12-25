@@ -1949,6 +1949,16 @@ export async function docxDigest(doc: DocxDocument): Promise<string> {
   return hexOf(hash128(list.join('\n')), 32)
 }
 
+/** paragraph of the file → the ids of what stands in its place (see `DocxDocument.groups`), for those that are not there alone */
+export function docxPlaces(doc: DocxDocument): Record<number, number[]> {
+  const out: Record<number, number[]> = {}
+  for (const [key, g] of doc.groups) {
+    const own = doc.ordPid.get(key)
+    if (own !== undefined && (g.length !== 1 || g[0] !== own)) out[own] = g.slice()
+  }
+  return out
+}
+
 export async function saveDocx(doc: DocxDocument): Promise<Blob> {
   return (await savedPackage(doc)).save(DOCX_MIME)
 }
