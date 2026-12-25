@@ -74,7 +74,7 @@ async function same(cs: Copy[], want: string[], hub: CollabHub, src: Blob) {
   }
   expect(new Set(cs.map((c) => JSON.stringify(pids(c)))).size).toBe(1)
   const taken = await DocumentClient.open(src, { worker: false })
-  const snap = await compact(taken, { batches: hub.rooms.get('d')!.log })
+  const snap = await compact(taken, { batches: hub.rooms.get('d')!.log, fresh: () => DocumentClient.open(src, { worker: false }) })
   const late = await DocumentClient.open(src, { worker: false })
   await compact(late, { from: decode<Snapshot>(encode(snap)), batches: [] })
   for (const c of [taken, late]) {
@@ -225,7 +225,7 @@ describe('collab docx: undo and redo after two changed the same paragraphs', () 
   // (a step whose paragraph is in another by now is left out)
   const cases: Undone[] = [
     ['two joins', FOUR, back(1), back(2), ['AlphaBetaGamma', 'End'], ['Alpha', 'BetaGamma', 'End'], ['AlphaBetaGamma', 'End']],
-    ['a split and a join', FOUR, enter(0, 2), back(1), ['Al', 'phaBeta', 'Gamma', 'End'], ['AlphaBeta', 'Gamma', 'End'], ['Al', 'phaBeta', 'Gamma', 'End']],
+    ['a split and a join', FOUR, enter(0, 2), back(1), ['Al', 'phaBeta', 'Gamma', 'End'], ['AlphaBeta', 'Gamma', 'End'], ['Al', 'pha', 'Beta', 'Gamma', 'End']],
     ['a split of the paragraph joined', FOUR, enter(1, 2), back(1), ['AlphaBe', 'ta', 'Gamma', 'End'], ['AlphaBe', 'ta', 'Gamma', 'End'], ['Alpha', 'Be', 'ta', 'Gamma', 'End']],
     ['two splits', FOUR, enter(1, 1), enter(1, 3), ['Alpha', 'B', 'et', 'a', 'Gamma', 'End'], ['Alpha', 'Bet', 'a', 'Gamma', 'End'], ['Alpha', 'B', 'et', 'a', 'Gamma', 'End']],
     ['lines pasted in the paragraph joined', FOUR, paste(1, 2, 'one', 'two'), back(1), ['AlphaBeone', 'twota', 'Gamma', 'End'], ['AlphaBeone', 'twota', 'Gamma', 'End'], ['Alpha', 'Beone', 'twota', 'Gamma', 'End']],
@@ -278,6 +278,240 @@ describe('collab docx: undo and redo after two changed the same paragraphs', () 
   })
 })
 
+describe('collab docx: an undo that takes nothing of the other person along, or is left out', () => {
+  const orders = [[0, 1], [1, 0]]
+  const lists = (c: Copy) => c.st.blocks.map((b) => (b as Paragraph).lst ?? '-').join(' ')
+  const tabs = (xml: string) => [...xml.matchAll(/<w:p[ >].*?<\/w:p>|<w:p\/>/gs)].map(([p]) => ({ text: [...p.matchAll(/<w:t[ >][^<]*?>?([^<>]*)<\/w:t>/g)].map((m) => m[1]).join(''), sect: p.includes('<w:sectPr'), marks: [...p.matchAll(/bookmarkStart[^>]*w:name="(\w+)"/g)].map((m) => m[1]) }))
+  const file = async (c: Copy) => tabs(await xmlOf(await c.client.call('save')))
+
+  test('two deletions that overlap: no text of the two mixed', async () => {
+    for (const first of orders)
+      for (const who of [0, 1])
+        await room(FOUR, 2, async (cs, hub, src) => {
+          await race(cs, first, [del(0, 1, 1, 3), del(1, 1, 2, 2)])
+          await same(cs, ['Amma', 'End'], hub, src)
+          cs[who].ed.undo()
+          await settle(cs)
+          await same(cs, ['Amma', 'End'], hub, src)
+        })
+  })
+
+  test('a list the other made of the paragraphs since stays', async () => {
+    for (const [step, twice] of [[enter(0, 2), true], [back(1), false]] as const)
+      for (const typed of [true, false])
+        await room(FOUR, 2, async (cs, hub, src) => {
+          step(cs[0])
+          await settle(cs)
+          list(0, twice ? 1 : 0)(cs[1])
+          if (typed) type(0, 1, 'X')(cs[1])
+          await settle(cs)
+          const was = [said(cs[0].st.blocks), lists(cs[0])] as const
+          expect(was[1]).toContain('bullet')
+          cs[0].ed.undo()
+          await settle(cs)
+          await same(cs, was[0], hub, src)
+          expect(lists(cs[0])).toBe(was[1])
+        })
+  })
+
+  // the paragraph that ends a section: it has the break in the file, once, after what the editor shows before it
+  const SECT = para('Alpha', '<w:sectPr><w:type w:val="continuous"/><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>') + para('End')
+  const breaks = async (cs: Copy[]) => {
+    const texts = said(cs[0].st.blocks)
+    const [x, y] = await Promise.all(cs.map(file))
+    expect(x).toEqual(y)
+    expect(x.flatMap((p) => [p.text, ...(p.sect ? ['[sect]'] : [])])).toEqual(texts)
+    expect(texts.filter((t) => t === '[sect]').length).toBe(1)
+    expect(texts.join('')).toBe('Alpha[sect]End')
+  }
+  test('a section break is in the file once, where the editor shows it', async () => {
+    for (const first of orders)
+      for (const who of [0, 1]) {
+        await room(SECT, 2, async (cs, hub, src) => {
+          enter(0, 2)(cs[0])
+          await settle(cs)
+          enter(1, 2)(cs[1])
+          await settle(cs)
+          for (const k of ['undo', 'redo'] as const) {
+            cs[who].ed[k]()
+            await settle(cs)
+            await breaks(cs)
+            await same(cs, said(cs[0].st.blocks), hub, src)
+          }
+        })
+        await room(SECT, 2, async (cs, hub, src) => {
+          await race(cs, first, [enter(0, 2), enter(0, 4)])
+          await breaks(cs)
+          for (const k of ['undo', 'redo'] as const) {
+            cs[who].ed[k]()
+            await settle(cs)
+            await breaks(cs)
+            await same(cs, said(cs[0].st.blocks), hub, src)
+          }
+        })
+      }
+  })
+
+  test('bookmarks go with the text they are at', async () => {
+    const mark = (id: number, t: string) => `<w:p><w:bookmarkStart w:id="${id}" w:name="bm${id}"/><w:r><w:t>${t}</w:t></w:r><w:bookmarkEnd w:id="${id}"/></w:p>`
+    for (const first of orders)
+      for (const who of [0, 1])
+        await room(mark(1, 'Alpha') + mark(2, 'Beta') + mark(3, 'Gamma') + para('End'), 2, async (cs, hub, src) => {
+          await race(cs, first, [back(1), back(2)])
+          for (const k of ['undo', 'redo'] as const) {
+            cs[who].ed[k]()
+            await settle(cs)
+            await same(cs, said(cs[0].st.blocks), hub, src)
+            for (const p of await file(cs[0])) expect(p.marks).toEqual(['Alpha', 'Beta', 'Gamma'].flatMap((t, i) => (p.text.includes(t) ? [`bm${i + 1}`] : [])))
+          }
+        })
+  })
+
+  test('a bookmark whose text goes behind a page break is with that paragraph', async () => {
+    const marked = '<w:p><w:bookmarkStart w:id="1" w:name="bm1"/><w:r><w:t>Gamma</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>'
+    for (const first of orders)
+      await room(CUT('Pre', 'Post') + marked + para('End'), 2, async (cs, hub, src) => {
+        await race(cs, first, [back(1), back(2)])
+        await same(cs, ['PrePostGamma', 'End'], hub, src)
+        cs[0].ed.undo()
+        await settle(cs)
+        await same(cs, ['Pre', '^PostGamma', 'End'], hub, src)
+        expect((await file(cs[0])).map((p) => p.marks)).toEqual([['bm1'], []])
+      })
+  })
+
+  test('a paragraph made a list item, and Enter at its end: both are items', async () => {
+    for (const first of orders)
+      for (const [step, want] of [[enter(0, 5), ['Alpha', '']], [all(enter(0, 5), type(1, 0, 'X')), ['Alpha', 'X']], [enter(0, 0), ['', 'Alpha']]] as const)
+        await room(FOUR, 2, async (cs, hub, src) => {
+          await race(cs, first, [list(0), step])
+          await same(cs, [...want, 'Beta', 'Gamma', 'End'], hub, src)
+          expect(lists(cs[0])).toBe('bullet bullet - - -')
+          expect(lists(cs[1])).toBe('bullet bullet - - -')
+        })
+  })
+})
+
+/**
+ * Every place of a small document whose characters are all different: a split or a deletion by each of the two, one after
+ * the other or at the same moment, then undo and redo by either. (Of all these the tests take one in `every`.)
+ */
+describe('collab docx: a step of each at any place, then undo and redo', () => {
+  /** [x, y) of the text deleted, `|` being the start of a paragraph, or a split at x */
+  type Edit = [x: number, y?: number]
+  const TEXT = 'ab|cd|ef|gh'
+  const place = (c: Copy, g: number): [number, number] => {
+    for (const [i, b] of c.st.blocks.entries()) {
+      if (b.t !== 'p') continue
+      const n = runsText(b.runs as RRun[]).length
+      if (g <= n) return [i, g]
+      g -= n + 1
+    }
+    throw new Error('no such place')
+  }
+  const edit = (c: Copy, [x, y]: Edit) => (y === undefined ? enter(...place(c, x))(c) : del(...place(c, x), ...place(c, y))(c))
+  const textOf = (blocks: Block[]) => said(blocks).filter((t) => t !== '[sect]').join('|')
+  const tick = () => new Promise<void>((r) => setImmediate(r))
+  const quiet = async (cs: Copy[]) => {
+    for (let i = 0; i < 3000; i++) {
+      await tick()
+      if (cs.some((c) => c.collab.pending || c.collab.status !== 'live' || c.ed.busy) || new Set(cs.map((c) => c.collab.session.rev)).size > 1) continue
+      await Promise.all(cs.map((c) => c.collab.session.idle()))
+      if (cs.every((c) => !c.collab.pending)) return
+    }
+    throw new Error('did not settle')
+  }
+
+  async function run(src: Blob, mode: 'settled' | 'A first' | 'B first', edits: [Edit, Edit], order: number[]) {
+    const hub = new CollabHub()
+    const cs = [await join(hub, 'A', src), await join(hub, 'B', src)]
+    for (const c of cs) c.wire.ms = 0
+    await quiet(cs)
+    // all there ever was, in order: `by` the split that made it, `gone` the deletions it was in; and the steps in force
+    const all: { c: string; by?: number; gone: number[] }[] = [...TEXT].map((c) => ({ c, gone: [] }))
+    const on = [true, true]
+    const there = () => all.filter((e) => (e.by === undefined || on[e.by]) && !e.gone.some((w) => on[w]))
+    const step = (w: number, [x, y]: Edit, seen: typeof all) => {
+      if (y === undefined) all.splice(x < seen.length ? all.indexOf(seen[x]) : all.length, 0, { c: '|', by: w, gone: [] })
+      else for (const e of seen.slice(x, y)) e.gone.push(w)
+    }
+    const now = async (what: string) => {
+      const texts = cs.map((c) => textOf(c.st.blocks))
+      expect([what, texts[1]]).toEqual([what, texts[0]])
+      return texts[0]
+    }
+    const what = `${mode} ${JSON.stringify(edits)}`
+    if (mode === 'settled') {
+      edit(cs[0], edits[0])
+      step(0, edits[0], there())
+      await quiet(cs)
+      // (what the first deleted is not there for the second)
+      const seen = there()
+      const second = edits[1].map((g) => Math.min(g!, seen.length)) as Edit
+      if (second[0] !== second[1]) {
+        edit(cs[1], second)
+        step(1, second, seen)
+      } else on[1] = false
+    } else {
+      const seen = there()
+      for (const w of mode === 'A first' ? [0, 1] : [1, 0]) edit(cs[w], edits[w])
+      for (const w of [0, 1]) step(w, edits[w], seen)
+    }
+    await quiet(cs)
+    let text = await now(what)
+    expect([what, text]).toEqual([what, there().map((e) => e.c).join('')])
+    let did = ''
+    let left = 0
+    const idle = !on[1]
+    for (const w of order) {
+      if (w && idle) continue
+      const was = text
+      cs[w].ed[on[w] ? 'undo' : 'redo']()
+      did += ` ${on[w] ? 'undo' : 'redo'} ${'AB'[w]}`
+      on[w] = !on[w]
+      await quiet(cs)
+      text = await now(what + did)
+      const want = there()
+      const chars = text.replaceAll('|', '')
+      const exact = chars === want.map((e) => e.c).join('').replaceAll('|', '') && text.split('|').length === want.filter((e) => e.c === '|').length + 1
+      if (!exact && text === was) {
+        on[w] = !on[w]
+        left++
+        continue
+      }
+      if (mode === 'settled') expect([what + did, text, exact]).toEqual([what + did, text, true])
+      // (what both deleted comes back with the undo of one: nothing is lost that neither has deleted now, or there twice)
+      expect([what + did, chars]).toEqual([what + did, [...TEXT].filter((c) => c !== '|' && chars.includes(c)).join('')])
+      for (const e of want) if (e.c !== '|') expect([what + did, chars]).toEqual([what + did, expect.stringContaining(e.c)])
+    }
+    for (const c of cs) {
+      const again = await load(await c.client.call('save'))
+      expect([what + did, said(again.st.blocks)]).toEqual([what + did, said(c.st.blocks)])
+      again.client.destroy()
+      c.collab.close()
+      c.client.destroy()
+    }
+    return left
+  }
+
+  const places = Array.from({ length: TEXT.length + 1 }, (_, i) => i)
+  const edits = places.flatMap((x): Edit[] => [[x], ...places.slice(x + 1).map((y): Edit => [x, y])])
+  const orders = [0, 1, 2, 3, 4, 5, 6, 7].map((n) => [n & 1, (n >> 1) & 1, n >> 2])
+  const SECT = '<w:sectPr><w:type w:val="continuous"/><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>'
+  for (const [name, sect, of, every] of [
+    ['four paragraphs', '', edits, 41],
+    // (a deletion of the start of the paragraph with the break, or of the one after it, is not for here: see #141)
+    ['a section break after the second', SECT, edits.filter(([x, y]) => y === undefined || ![2, 5].some((g) => x <= g && g < y)), 11],
+  ] as const)
+    test(name, async () => {
+      const src = await bareDocx([...TEXT.split('|')].map((t, i) => para(t, i === 1 ? sect : '')).join(''))
+      let n = 0
+      for (const a of of)
+        for (const b of of)
+          if (n++ % every === 0) for (const mode of ['settled', 'A first', 'B first'] as const) await run(src, mode, [a, b], orders[Math.floor(n / every) % 8])
+    }, 60_000)
+})
+
 describe('collab docx: ops of other editors', () => {
   const adapter = new DocxCollab(null as never)
   const p = (pid: number, text: string, from?: number) => ({ t: 'p', pid, ps: {}, runs: text ? line(text) : [], ...(from ? { from, orig: [] } : {}) }) as unknown as Paragraph
@@ -305,6 +539,28 @@ describe('collab docx: ops of other editors', () => {
     for (const odd of [paras([1, 2], ['Alpha'], [p(1, 'x')]), paras([1], ['Alpha'], []), paras([1, 2], [1, 2] as never, [p(1, 'x')]), paras([1, 3], ['Alpha', 'Beta'], [p(1, 'x')]), paras([1], ['other'], [p(1, 'x')])]) {
       expect(() => adapter.transform(good, odd)).not.toThrow()
       expect(() => adapter.transform(odd, good)).not.toThrow()
+    }
+  })
+
+  test('an odd op after a step here: its undo and what comes later go on', async () => {
+    const log = console.error
+    console.error = () => {}
+    try {
+      for (const odd of [{ t: 'paras', before: [1], base: {}, next: null }, { t: 'text', pid: 1, at: 1, del: 1 }, { t: 'blocks', before: [], next: [null] }])
+        await room(FOUR, 2, async (cs) => {
+          del(0, 1, 1, 1)(cs[0])
+          await settle(cs)
+          const { buffer } = cs[1].collab.session as unknown as { buffer: object[] }
+          buffer.push({ op: odd, applied: true })
+          type(1, 0, 'Z')(cs[1])
+          await settle(cs)
+          expect(said(cs[0].st.blocks)).toEqual(['Aeta', 'ZGamma', 'End'])
+          cs[0].ed.undo()
+          await settle(cs)
+          expect(said(cs[0].st.blocks).slice(-2)).toEqual(['ZGamma', 'End'])
+        })
+    } finally {
+      console.error = log
     }
   })
 

@@ -17,7 +17,7 @@ import type { Methods } from '../core/worker/protocol'
 import type { DocState, DocxCommit, DocxEditor } from '../react/docx/DocxEditor'
 import { hadOf } from './docx-brought'
 import { domFromPos, paraRanges } from '../react/edit/input'
-import { cutOf, mergeParas, paraEdit, relooked, textEdit, untold, type Cut, type ParaEdit } from '../react/docx/merge'
+import { cutOf, mergeParas, paraEdit, putAt, relooked, typedIn, untold, type Cut, type ParaEdit, type Theirs } from '../react/docx/merge'
 import { notElsewhere } from '../react/docx/tables'
 import { normalize, plen, runsText, sliceRuns, splitRuns, type Pos, type RRun, type Sel } from '../react/edit/rich'
 import { watchHost } from './hosts'
@@ -241,12 +241,6 @@ function replacedBy(before: Paragraph[], next: Paragraph[], c: Extract<DocxCommi
   const cuts = c.keep && cutOf(before, next, [c.keep[0] + size(before.slice(0, at)), c.keep[1] + size(before.slice(at + c.before.length))])
   const e = paraEdit(before.map((p) => p.pid!), before.map((p) => runsText(p.runs as RRun[])), next, cuts)
   return e ? { ...(untold(e) ? { cuts: e.cuts } : {}), ...(e.cuts.length && relooked(before, next, e.cuts) ? { look: true } : {}) } : {}
-}
-
-/** the text op `op` as a change of the paragraphs of `e`, which has its paragraph once (a page break does not cut it) */
-function typedIn(op: Text, e: ParaEdit): ParaEdit | undefined {
-  const i = e.before.indexOf(op.pid)
-  return i < 0 || e.before.includes(op.pid, i + 1) ? undefined : textEdit(op.pid, e.base[i], op.at, op.del, op.ins, op.over === true)
 }
 
 /**
@@ -850,6 +844,25 @@ export class DocxCollab implements Adapter<DocxOp> {
   merged(ops: DocxOp[], prior: DocxOp[], sent: DocxOp[]) {
     const m = { ops, prior, sent }
     for (const op of ops) if (op.t === 'paras') this.merges.set(op, m)
+  }
+
+  /** what a collaborator's ops replaced, told to the editor for the undo of its steps: see `DocxEditor.remoteCuts` */
+  landed(ops: (DocxOp | null)[], were: DocxOp[]) {
+    if (!this.host) return
+    const gone = (op: DocxOp) => (op.t === 'text' ? op.del : op.t === 'paras' ? (editOf(op)?.cuts.reduce((n, [, del]) => n + del, 0) ?? NaN) : 0)
+    this.ed.remoteCuts(
+      ops.flatMap((op, i): { pids: number[]; edit?: Theirs | null }[] => {
+        const x = op ?? were[i]
+        const pids = this.touched(x.t === 'blocks' ? { ...x, prev: null } : x).flatMap((k) => (k[0] === 'p' ? [Number(k.slice(1))] : []))
+        if (!pids.length) return []
+        // (some of what they deleted a step here had deleted too: what that one gives back is not told from the step)
+        if (!op || gone(were[i]) !== gone(op)) return [{ pids, edit: null }]
+        if (op.t === 'text') return [{ pids, edit: Array.isArray(op.ins) ? op : null }]
+        const edit = op.t === 'paras' ? editOf(op) : undefined
+        const was = op !== were[i] && were[i].t === 'paras' ? editOf(were[i]) : undefined
+        return [{ pids, edit: edit && { ...edit, ...(was ? { was: putAt(was) ?? [0, 0] } : {}) } }]
+      }),
+    )
   }
 
   /** where the paragraph at `loc` stands, for a revert that finds no paragraph next to it */

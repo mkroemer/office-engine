@@ -164,8 +164,8 @@ export function relooked(before: Paragraph[], next: Paragraph[], cuts: Cut[]): b
     const out: unknown[] = []
     for (let j = rowAt(starts, x); j < ps.length && starts[j] <= y; j++) {
       if (starts[j] > x) out.push(lookOf(ps[j]))
-      // (not the run of the file each comes from: runs alike become one, which has that of the first)
-      out.push(normalize(sliceRuns(ps[j].runs as RRun[], Math.max(0, x - starts[j]), y - starts[j]).map((r) => (r.t === 'text' ? { ...r, src: undefined } : r))))
+      // (not where in the file each comes from: runs alike become one, which has that of the first)
+      out.push(normalize(sliceRuns(ps[j].runs as RRun[], Math.max(0, x - starts[j]), y - starts[j]).map((r) => (r.t === 'text' ? { ...r, src: undefined, rp: undefined } : r))))
     }
     return JSON.stringify(out)
   }
@@ -194,29 +194,118 @@ export function textEdit(pid: number, text: string, at: number, del: number, ins
 }
 
 /**
- * The undo or redo of a step (`from` → `to`; `keep`: see `ReplaceOpts.keep`) whose paragraphs others changed since: they
- * are `now`. The change of `now` that does it and leaves theirs, and the paragraph and offset it ends at. Undefined: the
- * two are of the same text, or it changes a look only, and cannot be told from theirs.
+ * a change a collaborator made: of paragraphs, or `ins` in place of `del` characters at `at` of one. `was`: where they put
+ * something in, a paragraph and how much text it had after it, there being an edit here that they did not know of
  */
-export function mergeStep(from: Paragraph[], to: Paragraph[], now: Paragraph[], keep?: [number, number]): { edit: ParaEdit; at: { j: number; o: number } } | undefined {
-  const pids = from.map((p) => p.pid)
-  const base = from.map(textOf)
-  const mine = paraEdit(pids, base, to, keep && cutOf(from, to, keep))
-  const theirs = paraEdit(pids, base, now)
-  if (!mine?.cuts.length || !theirs) return undefined
-  const total = lengthOf(base)
-  for (const [x, del] of mine.cuts)
-    for (const [y, gone, put] of theirs.cuts) {
-      // (what is gone at the end may be in a paragraph of its own by now: an Enter of theirs)
-      const after = gone && !put && y + gone === total ? y > x + del : y >= x + del
-      if (!after && y + gone > x) return undefined
-    }
-  const edit = mergeParas(mine, theirs)
-  if (!edit?.cuts.length) return undefined
-  const end = edit.cuts.reduce((n, [, del, ins]) => n + ins - del, 0) + edit.cuts[edit.cuts.length - 1][0] + edit.cuts[edit.cuts.length - 1][1]
+export type Theirs = (ParaEdit & { was?: [pid: number, rest: number] }) | { pid: number; at: number; del: number; ins: Inline[]; over?: boolean }
+
+/** the text op `op` as a change of the paragraphs of `e`, which has its paragraph once (a page break does not cut it) */
+export function typedIn(op: Exclude<Theirs, ParaEdit>, e: ParaEdit): ParaEdit | undefined {
+  const i = e.before.indexOf(op.pid)
+  return i < 0 || e.before.includes(op.pid, i + 1) ? undefined : textEdit(op.pid, e.base[i], op.at, op.del, op.ins, op.over === true)
+}
+
+/** `op` without the text of the paragraph that it put in again around its own (not where they typed the same: `over`) */
+function slim(op: Exclude<Theirs, ParaEdit>, e: ParaEdit): typeof op {
+  const d = op.over ? undefined : textDiff(e.base[e.before.indexOf(op.pid)]?.slice(op.at, op.at + op.del) ?? '', runsText(op.ins as RRun[]))
+  return d ? { ...op, at: op.at + d.at, del: d.del, ins: sliceRuns(op.ins as RRun[], d.at, d.at + d.ins) as Inline[] } : op
+}
+
+/** whether `b`, made right after `a`, takes it back */
+function backs(a: Theirs | undefined, b: Theirs): boolean {
+  if (!a || 'pid' in a || 'pid' in b || a.look || b.look) return false
+  const same = (pids: number[], texts: string[], ps: Paragraph[]) => ps.length === pids.length && ps.every((p, i) => p.pid === pids[i] && textOf(p) === texts[i])
+  return same(b.before, b.base, a.next) && same(a.before, a.base, b.next)
+}
+
+/** place `g` of the paragraphs: which one, and how much text it has after it */
+function placeOf(pids: number[], texts: string[], g: number): [pid: number, rest: number] {
+  const starts = startsOf(texts)
+  const j = rowAt(starts, g)
+  return [pids[j], starts[j] + texts[j].length - g]
+}
+/** see `Theirs.was` */
+export const putAt = (e: ParaEdit) => (e.cuts.length === 1 && !e.cuts[0][1] ? placeOf(e.before, e.base, e.cuts[0][0]) : undefined)
+
+/** whether each cut of `e` puts text in, not only the start of a paragraph */
+function texted(e: ParaEdit): boolean[] {
+  const starts = startsOf(e.next.map(textOf))
+  let grown = 0
+  return e.cuts.map(([at, del, ins]) => {
+    const text = ins > 1 || (ins === 1 && !starts.includes(at + grown + 1))
+    grown += ins - del
+    return text
+  })
+}
+
+/** the changes that stand: one they took back is as if it had not been */
+function lasting(theirs: Theirs[]): Theirs[] {
+  const out: Theirs[] = []
+  for (const op of theirs) {
+    if (backs(out[out.length - 1], op)) out.pop()
+    else out.push(op)
+  }
+  return out
+}
+
+/** whether they joined the paragraph `pid` to another, or put text into both at once */
+export function spread(theirs: Theirs[], pid: number): boolean {
+  return lasting(theirs).some((op) => {
+    if ('pid' in op) return false
+    const pids = [...op.before, ...op.next.map((p) => p.pid)]
+    return pids.includes(pid) && pids.some((p) => p !== pid) && (op.next.length < op.before.length || texted(op).includes(true))
+  })
+}
+
+/** whether what `b` did cannot be told from what `a`, a step taken back, puts back or takes out: at the same place, or a look */
+function mixed(a: ParaEdit, b: ParaEdit & { was?: [number, number] }): boolean {
+  if (b.look) return true
+  const j = b.before.findIndex((pid) => a.before.includes(pid))
+  const shift = startsOf(a.base)[a.before.indexOf(b.before[j])] - startsOf(b.base)[j]
+  // (only the start of a paragraph put back: text next to it is none of the step's)
+  const text = texted(a)
+  // (an Enter of theirs that was right after paragraphs put back is so again)
+  const [x0, , put] = a.cuts[0]
+  const end = placeOf(a.next.map((p) => p.pid!), a.next.map(textOf), x0 + put)
+  const after = a.cuts.length === 1 && a.before.length + a.next.length > 2 && (!b.was || (b.was[0] === end[0] && b.was[1] === end[1]))
+  const typed = after ? texted(b) : b.cuts.map(() => true)
+  return a.cuts.some(([x, del], i) =>
+    b.cuts.some(([at, gone], k) => {
+      const y = at + shift
+      return (y < x + del && y + gone > x) || (text[i] && typed[k] && !gone && y >= x && y <= x + del)
+    }),
+  )
+}
+
+/**
+ * The undo or redo of a step (`from` → `to`; `keep`: see `ReplaceOpts.keep`) in whose paragraphs others made the changes
+ * `theirs` since: the change that does it and leaves theirs, and the paragraph and offset it ends at. Undefined: that
+ * cannot be told for certain. `moved`: theirs changed what the step is of.
+ */
+export function mergeStep(from: Paragraph[], to: Paragraph[], theirs: Theirs[], keep: [number, number]): { edit: ParaEdit; at: { j: number; o: number }; moved: boolean } | undefined {
+  const cuts = cutOf(from, to, keep)
+  const step = paraEdit(from.map((p) => p.pid), from.map(textOf), to, cuts)
+  if (!step?.cuts.length || relooked(from, to, step.cuts)) return undefined
+  let edit: ParaEdit = step
+  for (const op of lasting(theirs)) {
+    const { before } = edit
+    if (!('pid' in op ? before.includes(op.pid) : op.before.some((pid) => before.includes(pid)))) continue
+    const b = 'pid' in op ? typedIn(slim(op, edit), edit) : op
+    if (!b || mixed(edit, b)) return undefined
+    const moved = mergeParas(edit, b, true, true)
+    if (moved?.cuts.length !== step.cuts.length) return undefined
+    edit = moved
+  }
+  const [at, gone] = edit.cuts[edit.cuts.length - 1]
+  const end = edit.cuts.reduce((n, [, del, ins]) => n + ins - del, at + gone)
   const starts = startsOf(edit.next.map(textOf))
   const j = rowAt(starts, end)
-  return { edit, at: { j, o: end - starts[j] } }
+  return { edit, at: { j, o: end - starts[j] }, moved: edit !== step }
+}
+
+/** whether `e` is a change of `now`, and of nothing in it but what it says it replaces */
+export function fits(e: ParaEdit, now: (Paragraph | undefined)[]): now is Paragraph[] {
+  return now.every((p, i) => p?.pid === e.before[i] && textOf(p!) === e.base[i]) && !relooked(now as Paragraph[], e.next, e.cuts)
 }
 
 // ---------------------------------------------------------------- the two put together
@@ -283,10 +372,11 @@ interface Row {
 /**
  * `a` moved past `b`: the change that makes of the paragraphs as `b` left them those with both changes in them (the same
  * as `b` moved past `a` makes). Of a look both gave the same text, that of `a` stays, or that of `b` with `earlier`.
+ * `first`: text `a` puts in comes before what `b` put in at the same place.
  * Null: nothing of `a` is left to do; undefined: they are not of the same paragraphs, or what each is of the others is
  * not known.
  */
-export function mergeParas(a: ParaEdit, b: ParaEdit, earlier = false): ParaEdit | null | undefined {
+export function mergeParas(a: ParaEdit, b: ParaEdit, earlier = false, first = false): ParaEdit | null | undefined {
   // the paragraphs of both in a row
   const inB = b.before.indexOf(a.before[0])
   const inA = inB < 0 ? a.before.indexOf(b.before[0]) : 0
@@ -373,7 +463,6 @@ export function mergeParas(a: ParaEdit, b: ParaEdit, earlier = false): ParaEdit 
       lookAt = q
       if (A.renamed) touched.push([q, q])
     }
-    if (g === A.to && A.look === true) looked.push([lookAt, q])
     const cutAt = (s: Side) => (s.k < s.cuts.length && s.from + s.cuts[s.k][0] === g ? s.cuts[s.k] : undefined)
     const x = cutAt(A)
     const y = cutAt(B)
@@ -394,9 +483,11 @@ export function mergeParas(a: ParaEdit, b: ParaEdit, earlier = false): ParaEdit 
       const pb = putIn(B, by!, y[2])
       // the same paragraphs brought back by both (each undid the same join): once
       if (pa.pids.length && pa.text === pb.text && pa.pids.every((p, k) => p === pb.pids[k])) theirs()
-      else if (isFirst(A, pa, x[1], B, pb, y[1])) mine(), theirs()
+      else if ((first && /[^\uFFFF]/.test(pa.text)) || isFirst(A, pa, x[1], B, pb, y[1])) mine(), theirs()
       else theirs(), mine()
     } else mine(), theirs()
+    // (with what was put in at its end: the second half of its last paragraph)
+    if (g === A.to && A.look === true) looked.push([lookAt, q])
     for (const [s, c] of [[A, x], [B, y]] as const) {
       if (!c) continue
       s.k++
@@ -440,14 +531,18 @@ function finish(rows: Row[], ids: number[], into: number[], A: Side, B: Side): P
   const has = rows.map((): number[] => [])
   const at = new Map(rows.map((r, k) => [r.p, k]))
   const placed = new Set<number>()
-  // (one that came back has its own again)
-  for (const p of [...rows.filter((r) => r.made), ...rows].map((r) => r.p).concat(A.text ? [] : A.next, B.text ? [] : B.next))
-    for (const id of carried(p)) {
-      const k = home.get(id) ?? at.get(p) ?? home.get(p.pid!)
-      if (k === undefined || placed.has(id)) continue
-      placed.add(id)
-      has[k].push(id)
-    }
+  const all = [...rows.filter((r) => r.made), ...rows].map((r) => r.p).concat(A.text ? [] : A.next, B.text ? [] : B.next)
+  // (one that came back has its own again, before any other that carried it)
+  for (const own of [true, false])
+    for (const p of all)
+      for (const id of carried(p)) {
+        let k = home.get(id) ?? at.get(p) ?? home.get(p.pid!)
+        if (k === undefined || placed.has(id) || (own && id !== p.pid)) continue
+        placed.add(id)
+        // (the parts of one paragraph: the first says it)
+        while (rows[k].part) k--
+        has[k].push(id)
+      }
   const last = lastOf(rows, A, B)
   // one that is as in the file is written as the file has it, all the parts a page break cuts it in: not when they are others
   const parts = new Map<Paragraph, number>()
