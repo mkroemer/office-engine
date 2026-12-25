@@ -431,6 +431,34 @@ describe('collab docx: an undo that takes nothing of the other person along, or 
       }
   })
 
+  test('text typed anew is not taken along either after a step of ones own in between, made before that or after', async () => {
+    const undo: Step = (c) => c.ed.undo()
+    const own = type(1, 1, 'T')
+    const [gone, anew] = [del(0, 1, 0, 2), type(0, 1, 'X')]
+    for (const order of [[[1, gone], [1, anew], [0, own], [0, undo]], [[0, own], [0, undo], [1, gone], [1, anew]], [[0, own], [1, gone], [1, anew], [0, undo]]] as [number, Step][][])
+      await room(body('ab', 'cd'), 2, async (cs, hub, src) => {
+        for (const [who, step] of [[0, paste(0, 1, 'X', 'Y')], ...order, [0, undo]] as [number, Step][]) {
+          step(cs[who])
+          await settle(cs)
+        }
+        await same(cs, ['aX', 'Yb', 'cd'], hub, src)
+      })
+    // (text before the place where they joined the paragraph to the next is put back; an Enter of theirs is no text)
+    const redo: Step = (c) => c.ed.redo()
+    for (const [doc, steps, want] of [
+      [body('ab', 'cd'), [[0, paste(0, 2, 'X')], [0, type(0, 0, 'T')], [0, undo], [0, undo], [1, del(0, 1, 1, 2)], [0, redo], [0, redo]], ['TaX']],
+      [para('ab') + CUT('c', 'd'), [[0, del(0, 1, 0, 2)], [1, del(0, 1, 1, 1)], [0, type(1, 1, 'T')], [0, undo], [0, undo]], ['ab', '^d']],
+      [body('ab', 'cd'), [[0, enter(0, 1)], [0, type(1, 0, 'T')], [0, undo], [1, enter(1, 1)], [0, undo]], ['ab', '', 'cd']],
+    ] as [string, [number, Step][], string[]][])
+      await room(doc, 2, async (cs, hub, src) => {
+        for (const [who, step] of steps) {
+          step(cs[who])
+          await settle(cs)
+        }
+        await same(cs, want, hub, src)
+      })
+  })
+
   test('text the other took out and typed anew is theirs: the step is left out, unless they undid it', async () => {
     const b = [{ t: 'text', text: 'X', s: { b: true }, d: { b: true } } as unknown as RRun & Inline]
     const paged = para('ab') + CUT('c', 'd')
@@ -539,7 +567,9 @@ describe('collab docx: a step of each at any place, then undo and redo', () => {
   const textOf = (blocks: Block[]) => said(blocks).filter((t) => t !== '[sect]').join('|').replaceAll('|^', '^')
   const tick = () => new Promise<void>((r) => setImmediate(r))
   const quiet = async (cs: Copy[]) => {
-    for (let i = 0; i < 3000; i++) {
+    // (thousands of ticks go by in a few milliseconds: it is time that is up)
+    const end = Date.now() + 10_000
+    while (Date.now() < end) {
       await tick()
       if (cs.some((c) => c.collab.pending || c.collab.status !== 'live' || c.ed.busy) || new Set(cs.map((c) => c.collab.session.rev)).size > 1) continue
       await Promise.all(cs.map((c) => c.collab.session.idle()))

@@ -269,10 +269,17 @@ function lasting(theirs: Theirs[]): Theirs[] {
   return out
 }
 
-/** whether they joined the paragraph `pid` to another, or put text into both, or into a part after a page break they made of it, at once */
-export function spread(theirs: Theirs[], pid: number): boolean {
+/** whether they took out or put in anything but the starts of new paragraphs, and did not take that back */
+export function wrote(theirs: Theirs[]): boolean {
+  return lasting(theirs).some((op) => 'pid' in op || op.cuts.some(([, del]) => del) || texted(op).includes(true))
+}
+
+/** whether they joined the paragraph `pid` to another, or put text into both, or into a part after a page break they made of it, at once (not when all of that was after place `at` of it) */
+export function spread(theirs: Theirs[], pid: number, at?: number): boolean {
   return lasting(theirs).some((op) => {
     if ('pid' in op) return false
+    const [x, , ins] = op.cuts[0] ?? [-1, 0, 0]
+    if (at !== undefined && op.before[0] === pid && (x > at || (x === at && !ins))) return false
     const pids = [...op.before, ...op.next.map((p) => p.pid)]
     const [had, has] = [op.before.length, op.next.length]
     return pids.includes(pid) && (pids.some((p) => p !== pid) ? has < had || texted(op, true).includes(true) : has > had && texted(op).includes(true))

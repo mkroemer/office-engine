@@ -14,7 +14,7 @@ import { htmlToParas, type PastedCell, type PastedPara } from '../../core/html'
 import { docxBodyHtml, docxToText } from '../file/text'
 import { cellsIn, deleteCol, deleteRow, distributeCols, gridOf, insertCol, insertRow, mergeCells, newTable, notElsewhere, patchCells, rectOf, sameBlock, setBorders, tableFromRows, unmergeCell, type BorderPreset, type CellRect } from './tables'
 import { changeSpans, hasChanges, resolveRuns, trackEdit } from './track'
-import { fits, headOf, level, mergeStep, spread, type Theirs } from './merge'
+import { fits, headOf, level, mergeStep, spread, wrote, type Theirs } from './merge'
 import type { Lines } from './paginate'
 import { collapsed, deleteRange, formatRange, linkSpan, markRange, normalize, placeAfter, plen, rebaseRuns, replacedAlike, rlen, runAt, runsText, shiftPa, splitRuns, stillIn, textDiff, type Pos, type RRun, type Sel } from '../edit/rich'
 
@@ -1320,7 +1320,7 @@ export class DocxEditor implements RichHost<Paragraph> {
     const again = !mine?.del && level(edits) && !!cur && runsText(cur.runs as RRun[]) === text
     const puts = cur?.runs.length && mine?.ins && !again
     const last = (this.ownAt.get(from[0].pid!) ?? 0) <= (e.at ?? 0)
-    if (theirs.some((x) => x.edit === null || (x.shared && !last)) || (puts && spread(edits, from[0].pid!))) return undefined
+    if (theirs.some((x) => x.edit === null || (x.shared && !last)) || (puts && spread(edits, from[0].pid!, from[0].pb || !text ? undefined : mine!.at))) return undefined
     // (the step's part after a page break is in this one only when they took out the break, and made none)
     if (!cur || (!cur.pb !== !from[0].pb && !(Math.min(...longer) < 0 && Math.max(...longer) <= 0)) || !this.holds(e, from[0], to[0])) return undefined
     const r = rebaseRuns(cur.runs as RRun[], from[0].runs as RRun[], to[0].runs as RRun[])
@@ -1357,8 +1357,11 @@ export class DocxEditor implements RichHost<Paragraph> {
     const moved = m.moved || head.length > 0
     const pids = [...from, ...next].map((p) => p.pid!).concat(before)
     if ((!unknown && later(pids)) || hit(pids).some((x) => x.edit === null || !unknown)) return undefined
-    // (the same text, but it may be another's by now, see `holds`)
-    if (unknown && cuts.some(([, del]) => del) && from.some((p) => this.lostSince(p.pid, since))) return undefined
+    // (the same text, but it may be another's by now, see `holds`: they took some out and typed it anew)
+    if (unknown && cuts.some(([, del]) => del)) {
+      const did = theirs.filter((x) => x.pids.some((pid) => pids.includes(pid))).flatMap((x) => x.edit ?? [])
+      if (hit(pids).length || wrote(did) || from.some((p) => this.lostSince(p.pid, since))) return undefined
+    }
     // (one it brings back is there already: a collaborator's edit brought it back)
     if (this.standing(next.filter((p) => !before.includes(p.pid!))).size) return undefined
     // (theirs are of all the parts of a paragraph a page break cuts)
