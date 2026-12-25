@@ -121,8 +121,20 @@ export function docxInit(initial: readonly Block[], final: readonly Block[], his
   let i = 0
   let j = 0
   let prev: BKey | null = null
+  const idOf = (b: Block) => (b.t === 'p' ? b.pid : b.t === 'tbl' && b.item !== undefined ? `t${b.item}` : undefined)
+  const stood = new Map(initial.map((b, k) => [idOf(b), k]))
+  const moved = new Set<Block>()
   const region = (ii: number, jj: number) => {
-    const removed = initial.slice(i, ii)
+    // a block that stands before one it stood after (a table an undo brought back) is taken from its old place first:
+    // a block is not put in a second time, and one still there kept it from coming
+    for (const b of final.slice(j, jj)) {
+      const id = idOf(b)
+      const was = initial[id === undefined ? -1 : (stood.get(id) ?? -1)]
+      if (!was || stood.get(id)! < ii || moved.has(was)) continue
+      ops.push({ t: 'blocks', before: [keyOf(was)!], prev: null, next: [] })
+      for (const x of initial) if (idOf(x) === id) moved.add(x)
+    }
+    const removed = initial.slice(i, ii).filter((b) => !moved.has(b))
     const added = final.slice(j, jj)
     if (!removed.length && !added.length) return
     // (the paragraphs of the region the upload has too come as the document has them: a change of blocks keeps those

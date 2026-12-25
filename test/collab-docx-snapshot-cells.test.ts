@@ -262,4 +262,17 @@ describe('DOCX snapshots: cells of a table of the file', () => {
       (a) => a.ed.undo(),
     ], [(a) => opInsert(a.ed, sel('1.0.0.1', 0), 'x')])
   })
+
+  test('a table an undo brought back before a paragraph it stood after', async () => {
+    const src = await bareDocx(para('One') + para('Two') + para('Three') + table([['a', 'b']]) + para('Four'))
+    const { copies } = await room(src, [
+      (a, b) => {
+        a.ed.input.lastSel = sel('3.0.0.0', 0)
+        a.ed.tableOp('delTable')
+        opEnter(b.ed, sel('1', 0))
+      },
+      (a) => a.ed.undo(),
+    ], [(_, c) => opInsert(c.ed, sel('0', 0), 'x')])
+    expect(copies[2].st.blocks.filter((b) => b.t === 'tbl')).toHaveLength(1)
+  })
 })
