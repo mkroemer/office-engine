@@ -17,6 +17,7 @@ import type { DocState, DocxCommit, DocxEditor } from '../react/docx/DocxEditor'
 import { hadOf } from './docx-brought'
 import { domFromPos, paraRanges } from '../react/edit/input'
 import { notElsewhere, putBack } from '../react/docx/tables'
+import type { Keep } from '../react/docx/trace'
 import { normalize, plen, runsText, splitRuns, textDiff, type Pos, type RRun, type Sel } from '../react/edit/rich'
 import { watchHost } from './hosts'
 import type { Adapter, ApplyResult } from './session'
@@ -32,25 +33,32 @@ export interface DocxHost {
 export type BKey = { p: number } | { s: number } | { tid?: number; item?: number }
 
 export type DocxOp =
-  /** `over`: the edit replaced more than the op says, characters by the same ones (see `replacedAlike`); only told, for `hadOf` */
-  | { t: 'text'; pid: number; at: number; del: number; ins: Inline[]; over?: boolean }
+  /**
+   * `over`: the edit replaced more than the op says, characters by the same ones (see `replacedAlike`); only told, for
+   * `hadOf`. `back`: it is an undo or a redo; only told, for those who follow the text it brings (none: it is as typed)
+   * `keep`: how much of the text it leaves at the start and at the end, for them too (among equal characters the texts do
+   * not tell which were deleted; none: a guess)
+   */
+  | { t: 'text'; pid: number; at: number; del: number; ins: Inline[]; over?: boolean; back?: boolean; keep?: Ends }
   /**
    * `base`: the text of each paragraph of `before` as the op found it, by which a concurrent edit of their text is
    * carried into `next`. `over`: as above. `missed`: those of `before` another op wrote anew that this one was moved
    * past, made before its author had it: that text is not in `base` and `next`. Only told too
    */
-  | { t: 'paras'; before: number[]; next: Paragraph[]; base?: string[]; over?: boolean; missed?: number[] }
+  | { t: 'paras'; before: number[]; next: Paragraph[]; base?: string[]; over?: boolean; missed?: number[]; back?: boolean; keep?: Ends }
   /**
    * `set`: the paragraphs of `before` the op wrote anew (a table pasted into a paragraph leaves its first half under
    * its id): they come as `next` has them. The other paragraphs it keeps stay as each editor has them.
    * `gone`: the paragraphs in the cells of the tables it takes away. An edit of one of them made meanwhile is not
    * independent of the op (see `touched`).
    */
-  | { t: 'blocks'; before: BKey[]; prev: BKey | null; next: Block[]; set?: number[]; gone?: number[] }
+  | { t: 'blocks'; before: BKey[]; prev: BKey | null; next: Block[]; set?: number[]; gone?: number[]; back?: boolean; keep?: Keep }
   | { t: 'image'; key: string; bytes: Uint8Array; ext: string }
   | { t: 'link'; key: string; url: string }
   | { t: 'call'; method: string; args: unknown[] }
   | CommentOp
+
+type Ends = [head: number, tail: number]
 
 /** a point in the document that survives structural edits: paragraph id, page-break part, offset */
 export interface DPos {
@@ -153,6 +161,8 @@ function matches(b: Block | undefined, k: BKey): boolean {
   if ('s' in k) return b.t === 'sect' && b.from === k.s
   return b.t === 'tbl' && ((k.tid !== undefined && b.tid === k.tid) || (k.item !== undefined && b.item === k.item))
 }
+
+const keepOf = (before: Paragraph[], c: { before: Block[]; keep?: Ends }) => (c.keep && before.length === c.before.length ? { keep: c.keep } : {})
 
 const uniq = (xs: number[]) => [...new Set(xs)]
 
@@ -634,10 +644,10 @@ export class DocxCollab implements Adapter<DocxOp> {
       if (b.length === 1 && n.length === 1 && b[0].pid !== undefined && sameProps(b[0], n[0]) && this.locate(b[0].pid).length === 1) {
         const d = diffRuns(b[0].runs, n[0].runs)
         if (!d) return
-        this.push({ t: 'text', pid: b[0].pid, at: d.at, del: d.del, ins: d.ins.map((r) => this.tag(r)), ...(c.over ? { over: true } : {}) }, [{ t: 'paras', before: b, next: n }])
+        this.push({ t: 'text', pid: b[0].pid, at: d.at, del: d.del, ins: d.ins.map((r) => this.tag(r)), ...(c.over ? { over: true } : {}), ...(c.back ? { back: true } : {}), ...keepOf(b, c) }, [{ t: 'paras', before: b, next: n }])
         return
       }
-      this.push({ t: 'paras', before: b.map((p) => p.pid!), next: n.map((p) => this.tag(p)), base: b.map((p) => runsText(p.runs as RRun[])), ...(c.over ? { over: true } : {}) }, [{ t: 'paras', before: b, next: n }])
+      this.push({ t: 'paras', before: b.map((p) => p.pid!), next: n.map((p) => this.tag(p)), base: b.map((p) => runsText(p.runs as RRun[])), ...(c.over ? { over: true } : {}), ...(c.back ? { back: true } : {}), ...keepOf(b, c) }, [{ t: 'paras', before: b, next: n }])
       return
     }
     const w = this.wholeBlocks(c.bi, c.before, c.next)
@@ -648,7 +658,7 @@ export class DocxCollab implements Adapter<DocxOp> {
     const kept = new Set(pidsOf(w.next))
     const gone = pidsOf(w.before.filter((b) => b.t === 'tbl')).filter((pid) => !kept.has(pid))
     this.push(
-      { t: 'blocks', before: w.before.map(bkey).filter((k): k is BKey => !!k), prev, next: w.next.map((b) => this.tag(b)), ...(set.length ? { set } : {}), ...(gone.length ? { gone } : {}) },
+      { t: 'blocks', before: w.before.map(bkey).filter((k): k is BKey => !!k), prev, next: w.next.map((b) => this.tag(b)), ...(set.length ? { set } : {}), ...(gone.length ? { gone } : {}), ...(c.back ? { back: true } : {}), ...(c.keep && w.before.length === c.before.length ? { keep: c.keep } : {}) },
       [{ t: 'blocks', before: w.before, next: w.next, prev, at: w.bi }],
     )
   }
@@ -656,6 +666,12 @@ export class DocxCollab implements Adapter<DocxOp> {
   // ---------------------------------------------------------------- adapter
 
   transform(op: DocxOp, prior: DocxOp): DocxOp | null {
+    const r = this.past(op, prior)
+    // (moved past another edit: what it leaves was told of the text before that)
+    return r && r !== op && 'keep' in r ? ({ ...r, keep: undefined } as DocxOp) : r
+  }
+
+  private past(op: DocxOp, prior: DocxOp): DocxOp | null {
     if (op.t === 'paras' && prior.t === 'text') return parasOverText(op, prior)
     if (op.t === 'paras' && prior.t === 'paras') return parasOverParas(op, prior)
     if (op.t === 'paras' && prior.t === 'blocks') {
@@ -765,7 +781,7 @@ export class DocxCollab implements Adapter<DocxOp> {
     this.touchedModel = true
     this.suppress++
     try {
-      const undo = this.run(op)
+      const undo = kind === 'replay' || op.back === true ? this.ed.takingBack(() => this.run(op)) : this.run(op)
       // the editor's own undo steps of these paragraphs keep what the collaborator did in them
       if (kind === 'remote' && undo) {
         this.ed.remoteEdit(undo.flatMap((s) => (s.t === 'paras' ? [...s.before, ...s.next].flatMap((p) => (p.pid !== undefined ? [p.pid] : [])) : [])), joinOf(op))
@@ -861,7 +877,7 @@ export class DocxCollab implements Adapter<DocxOp> {
       const p = locs[0].p
       const next: Paragraph = { ...p, runs: spliceRuns(p.runs, op.at, op.del, op.ins.map((r) => this.remap(r))), edited: true }
       // (converted again: the look of what the op brings is this copy's, see `run`)
-      ed.replace([locs[0].pa], [next], this.sel(), { history: false, label: 'collab', want: true })
+      ed.replace([locs[0].pa], [next], this.sel(), { history: false, label: 'collab', want: true, keep: op.keep })
       return [{ t: 'paras', before: [p], next: [next] }]
     }
     if (op.t === 'paras') {
@@ -889,7 +905,7 @@ export class DocxCollab implements Adapter<DocxOp> {
       if (!region?.length) return steps
       const before = region.map((pa) => ed.para(pa)!).filter(Boolean)
       if (before.length !== region.length) return steps
-      ed.replace(region, next, this.sel(), { history: false, label: 'collab', want: true })
+      ed.replace(region, next, this.sel(), { history: false, label: 'collab', want: true, keep: op.keep })
       steps.push({ t: 'paras', before, next })
       return steps
     }
@@ -921,7 +937,7 @@ export class DocxCollab implements Adapter<DocxOp> {
       // nor is a block put in twice: one this op brings back may still be there, elsewhere (its removal found another
       // table between its blocks, the collaborator's undo of it then did nothing, their redo does the same)
       next = notElsewhere(this.st.blocks, bi, count, next)
-      ed.replaceBlocks(bi, count, next, null, false, true)
+      ed.replaceBlocks(bi, count, next, null, false, true, undefined, op.keep)
       return [{ t: 'blocks', before, next, prev: bi > 0 ? bkey(this.st.blocks[bi - 1]) : null, at: bi }]
     }
     return null
@@ -936,7 +952,9 @@ export class DocxCollab implements Adapter<DocxOp> {
     this.touchedModel = true
     this.suppress++
     try {
-      for (let i = u.length - 1; i >= 0; i--) this.undoStep(u[i])
+      this.ed.takingBack(() => {
+        for (let i = u.length - 1; i >= 0; i--) this.undoStep(u[i])
+      })
     } finally {
       this.suppress--
     }

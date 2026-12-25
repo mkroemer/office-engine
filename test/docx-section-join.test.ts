@@ -506,10 +506,9 @@ describe('section breaks of joined paragraphs, several editors', () => {
     ['types the very text that was deleted', three, type(2, 0, 'Two'), 'One §10000 TwoTwo §11000 Three', 'Owo §10000 Two §11000 Three'],
     ['types a text with the letter that was deleted', para('One', A) + para('A', B) + para('Three'), type(2, 0, 'A new section'), 'One §10000 A new sectionA §11000 Three', 'O §10000 A new section §11000 Three'],
     ['moves other text of the same letters there', para('One', A) + para('Two', B) + para('XTwo'), (x: E) => opDelete(x.ed, at(2, 0, 4, 1)), 'One §10000 TwoTwo §11000', 'Owo §10000 Two §11000'],
-    // (typed before or after the same letters: that can't be told, it counts as after them)
-    ['types the joined text before it', three, type(0, 0, 'Owo'), 'One §10000 TwoOwo §11000 Three', 'OwoOwo §10000  §11000 Three'],
+    ['types the joined text before it', three, type(0, 0, 'Owo'), 'OwoOne §10000 Two §11000 Three', 'OwoOwo §10000  §11000 Three'],
     ['types what One had after the O', three, type(0, 1, 'ne'), 'Onene §10000 Two §11000 Three', 'Onewo §10000  §11000 Three'],
-    ['types a letter next to the same one', three, type(0, 1, 'w'), 'One §10000 Twwo §11000 Three', 'Owwo §10000  §11000 Three'],
+    ['types a letter next to the same one', three, type(0, 1, 'w'), 'Owne §10000 Two §11000 Three', 'Owwo §10000  §11000 Three'],
     ['deletes a letter next to the same one', para('Oone', A) + para('Two', B) + para('Three'), (x: E) => opDelete(x.ed, at(0, 0, 0, 1)), 'one §10000 Two §11000 Three', 'wo §10000  §11000 Three'],
   ] as const)
     test(`undo and redo in turn after another ${name}: only the text of the deletion comes and goes`, async () => {
@@ -549,8 +548,8 @@ describe('section breaks of joined paragraphs, several editors', () => {
     ['typing in the joined one', type(0, 1, 'x'), 'Oxne §10000 Two §11000 Three', 'One §10000 Two §11000 Three'],
     ['typing in a paragraph the deletion did not touch', type(4, 0, 'x'), 'One §10000 Two §11000 xThree', 'One §10000 Two §11000 Three'],
     ['a deletion', (x: E) => opDelete(x.ed, at(0, 0, 0, 1)), 'ne §10000 Two §11000 Three', 'One §10000 Two §11000 Three'],
-    // (a split, a look: what they are taken back from is another text now, they stay)
-    ['Enter', (x: E) => opEnter(x.ed, at(2, 0)), 'One §10000 Two  §11000 Three', 'One §10000 Two  §11000 Three'],
+    ['Enter', (x: E) => opEnter(x.ed, at(2, 0)), 'One §10000 Two  §11000 Three', 'One §10000 Two §11000 Three'],
+    // (a look: what it is taken back from is another text now, it stays)
     ['formatting', format(at(0, 0, 0, 1)), 'One §10000 Two §11000 Three', 'One §10000 Two §11000 Three'],
     ['formatting of a paragraph the deletion did not touch', format(at(4, 0, 4, 5)), 'One §10000 Two §11000 Three', 'One §10000 Two §11000 Three'],
   ] as const)
@@ -685,8 +684,8 @@ describe('section breaks of joined paragraphs, several editors', () => {
       await r.alike(`One [t] ${typed} End`)
       for (let i = 0; i < 2; i++) {
         a.ed.redo()
-        // (what they typed is no part of what was deleted: it is what is left of the paragraph)
-        await r.alike('Owo YOU End')
+        // (what they typed is no part of what was deleted: it stays where it is among the letters left)
+        await r.alike(o ? 'OwoYOU End' : 'OYOUwo End')
         a.ed.undo()
         await r.alike(`One [t] ${typed} End`)
       }
@@ -770,8 +769,8 @@ describe('section breaks of joined paragraphs, several editors', () => {
     ['of all the text of both', para('XYZ'), at(0, 5, 2, 3), [(x: E) => opDelete(x.ed, at(2, 8, 3, 0))], 'Alpha [t] SubtotalXYZ End', 'Alphatotal XYZ End', 'Alpha [t] SubtotalXYZ End'],
     ['over another table', T + para('XYZ'), at(0, 5, 2, 3), [(x: E) => opDelete(x.ed, at(2, 8, 4, 0))], 'Alpha [t] SubtotalXYZ End', 'Alphatotal XYZ End', 'Alpha [t] SubtotalXYZ End'],
     ['with typing before and after it', para('XYZ'), at(0, 5, 2, 8), [type(2, 3, 'q'), (x: E) => opDelete(x.ed, at(2, 9, 3, 1)), type(2, 1, 'w')], 'Alpha [t] SwubqtotalYZ End', 'Alpha wqYZ End', 'Alpha [t] SwubqtotalYZ End'],
-    ['that is taken back, and typing', para('XYZ'), at(0, 5, 2, 8), [(x: E) => opDelete(x.ed, at(2, 7, 3, 3)), (x: E) => x.ed.undo(), type(2, 3, 'q')], 'Alpha [t] Subqtotal XYZ End', 'Alpha q XYZ End', 'Alpha [t] Subqtotal XYZ End'],
-    ['of a paragraph split before', para('XYZ'), at(0, 5, 2, 8), [(x: E) => opEnter(x.ed, at(2, 3)), (x: E) => opDelete(x.ed, at(2, 3, 3, 0)), type(2, 8, 'q')], 'Alpha [t] Subtotalq XYZ End', 'Alpha q XYZ End', 'Alpha [t] Subtotalq XYZ End'],
+    ['that is taken back, and typing', para('XYZ'), at(0, 5, 2, 8), [(x: E) => opDelete(x.ed, at(2, 7, 3, 3)), (x: E) => x.ed.undo(), type(2, 3, 'q')], 'Alpha [t] Subqtotal XYZ End', 'Alphaq XYZ End', 'Alpha [t] Subqtotal XYZ End'],
+    ['of a paragraph split before', para('XYZ'), at(0, 5, 2, 8), [(x: E) => opEnter(x.ed, at(2, 3)), (x: E) => opDelete(x.ed, at(2, 3, 3, 0)), type(2, 8, 'q')], 'Alpha [t] Subtotalq XYZ End', 'Alphaq XYZ End', 'Alpha [t] Subtotalq XYZ End'],
   ] as const)
     test(`a deletion made again after another's join ${name}`, async () => {
       const r = await room(await bareDocx(para('Alpha') + T + para('Subtotal') + doc + end))
@@ -874,6 +873,46 @@ describe('section breaks of joined paragraphs, several editors', () => {
     expect(shows(a).join(' ')).toBe('One §10000 End')
     r.close()
   })
+
+  // (the breaks are those the parser reads, however the file writes them)
+  const box = `<w:r><w:pict><v:shape style="width:100pt;height:50pt"><v:textbox><w:txbxContent>${cut('in', 'box')}</w:txbxContent></v:textbox></v:shape></w:pict></w:r>`
+  const BR = '<w:br w:type="page"/>'
+  test('the same with the page break in single quotes', async () => {
+    const r = await room(await bareDocx(cut('One', 'Oo', A).replace(BR, "<w:br w:type='page'/>") + para('Two') + para('End'), HEADERS))
+    const [a, b] = r.all
+    opInsert(b.ed, at(0, 3), 'x')
+    await r.quiet()
+    opDelete(a.ed, at(0, 4, 3, 3))
+    await r.agree()
+    b.ed.undo()
+    await r.agree()
+    expect(shows(a).join(' ')).toBe('One §10000 End')
+    r.close()
+  })
+  for (const [name, br, more] of [
+    ['in double quotes', BR, ''],
+    ['in single quotes', "<w:br w:type='page'/>", ''],
+    ['with spaces', '<w:br  w:type = "page" />', ''],
+    ['with a character reference', '<w:br w:type="p&#97;ge"/>', ''],
+    ['of another prefix', `<q:br xmlns:q="http://schemas.openxmlformats.org/wordprocessingml/2006/main" q:type='page'/>`, ''],
+    ['next to a text box with one', BR, box],
+    ['next to text that reads like one', BR, '<w:r><w:t>type="page"</w:t></w:r>'],
+  ] as const)
+    for (const cell of [false, true])
+      test(`a paragraph of ${cell ? 'a cell' : 'the body'} cut by a page break ${name}, with all its parts and without the last`, async () => {
+        const p = cut('One', 'Oo').replace('</w:p>', `${more}</w:p>`).replace(BR, br)
+        const src = await bareDocx((cell ? table([['x']]).replace(para('x'), p) : p) + para('End'))
+        for (const parts of [2, 1]) {
+          const x = await load(src)
+          const [first] = x.st.blocks
+          const all = (first.t === 'tbl' ? first.rows[0].cells[0].blocks : x.st.blocks).filter((b): b is Paragraph => b.t === 'p' && runsText(b.runs as RRun[]) !== 'End')
+          expect(all.length).toBe(2)
+          await x.client.direct('docx.edit', { anchor: all[0].pid!, list: [paraSpec(all.slice(0, parts))] })
+          const xml = await body(await x.client.call('save'))
+          expect([parts, xml.includes(p), xml.includes('<w:t>Oo</w:t>')]).toEqual([parts, parts === 2, parts === 2])
+          x.client.destroy()
+        }
+      })
 
   test('another types the deleted text between undo and redo: theirs stays', async () => {
     const r = await room(await bareDocx(three, HEADERS))

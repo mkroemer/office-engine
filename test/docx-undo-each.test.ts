@@ -8,8 +8,10 @@ import { startCollab } from '../src/collab'
 import { registerHost } from '../src/collab/hosts'
 import { CollabHub } from '../src/collab/hub'
 import { MemoryTransport } from '../src/collab/transport'
+import type { Block } from '../src/core/docx/types'
 import { DocumentClient } from '../src/core/worker/client'
 import { DocxEditor, type DocState } from '../src/react/docx/DocxEditor'
+import { Trace } from '../src/react/docx/trace'
 import { opDelete, opEnter, opInsert } from '../src/react/edit/input'
 import { runsText, type RRun, type Sel } from '../src/react/edit/rich'
 import { bareDocx, para, table } from './docx-builder'
@@ -57,11 +59,13 @@ async function two(src: Blob) {
   await quiet()
   return { a: all[0], b: all[1], quiet, shown, close: () => all.forEach((x) => (x.collab.close(), x.client.destroy())) }
 }
+const T = table([['t']])
+const doc = (...texts: string[]) => texts.map((t) => (t === '[t]' ? T : para(t))).join('')
+type Kept = { log: { out: unknown[]; put: unknown[] }[][]; now: Map<number, unknown[]> }
+const traceOf = (x: E) => (x.ed as unknown as { trace: Kept }).trace
 const at = (a: number, o: number, f = a, p = o): Sel => ({ a: { pa: String(a), o }, f: { pa: String(f), o: p } })
 
 describe('deletions over a table, undone and redone in turn with those of another', () => {
-  const T = table([['t']])
-  const doc = (...texts: string[]) => texts.map((t) => (t === '[t]' ? T : para(t))).join('')
   type Move = [who: 'A' | 'B' | 'both', ...what: ('undo' | 'redo' | Sel)[]]
   const cases: [name: string, src: string, moves: Move[], want: string][] = [
     ['a deletion in what is left', doc('Alpha', '[t]', 'Subtotal', 'XYZ', 'End'), [['A', at(0, 5, 2, 8)], ['A', 'undo'], ['B', at(2, 7, 3, 3)], ['A', 'redo']], 'Alpha | End'],
@@ -176,8 +180,176 @@ test('joins and splits of a long paragraph by another, a deletion over a table i
     opInsert(r.b.ed, at(3, 1), 'x')
     await r.quiet()
   }
-  const { gone, now } = (r.a.ed as unknown as { trace: { gone: { text: string }[]; now: Map<number, unknown[]> } }).trace
-  expect(gone.reduce((s, g) => s + g.text.length, 0)).toBeLessThanOrEqual(100_000)
+  const { log, now } = traceOf(r.a)
+  expect(log.flat().reduce((n, h) => n + h.out.length + h.put.length, 0)).toBeLessThan(200)
   expect([...now.values()].flat().length).toBeLessThan(50)
   r.close()
 })
+
+test('edits without end: what is kept of them has a bound, and so have the paragraphs followed', async () => {
+  const r = await two(await bareDocx(doc('abc', '[t]', 'def', 'end')))
+  opDelete(r.a.ed, at(0, 1, 2, 2))
+  await r.quiet()
+  r.a.ed.undo()
+  await r.quiet()
+  const sizes: number[] = []
+  for (let i = 0; i < 12; i++) {
+    r.a.ed.input.lastSel = at(3, 0)
+    r.a.ed.insertTable(1, 1)
+    await r.quiet()
+    r.a.ed.undo()
+    await r.quiet()
+    sizes.push(traceOf(r.a).now.size, traceOf(r.b).now.size)
+  }
+  expect(Math.max(...sizes)).toBeLessThanOrEqual(4)
+  r.close()
+
+  // (more edits than are kept: an undo of one too long ago counts as typed anew; nothing is lost, and nothing there twice)
+  const trace = new Trace()
+  const p = (text: string) => ({ t: 'p', pid: 1, runs: [{ t: 'text', text, s: {} }] }) as unknown as Block
+  trace.of([p('abcd')])
+  const first = trace.peek(1)
+  trace.changed([p('abcd')], [p('ad')], false, [1, 1])
+  for (let i = 0; i < 40_000; i++) trace.changed([p(i % 2 ? 'axd' : 'ad')], [p(i % 2 ? 'ad' : 'axd')], false, [1, 1])
+  const { log } = trace as unknown as Kept
+  expect(log.flat().reduce((n, h) => n + 1 + h.out.length + h.put.length, 0)).toBeLessThanOrEqual(50_000)
+  trace.changed([p('ad')], [p('abcd')], true, [1, 1])
+  const ids = trace.peek(1).flatMap((s) => Array.from({ length: s.n }, (_, i) => s.id + i))
+  expect([ids.length, new Set(ids).size, ids[0], ids[3]]).toEqual([4, 4, first[0].id, first[0].id + 3])
+  expect(ids[1]).toBeGreaterThan(2 ** 40)
+})
+
+// what each reads like may not tell whose it is, and a character may be of several units
+describe('a deletion over a table made again after another took text out and put some in', () => {
+  type Move = (r: Awaited<ReturnType<typeof two>>) => void
+  const again: Move[] = [(r) => opDelete(r.a.ed, at(0, 1, 2, 3)), (r) => r.a.ed.undo()]
+  const redo: Move = (r) => r.a.ed.redo()
+  const many = 'b'.repeat(100_001)
+  const cases: [name: string, src: string, moves: Move[], want: string][] = [
+    ['an emoji for one that begins alike', doc('a😀', '[t]', 'xyz', 'ghi'), [...again, (r) => opInsert(r.b.ed, at(0, 1, 0, 3), '😁'), redo], 'a😁 | ghi'],
+    ['a letter with another accent', doc('ae\u0301', '[t]', 'xyz', 'ghi'), [...again, (r) => opInsert(r.b.ed, at(0, 1, 0, 3), 'e\u0300'), redo], 'ae\u0300 | ghi'],
+    ['an emoji of several', doc('a👩‍💻', '[t]', 'xyz', 'ghi'), [...again, (r) => opInsert(r.b.ed, at(0, 1, 0, 6), '👩‍🚀'), redo], 'a👩‍🚀 | ghi'],
+    ['the same letters typed elsewhere', doc('abc', '[t]', 'def', 'ghi'), [...again, (r) => opDelete(r.b.ed, at(0, 1, 0, 3)), (r) => opInsert(r.b.ed, at(0, 0), 'bc'), redo], 'bca | ghi'],
+    ['the same letters typed at the same place', doc('abc', '[t]', 'def', 'ghi'), [...again, (r) => opDelete(r.b.ed, at(0, 1, 0, 3)), (r) => opInsert(r.b.ed, at(0, 1), 'bc'), redo], 'abc | ghi'],
+    ['the same letters brought back by an undo', doc('abc', '[t]', 'def', 'ghi'), [...again, (r) => opDelete(r.b.ed, at(0, 1, 0, 3)), (r) => r.b.ed.undo(), redo], 'a | ghi'],
+    ['the letters of several paragraphs typed anew', doc('abc', '[t]', 'def', 'ghi', 'end'), [...again, (r) => opDelete(r.b.ed, at(2, 1, 3, 2)), (r) => opInsert(r.b.ed, at(3, 0), 'ef'), redo], 'a | i | efend'],
+    ['very much text, brought back', doc('abc', '[t]', many, 'ghi'), [(r) => opDelete(r.a.ed, at(0, 1, 2, many.length)), again[1], (r) => opDelete(r.b.ed, at(2, 0, 2, many.length)), (r) => r.b.ed.undo(), redo], 'a | ghi'],
+  ]
+  for (const [name, src, moves, want] of cases)
+    test(name, async () => {
+      const r = await two(await bareDocx(src))
+      for (const move of moves) {
+        move(r)
+        await r.quiet()
+      }
+      expect(await r.shown()).toBe(want)
+      r.close()
+    }, 60_000)
+})
+
+/**
+ * Steps of all kinds in turn, of both editors, among them undo and redo, in texts with the same letters again and again:
+ * after each step both editors and both files show the exact result. A paragraph start or a character is there if and only if
+ * the edit that put it in is in force and none that took it out is.
+ */
+test('random steps of two editors in turn', async () => {
+  interface Item {
+    ch: string
+    by?: Edit
+  }
+  interface Edit {
+    on: boolean
+    cut: Set<Item>
+  }
+  const texts = [
+    ['ab', '[t]', 'ba', 'ab'],
+    ['a😀b', '[t]', '😀a', 'b😁'],
+  ]
+  // (some of any kind, and those that were wrong when the letters told what an undo brought back)
+  for (const seed of [1, 2, 3, 4, 5, 6, 57, 62, 66, 70, 103, 126, 130, 151, 175, 194, 201, 202, 217, 268, 315, 322, 354, 362]) {
+    let x = seed * 7919 + 13
+    const random = () => (x = (Math.imul(x, 1103515245) + 12345) >>> 0) / 2 ** 32
+    const pick = <T>(l: T[]) => l[Math.floor(random() * l.length)]
+    const text = texts[seed % 2]
+    const r = await two(await bareDocx(doc(...text)))
+    // (what is put in stands after the character before it, or before the one after it: either is right)
+    const order: Item[][] = [text.flatMap((t) => (t === '[t]' ? [{ ch: t }] : ['^', ...t].map((ch) => ({ ch })))), []]
+    order[1] = [...order[0]]
+    const edits: Edit[] = []
+    const there = (l: Item[]) => l.filter((i) => (!i.by || i.by.on) && !edits.some((e) => e.on && e.cut.has(i)))
+    const render = (l: Item[]) => there(l).map((i) => (i.ch === '^' || i.ch === '[t]' ? ` | ${i.ch}` : i.ch)).join('').replaceAll('^', '').slice(3)
+    const done: Edit[][] = [[], []]
+    const undone: Edit[][] = [[], []]
+    let last = 'ab'
+    const said: string[] = [String(seed)]
+    for (let k = 0; k < 8; k++) {
+      const u = k < 2 ? 0 : Math.floor(random() * 2)
+      const { ed } = [r.a, r.b][u]
+      // (typing does not go on with the step before)
+      const top = (ed as unknown as { history: { t: number }[] }).history.at(-1)
+      if (top) top.t = 0
+      const w = k === 1 ? 0 : k ? random() : 1
+      if (w < 0.25 && done[u].length) {
+        const e = done[u].pop()!
+        undone[u].push(e)
+        e.on = false
+        said.push(`${u} undo`)
+        ed.undo()
+      } else if (w < 0.5 && undone[u].length) {
+        // (of what both took out, only the one who did so first knows)
+        if ([...undone[u].at(-1)!.cut].some((i) => edits.some((e) => e.on && e.cut.has(i)))) break
+        const e = undone[u].pop()!
+        done[u].push(e)
+        e.on = true
+        said.push(`${u} redo`)
+        ed.redo()
+      } else {
+        const list = there(order[0])
+        let [bi, o] = [-1, 0]
+        const places = list.flatMap((i, n) => {
+          if (i.ch === '^' || i.ch === '[t]') [bi, o] = [bi + 1, 0]
+          else o += i.ch.length
+          return i.ch === '[t]' ? [] : [{ bi, o, n }]
+        })
+        const between = (a: { n: number }, f: { n: number }) => list.slice(a.n + 1, f.n + 1)
+        const ranges = (ok: (l: string[]) => boolean) => places.flatMap((a, i) => places.slice(i + 1).filter((f) => ok(between(a, f).map((y) => y.ch))).map((f) => [a, f]))
+        const inside = ranges((l) => l.length < 4 && !l.some((c) => c === '^' || c === '[t]'))
+        const p = pick(places)
+        const q = k ? random() : 0
+        const some = () => pick([last, pick(['a', 'b', '😀', 'x']), 'ba'])
+        const [[a, f], put] = ((): [typeof places, string] => {
+          if (q < 0.25) return [pick(ranges((l) => l.includes('[t]'))) ?? [p, p], '']
+          if (q < 0.45) return [pick(inside) ?? [p, p], '']
+          if (q < 0.65) return [[p, p], some()]
+          if (q < 0.8) return [pick(inside) ?? [p, p], some()]
+          if (q < 0.9) return [[p, p], '^']
+          return [pick(ranges((l) => l.join() === '^')) ?? [p, p], '']
+        })()
+        const cut = between(a, f)
+        const sel = at(a.bi, a.o, f.bi, f.o)
+        if (!put && !cut.length) {
+          // (a look: the text stays)
+          ed.input.lastSel = inside.length ? at(inside[0][0].bi, inside[0][0].o, inside[0][1].bi, inside[0][1].o) : sel
+          if (q < 0.9) ed.toggle('b')
+          else ed.toggleList('bullet')
+        } else if (put === '^') opEnter(ed, sel)
+        else if (put) opInsert(ed, sel, put)
+        else opDelete(ed, sel)
+        said.push(`${u} ${JSON.stringify([a.bi, a.o, f.bi, f.o])} ${put}`)
+        const e: Edit = { on: true, cut: new Set(cut) }
+        const items = [...put].map((ch): Item => ({ ch, by: e }))
+        const next = list[f.n + 1]
+        order[0].splice(order[0].indexOf(list[a.n]) + 1, 0, ...items)
+        order[1].splice(next ? order[1].indexOf(next) : order[1].length, 0, ...items)
+        if (cut.some((i) => i.ch !== '^' && i.ch !== '[t]')) last = cut.map((i) => i.ch).join('').replace(/\^|\[t\]/g, '')
+        edits.push(e)
+        done[u].push(e)
+        undone[u] = []
+      }
+      const got = await r.shown()
+      const wants = order.map(render)
+      if (!wants.includes(got)) expect(`${said.join(', ')}: ${got}`).toBe(`${said.join(', ')}: ${wants[0]}`)
+    }
+    r.close()
+  }
+}, 120_000)

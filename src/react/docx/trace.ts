@@ -61,25 +61,40 @@ function unitsOf(blocks: Block[]): Unit[] {
 
 /** the numbers from here on are of characters put in while the paragraph was followed */
 const TYPED = 2 ** 40
-/** the most characters of deleted text kept, to know it again when its deletion is taken back */
-const KEPT = 100_000
+/** the most pieces kept of what edits took out and put in (the last edit is kept whatever its size) */
+const KEPT = 50_000
 
-interface Gone {
-  pid: number
-  /** this editor's, else another's */
-  mine: boolean
-  /** of a step that knows itself what it took out: only another who brings back the whole paragraph may bring this back */
-  own: boolean
-  text: string
-  ids: Span[]
+/** a character (its first number), a block (see `idsOf`), or the end of one */
+type Mark = number | string
+/** text an edit took out: its characters, and what they read */
+interface Text extends Span {
+  hash: number
 }
+/** one place of an edit: between `prev` and `next`, `out` was and `put` is */
+export interface Hunk {
+  prev?: Mark
+  next?: Mark
+  out: (string | Text)[]
+  put: (string | Span)[]
+}
+const endOf = (key: string) => '$' + key
+
+/** some text of a paragraph, or the block it begins with */
+type Tok = string | (Span & { text: string })
 
 export class Trace {
   private next = 1
   private nextTyped = TYPED
   private now: Spans = new Map()
-  /** what edits took out of the paragraphs, the last one last */
-  private gone: Gone[] = []
+  /**
+   * What the edits did, the last one last: an undo or a redo is known by it. Not the text, only its numbers and a hash. An
+   * edit too long ago to be here is not known when it is taken back: its text is then as if typed anew, and stays when a
+   * step is made again that took it out. Nothing is lost, and nothing is there twice.
+   */
+  private log: Hunk[][] = []
+  private size = 0
+  /** the blocks edits of the log took away */
+  private away = new Set<string>()
 
   /** there are steps to follow the characters for */
   on = false
@@ -87,7 +102,9 @@ export class Trace {
   clear() {
     this.on = false
     this.now.clear()
-    this.gone = []
+    this.log = []
+    this.size = 0
+    this.away.clear()
   }
 
   private fresh(n: number): Span[] {
@@ -118,22 +135,13 @@ export class Trace {
     return out
   }
 
-  /** a step put these there */
-  set(ids: Spans) {
-    // (a guess of `back` may have had some of them elsewhere: each is in one place)
+  /** a step put these there, in the place of `before` */
+  set(ids: Spans, before: Block[] = []) {
+    for (const b of before) if (b.t === 'p') this.now.delete(b.pid!)
+    // (a guess may have had some of them elsewhere: each is in one place)
     const put = all([...ids.values()].flat())
     const cuts = cutter([put])
     for (const [pid, spans] of this.now) if (!ids.has(pid) && spans.some((s) => has(put, s))) this.now.set(pid, cuts(spans).flatMap((s) => (has(put, s) ? this.fresh(s.n) : [s])))
-    this.gone = this.gone.flatMap((g) => {
-      if (!g.ids.some((s) => has(put, s))) return [g]
-      const rest: Gone = { ...g, text: '', ids: [] }
-      let at = 0
-      for (const s of cuts(g.ids)) {
-        if (!has(put, s)) (push(rest.ids, s.id, s.n), (rest.text += g.text.slice(at, at + s.n)))
-        at += s.n
-      }
-      return rest.text ? [rest] : []
-    })
     for (const [pid, spans] of ids) this.now.set(pid, spans)
   }
 
@@ -144,148 +152,489 @@ export class Trace {
     return { took, put: minus(b, a), known: { chars: all([...a.chars, ...b.chars]), units: [...a.units, ...b.units] }, out: took, sides: { before: was, after: this.of(after) }, order: [...inOrder(before, was), ...inOrder(after, this.of(after))] }
   }
 
-  /** an edit put `next` in the place of `before` in the document (`own`: a step that knows itself what it takes out) */
-  changed(before: Block[], next: Block[], mine: boolean, own = false) {
-    const [was, now] = [unitsOf(before), unitsOf(next)]
+  /** an edit put `next` in the place of `before` in the document (`back`: an undo or a redo; what a person typed is always new) */
+  changed(before: Block[], next: Block[], back: boolean, keep?: Keep): Hunk[] | undefined {
     if (!this.on) return
-    // (what is the same at both ends, of a look given to many, is left out)
-    const alike = (a: Unit | undefined, b: Unit | undefined) => !!a && !!b && a.key === b.key && linesOf(a.blocks) === linesOf(b.blocks)
-    while (alike(was[0], now[0])) (was.shift(), now.shift())
-    while (alike(was[was.length - 1], now[now.length - 1])) (was.pop(), now.pop())
-    if (![...was, ...now].some((u) => this.now.has(u.pid!) || this.gone.some((g) => g.pid === u.pid))) return
-    const old = this.of(was.flatMap((u) => u.blocks))
-    // (typing: only at one place of one paragraph)
-    const pid = was.length === 1 && now.length === 1 && was[0].key === now[0].key ? was[0].pid : undefined
-    if (pid !== undefined) {
-      const [a, b] = [linesOf(was[0].blocks), linesOf(now[0].blocks)]
-      const d = textDiff(a, b)!
-      if (!d.del || !d.ins) {
-        const ids = old.get(pid)!
-        const put = d.ins ? (this.back(b.slice(d.at, d.at + d.ins), pid, mine) ?? this.typed(d.ins)) : []
-        const spans: Span[] = []
-        for (const s of [...cut(ids, 0, d.at), ...put, ...cut(ids, d.at + d.del, a.length)]) push(spans, s.id, s.n)
-        this.now.set(pid, spans)
-        return this.went(d.del ? [{ pid, mine, own, text: a.slice(d.at, d.at + d.del), ids: cut(ids, d.at, d.del) }] : [])
-      }
+    const [was, now] = [unitsOf(before), unitsOf(next)]
+    const followed = () => [...was, ...now].some((u) => this.now.has(u.pid!) || this.away.has(u.key))
+    if (!followed()) return
+    const list = () => {
+      const old = this.of(was.flatMap((u) => u.blocks))
+      const seq = was.flatMap((u): Tok[] => {
+        if (u.pid === undefined) return [u.key]
+        const text = linesOf(u.blocks)
+        let at = 0
+        return [u.key, ...old.get(u.pid)!.map((s) => ({ ...s, text: text.slice(at, (at += s.n)) }))]
+      })
+      return [seq, now.map((u) => ({ key: u.key, pid: u.pid, text: u.pid === undefined ? '' : linesOf(u.blocks) }))] as const
     }
-    // in both: the characters and the blocks, one after the other
-    const flat = (units: Unit[]) => {
-      const toks: string[] = []
-      const of: number[] = []
-      for (const u of units) {
-        toks.push(u.key)
-        of.push(-1)
-        if (u.pid === undefined) continue
-        for (const c of linesOf(u.blocks).split('')) (toks.push(c), of.push(u.pid))
-      }
-      return { toks, of }
+    let found = back ? this.known(...list()) : undefined
+    if (!found) {
+      // (what is the same at both ends, of a look given to many, is left out)
+      const alike = (a: Unit | undefined, b: Unit | undefined) => !!a && !!b && a.key === b.key && linesOf(a.blocks) === linesOf(b.blocks)
+      const told = keep && ends(was, now, keep)
+      while (!told && alike(was[0], now[0])) (was.shift(), now.shift())
+      while (!told && alike(was[was.length - 1], now[now.length - 1])) (was.pop(), now.pop())
+      if (!followed()) return
+      found = this.compare(was, ...list(), back, told)
     }
-    const [v, w] = [flat(was), flat(now)]
-    const from: number[] = []
-    for (const u of was) {
-      from.push(0)
-      for (const s of (u.pid === undefined ? undefined : old.get(u.pid)) ?? []) for (let i = 0; i < s.n; i++) from.push(s.id + i)
-    }
-    const to = new Array<number>(w.toks.length).fill(0)
-    const kept = new Array<boolean>(v.toks.length).fill(false)
-    align(v.toks, w.toks, (i, j) => {
-      to[j] = from[i]
-      kept[i] = true
-    })
-    // what went, by the paragraph it was in
-    const went: Gone[] = []
-    v.toks.forEach((c, i) => {
-      if (kept[i] || !from[i]) return
-      let g = went[went.length - 1]
-      if (g?.pid !== v.of[i]) went.push((g = { pid: v.of[i], mine, own, text: '', ids: [] }))
-      g.text += c
-      push(g.ids, from[i], 1)
-    })
-    // what came: text that went before, else new
-    const typed = went.length < 2 && was.length === now.length && was.every((u, i) => u.key === now[i].key) && v.toks.every((_, i) => kept[i] || v.of[i] === went[0].pid)
-    const there = new Set(was.map((u) => u.pid))
-    for (let j = 0; j < to.length; ) {
-      if (to[j] || w.of[j] < 0) {
-        j++
-        continue
-      }
-      let k = j
-      while (k < to.length && !to[k] && w.of[k] === w.of[j]) k++
-      const ids = this.back(w.toks.slice(j, k).join(''), w.of[j], mine, typed ? undefined : went, !there.has(w.of[j])) ?? this.typed(k - j)
-      for (const s of ids) for (let i = 0; i < s.n; i++) to[j++] = s.id + i
-    }
+    const { ids, hunks } = found
     for (const u of was) if (u.pid !== undefined) this.now.delete(u.pid)
-    for (const u of now) if (u.pid !== undefined) this.now.set(u.pid, [])
-    w.of.forEach((pid, j) => pid >= 0 && push(this.now.get(pid)!, to[j], 1))
-    this.went(went.filter((g) => g.text))
+    for (const [pid, spans] of ids) this.now.set(pid, spans)
+    return this.keep(hunks)
   }
 
-  private went(gone: Gone[]) {
-    this.gone.push(...gone)
-    let size = 0
-    let i = this.gone.length
-    while (i > 0 && (size += this.gone[i - 1].text.length) <= KEPT) i--
-    this.gone.splice(0, i)
+  /** the characters `x` in paragraph `pid`: where, and how many in a row */
+  find(pid: number | undefined, x: Span): [at: number, n: number][] {
+    const out: [number, number][] = []
+    let at = 0
+    for (const s of cutter([[x]])(this.peek(pid))) {
+      if (has([x], s)) out.push([at, s.n])
+      at += s.n
+    }
+    return out
   }
 
-  /**
-   * the characters `text`, put in paragraph `pid`, when they are not new: text the same editor took out of it before, or,
-   * where an edit changed more than one paragraph, pieces of what it took out there (`went`) and of what went before
-   */
-  private back(text: string, pid: number, mine: boolean, went?: Gone[], whole = false): Span[] | undefined {
-    const k = whole ? this.gone.findIndex((g) => g.own && g.pid === pid && g.text === text) : -1
-    if (k >= 0) return this.gone.splice(k, 1)[0].ids
-    const from = this.gone.filter((g) => !g.own && g.mine === mine && (went || (g.pid === pid && g.text === text)))
-    if (went) from.push(...went)
-    const all = from.map((g) => g.text).join('\0')
-    const found: [number, number][] = []
-    for (let j = 0; j < text.length; ) {
-      // the longest piece from here on
-      let [lo, hi] = [0, text.length - j]
-      while (lo < hi) {
-        const m = (lo + hi + 1) >> 1
-        if (all.includes(text.slice(j, j + m))) lo = m
-        else hi = m - 1
+  private keep(hunks: Hunk[]): Hunk[] {
+    const size = (l: Hunk[]) => l.reduce((n, h) => n + 1 + h.out.length + h.put.length, 0)
+    const [h] = hunks
+    const last = this.log[this.log.length - 1]
+    // (typing on: one edit)
+    if (hunks.length === 1 && !h.out.length && last?.length === 1 && !last[0].out.length) {
+      const [a, b] = [last[0].put[last[0].put.length - 1], h.put[0]]
+      if (typeof a === 'object' && typeof b === 'object' && h.put.length === 1 && h.prev === a.id + a.n - 1 && b.id === a.id + a.n) {
+        a.n += b.n
+        return last
       }
-      if (!lo || found.length === PIECES) return went && this.moved(text, went)
-      found.push([all.lastIndexOf(text.slice(j, j + lo)), lo])
-      j += lo
     }
-    const order = found.map((_, k) => k).sort((x, y) => found[y][0] - found[x][0])
-    if (order.some((k, i) => i && found[k][0] + found[k][1] > found[order[i - 1]][0])) return undefined
-    // (each only once: taken out of where it was found, the last first)
-    const pieces: Span[][] = []
-    let i = from.length - 1
-    let start = all.length - (from[i]?.text.length ?? 0)
-    for (const k of order) {
-      const [at, n] = found[k]
-      while (start > at) start -= from[--i].text.length + 1
-      const g = from[i]
-      const a = at - start
-      pieces[k] = cut(g.ids, a, n)
-      g.ids = [...cut(g.ids, 0, a), ...cut(g.ids, a + n, g.text.length)]
-      g.text = g.text.slice(0, a) + g.text.slice(a + n)
-    }
-    this.gone = this.gone.filter((g) => g.text)
-    return pieces.flat()
+    if (!hunks.length) return hunks
+    this.log.push(hunks)
+    this.size += size(hunks)
+    for (const h of hunks) for (const x of h.out) if (typeof x === 'string') this.away.add(x)
+    if (this.size <= KEPT) return hunks
+    let i = 0
+    while (i < this.log.length - 1 && this.size > KEPT / 2) this.size -= size(this.log[i++])
+    this.log.splice(0, i)
+    this.away = new Set(this.log.flatMap((l) => l.flatMap((h) => h.out.filter((x) => typeof x === 'string'))))
+    return hunks
   }
 
-  /** the characters `text` that begin or end with all that went from another paragraph (what is before or after it is new) */
-  private moved(text: string, went: Gone[]): Span[] | undefined {
-    for (const g of went) {
-      const n = text.length - g.text.length
-      const at = !g.text ? -1 : text.endsWith(g.text) ? n : text.startsWith(g.text) ? 0 : -1
-      if (at < 0) continue
-      const ids = [...this.typed(at), ...g.ids, ...this.typed(n - at)]
-      Object.assign(g, { text: '', ids: [] })
-      return ids
+  /** the edit of the log that gives `texts` when taken back in `seq` */
+  private known(seq: Tok[], texts: { key: string; pid?: number; text: string }[]): { ids: Spans; hunks: Hunk[] } | undefined {
+    const size = (l: (string | Span)[]) => l.reduce((n, x) => n + (typeof x === 'string' ? 0 : x.n), 0)
+    const more = texts.reduce((n, u) => n + u.text.length, 0) - size(seq)
+    for (let i = this.log.length - 1, tries = 0; i >= 0 && tries < 50; i--) {
+      const hunks = this.log[i]
+      const [out, put] = [hunks.reduce((n, h) => n + size(h.out), 0), hunks.reduce((n, h) => n + size(h.put), 0)]
+      if (more > out || more < out - put) continue
+      tries++
+      const spans = hunks.flatMap((h) => h.out.filter((x) => typeof x === 'object'))
+      if (this.present(spans, hunks.flatMap((h) => h.put.filter((x) => typeof x === 'object')))) continue
+      for (const place of hunks.length > 1 ? (['prev'] as const) : (['prev', 'next', 'end', 'start'] as const)) {
+        const list = takeBack(seq, hunks, place)
+        const keys = new Map(hunks.flatMap((h) => h.out.flatMap((x): [string, string][] => (typeof x === 'string' ? [[x, x]] : []))))
+        const ids = list && fits(list, texts, keys)
+        if (!ids) continue
+        this.log.splice(i, 1)
+        this.size -= hunks.reduce((n, h) => n + 1 + h.out.length + h.put.length, 0)
+        // (the other way round, for the redo)
+        const read = (s: Span): Text[] =>
+          seq.flatMap((x) => {
+            const [a, z] = typeof x === 'string' ? [0, 0] : [Math.max(x.id, s.id), Math.min(x.id + x.n, s.id + s.n)]
+            return typeof x === 'object' && a < z ? [{ id: a, n: z - a, hash: hashOf(x.text.slice(a - x.id, z - x.id)) }] : []
+          })
+        return { ids, hunks: hunks.map((h) => ({ prev: h.prev, next: h.next, out: h.put.flatMap((x): (string | Text)[] => (typeof x === 'string' ? [x] : read(x))), put: h.out.map((x) => (typeof x === 'string' ? keys.get(x)! : { id: x.id, n: x.n })) })) }
+      }
     }
     return undefined
   }
+
+  /** whether one of `spans` is in the document (`but`: those that go) */
+  private present(spans: Span[], but: Span[] = []): boolean {
+    if (!spans.length) return false
+    const [want, go] = [all(spans), all(but)]
+    const cuts = cutter([want, go])
+    for (const l of this.now.values()) if (l.some((s) => has(want, s)) && cuts(l).some((s) => has(want, s) && !has(go, s))) return true
+    return false
+  }
+
+  /** what stayed and what is new, told by the texts: each character that stayed keeps its number */
+  private compare(was: Unit[], seq: Tok[], texts: { key: string; pid?: number; text: string }[], back: boolean, told?: Told): { ids: Spans; hunks: Hunk[] } {
+    // (one place of one paragraph: without a list of all its characters)
+    const one = !told?.mid.length && was.length === 1 && texts.length === 1 && was[0].key === texts[0].key && seq.length > 0 && texts[0].pid !== undefined
+    const v: Atom[] = []
+    const w: Atom[] = []
+    const pairs: [number, number][] = []
+    /** the characters from `x` to `y` of a paragraph, those with numbers in a row as one */
+    const range = (old: Span[], text: string, x: number, y: number) => cut(old, x, y - x).map((s): Atom => ({ ...s, text: text.slice(x, (x += s.n)) }))
+    if (one) {
+      const [a, b] = [linesOf(was[0].blocks), texts[0].text]
+      const d = told ? { at: told.head, del: a.length - told.head - told.tail, ins: b.length - told.head - told.tail } : replaced(a, b)
+      const old = seq.slice(1) as Span[]
+      const [head, tail] = [range(old, a, 0, d.at), range(old, a, d.at + d.del, a.length)]
+      v.push({ key: was[0].key }, ...head, ...range(old, a, d.at, d.at + d.del), ...tail)
+      w.push({ key: was[0].key }, ...head)
+      if (d.ins) w.push({ n: d.ins, text: b.slice(d.at, d.at + d.ins) })
+      w.push(...tail)
+      for (let i = 0; i <= head.length; i++) pairs.push([i, i])
+      for (let i = tail.length; i > 0; i--) pairs.push([v.length - i, w.length - i])
+    } else {
+      // (of all that stays at both ends pieces will do; between them, when it is not known what stays, each character)
+      const far = told ?? alikeAt(was, texts)
+      const old: Span[][] = []
+      for (const x of seq) typeof x === 'string' ? old.push([]) : old[old.length - 1].push(x)
+      const each = (l: Atom[]): Atom[] => (told && !told.mid.length ? l : l.flatMap(({ id, text }) => Array.from(text!, (c) => ({ id: id === undefined ? id : (id += c.length) - c.length, n: c.length, text: c }))))
+      let [head, tail]: Atom[][] = [[], []]
+      was.forEach((u, i) => {
+        const text = u.pid === undefined ? '' : linesOf(u.blocks)
+        const [a, b] = [i ? 0 : far.head, text.length - (i === was.length - 1 ? far.tail : 0)]
+        if (!i) head = range(old[i], text, 0, a)
+        if (i === was.length - 1) tail = range(old[i], text, b, text.length)
+        v.push({ key: u.key }, ...(i ? [] : head))
+        for (const x of each(range(old[i], text, a, b))) v.push(x)
+        if (i === was.length - 1) v.push(...tail)
+      })
+      const again = (l: Atom[]) => l.map(({ n, text }): Atom => ({ n, text }))
+      texts.forEach((u, i) => {
+        const end = far.first ? !i : i === texts.length - 1
+        const text = u.text.slice(i ? 0 : far.head, u.text.length - (end ? far.tail : 0))
+        w.push({ key: u.key }, ...(i ? [] : again(head)))
+        for (const x of text ? each([{ n: text.length, text }]) : []) w.push(x)
+        if (end) w.push(...again(tail))
+      })
+      const same = (i: number, j: number) => {
+        w[j].id = v[i].id
+        pairs.push([i, j])
+      }
+      if (!told) align(v.map(name), w.map(name), same)
+      else {
+        // (all between what it left went: only blocks stay)
+        const from = (l: Atom[], n: number) => {
+          let i = 1
+          for (; n > 0; i++) n -= l[i].n!
+          return i
+        }
+        const until = (l: Atom[], to: number, n: number) => {
+          for (; n > 0; to--) n -= l[to - 1].n!
+          return to
+        }
+        const i0 = from(v, told.head)
+        const i1 = until(v, v.length, told.tail)
+        // (the end of the last paragraph may have gone to the first one, before a section break that stays)
+        const second = w.findIndex((x, j) => j > 0 && x.key !== undefined)
+        const end = told.first && second > 0 ? second : w.length
+        const j1 = until(w, end, told.tail)
+        for (let i = 0; i < i0; i++) same(i, i)
+        if (end === w.length) for (let k = 0; i1 + k < v.length; k++) same(i1 + k, j1 + k)
+        else for (let k = 0; i1 + k < v.length; k++) w[j1 + k].id = v[i1 + k].id
+        const spots = (l: Atom[]) => {
+          const out: number[] = []
+          let at = 0
+          l.forEach((x, i) => x.key === undefined && ((out[at] = i), (at += x.n!)))
+          return out
+        }
+        const [vs, ws] = told.mid.length ? [spots(v), spots(w)] : []
+        for (let k = 0; k < told.mid.length; k += 3) for (let n = 0; n < told.mid[k + 2]; n++) if (vs![told.mid[k] + n] !== undefined) w[ws![told.mid[k + 1] + n]].id = v[vs![told.mid[k] + n]].id
+        let i = i0
+        for (let j = i0; j < w.length; j++) {
+          const x = w[j].key === undefined ? -1 : v.findIndex((y, k) => k >= i && k < i1 && y.key === w[j].key)
+          if (x < 0) continue
+          same(x, j)
+          i = x + 1
+        }
+      }
+      pairs.sort((a, b) => a[0] - b[0])
+    }
+    const mark = (l: Atom[], i: number, last = false): Mark | undefined => {
+      const x = l[i] as Atom | undefined
+      return !x ? undefined : (x.key ?? (x.id === undefined ? undefined : last ? x.id + x.n! - 1 : x.id))
+    }
+    /** what comes at `i`: a character, or the end of the block */
+    const after = (l: Atom[], i: number): Mark | undefined => {
+      if (i < l.length && l[i].key === undefined) return mark(l, i)
+      while (--i >= 0) if (l[i].key !== undefined) return endOf(l[i].key!)
+      return undefined
+    }
+    // the places: what went and what came between two that stayed
+    const places: { i: number; i1: number; j: number; j1: number }[] = []
+    let [i, j] = [0, 0]
+    for (const [a, b] of [...pairs, [v.length, w.length]]) {
+      if (a > i || b > j) places.push({ i, i1: a, j, j1: b })
+      ;[i, j] = [a + 1, b + 1]
+    }
+    // text that went from the end of one paragraph to the end of another, past a block that stays (a deletion over a
+    // section break leaves it)
+    const runs = (l: Atom[], from: number, to: number) => {
+      const out: [number, number][] = []
+      for (let k = from; k < to; k++) if (l[k].key === undefined) (k > from && l[k - 1].key === undefined && out.length ? out[out.length - 1] : (out[out.push([k, k]) - 1] as [number, number]))[1] = k + 1
+      return out
+    }
+    const ends = (l: Atom[], k: number) => k === l.length || l[k].key !== undefined
+    const moved = new Set<number>()
+    const away = places.flatMap((p) => runs(v, p.i, p.i1)).filter(([, e]) => ends(v, e))
+    const came = places.flatMap((p) => runs(w, p.j, p.j1))
+    if (!one && !told)
+      for (const [a, e] of came.filter(([, e]) => ends(w, e)))
+        for (const [x, y] of away) {
+          let n = 0
+          while (e - n > a && y - n > x && !moved.has(y - n - 1) && v[y - n - 1].text === w[e - n - 1].text) n++
+          for (let k = 1; k <= n; k++) {
+            w[e - k].id = v[y - k].id
+            moved.add(y - k)
+          }
+          if (n) break
+        }
+    // what an undo or a redo brings back where it was, else it is new
+    const used = new Set<Text>()
+    for (const [a, e] of came) {
+      for (let k = a; k < e; ) {
+        if (w[k].id !== undefined) {
+          k++
+          continue
+        }
+        let z = k
+        let str = ''
+        while (z < e && w[z].id === undefined) str += w[z++].text
+        const spans = (back ? this.back(str, mark(w, k - 1, true), after(w, z), used) : undefined) ?? this.typed(str.length)
+        let at = 0
+        for (; k < z; k++) {
+          const part = cut(spans, at, w[k].n!)
+          w[k].spans = part
+          w[k].id = part[0].id
+          at += w[k].n!
+        }
+      }
+    }
+    const ids: Spans = new Map()
+    let to: Span[] = []
+    let u = 0
+    for (const x of w) {
+      if (x.key !== undefined) {
+        to = []
+        const { pid } = texts[u++]
+        if (pid !== undefined) ids.set(pid, to)
+      } else for (const s of x.spans ?? [{ id: x.id!, n: x.n! }]) push(to, s.id, s.n)
+    }
+    const hunks = places.map((p): Hunk => {
+      const out: Hunk['out'] = []
+      let gone: { spans: Span[]; text: string } | undefined
+      const flush = () => {
+        let at = 0
+        for (const s of gone?.spans ?? []) out.push({ ...s, hash: hashOf(gone!.text.slice(at, (at += s.n))) })
+        gone = undefined
+      }
+      for (let k = p.i; k < p.i1; k++) {
+        const x = v[k]
+        if (x.key !== undefined) (flush(), out.push(x.key))
+        else {
+          gone ??= { spans: [], text: '' }
+          push(gone.spans, x.id!, x.n!)
+          gone.text += x.text
+        }
+      }
+      flush()
+      const put: Hunk['put'] = []
+      let came: Span[] | undefined
+      for (let k = p.j; k < p.j1; k++) {
+        const x = w[k]
+        if (x.key !== undefined) (put.push(...(came ?? []), x.key), (came = undefined))
+        else for (const s of x.spans ?? [{ id: x.id!, n: x.n! }]) push((came ??= []), s.id, s.n)
+      }
+      put.push(...(came ?? []))
+      return { prev: mark(v, p.i - 1, true), next: after(v, p.i1), out, put }
+    })
+    return { ids, hunks }
+  }
+
+  /** the numbers of `text`, which an undo or a redo put between `prev` and `next`: of the pieces that edits took out right there */
+  private back(text: string, prev: Mark | undefined, next: Mark | undefined, used: Set<Text>): Span[] | undefined {
+    const pieces = this.log.flatMap((l) => l.flatMap((h) => h.out.flatMap((x, i) => (typeof x === 'object' ? [{ x, prev: i ? lastOf(h.out[i - 1]) : h.prev, next: i + 1 < h.out.length ? firstOf(h.out, i + 1) : h.next }] : []))))
+    const head: Span[] = []
+    const tail: Span[] = []
+    let [a, z] = [0, text.length]
+    const take = (from: 'prev' | 'next', mark: Mark | undefined) => {
+      for (let i = pieces.length - 1; mark !== undefined && i >= 0; i--) {
+        const { x } = pieces[i]
+        if (pieces[i][from] !== mark || x.n > z - a || used.has(x) || hashOf(from === 'prev' ? text.slice(a, a + x.n) : text.slice(z - x.n, z)) !== x.hash || this.present([x])) continue
+        used.add(x)
+        return x
+      }
+      return undefined
+    }
+    for (let x = take('prev', prev); x; x = a < z ? take('prev', x.id + x.n - 1) : undefined) (head.push({ id: x.id, n: x.n }), (a += x.n))
+    for (let x = a < z ? take('next', next) : undefined; x; x = a < z ? take('next', x.id) : undefined) (tail.unshift({ id: x.id, n: x.n }), (z -= x.n))
+    return head.length || tail.length ? [...head, ...this.typed(z - a), ...tail] : undefined
+  }
 }
 
-/** the most pieces a text is taken to be put together of */
-const PIECES = 6
+/**
+ * What an edit left, when it is known (it may be another editor's word): how much of the text of the first paragraph at its
+ * start and of the last one at its end, and pieces between them, each as where it was, where it is and its length (counted
+ * over the text of all paragraphs)
+ */
+export type Keep = [head: number, tail: number, mid?: number[]]
+
+/** `first`: the end is in the first paragraph now, not in the last */
+interface Told {
+  head: number
+  tail: number
+  mid: number[]
+  first: boolean
+}
+
+/** `keep`, when it can be so */
+function ends(was: Unit[], now: Unit[], keep: unknown): Told | undefined {
+  const [head, tail, mid = []] = Array.isArray(keep) ? keep : []
+  const [a, z, b] = [was[0], was[was.length - 1], now[0]]
+  if (!Number.isInteger(head) || !Number.isInteger(tail) || head < 0 || tail < 0 || a?.pid === undefined || z.pid === undefined || b?.key !== a.key) return undefined
+  const text = linesOf(b.blocks)
+  const first = now.length === 1 || (now[1].pid === undefined && text.length === head + tail)
+  const [from, to, last] = [linesOf(a.blocks), linesOf(z.blocks), first ? text : linesOf(now[now.length - 1].blocks)]
+  const fits = (s: string, n: number) => n <= s.length && !half(s, n)
+  if (![from, text].every((s) => fits(s, head)) || ![to, last].every((s) => tail <= s.length && fits(s, s.length - tail))) return undefined
+  if ((was.length === 1 && head + tail > from.length) || (first && head + tail > text.length)) return undefined
+  if (from.slice(0, head) !== text.slice(0, head) || to.slice(to.length - tail) !== last.slice(last.length - tail)) return undefined
+  const [old, all] = [was, now].map((l) => l.map((u) => (u.pid === undefined ? '' : linesOf(u.blocks))).join(''))
+  if (!Array.isArray(mid) || mid.length % 3 || !mid.every((x) => Number.isInteger(x) && x >= 0)) return undefined
+  for (let k = 0, [i, j] = [head, head]; k < mid.length; k += 3) {
+    const [x, y, n] = mid.slice(k, k + 3)
+    if (x < i || y < j || x + n > old.length - tail || y + n > all.length || old.slice(x, x + n) !== all.slice(y, y + n)) return undefined
+    if (half(old, x) || half(old, x + n) || half(all, y) || half(all, y + n)) return undefined
+    ;[i, j] = [x + n, y + n]
+  }
+  return { head, tail, mid, first }
+}
+
+/** what both have at the start and at the end, but for some characters where they part (see `align`) */
+function alikeAt(was: Unit[], texts: { key: string; pid?: number; text: string }[]): { head: number; tail: number; first: boolean } {
+  const [z, y] = [was.length - 1, texts.length - 1]
+  const [a, b] = [[was[0], was[z]].map((u) => (!u || u.pid === undefined ? '' : linesOf(u.blocks))), [texts[0]?.text ?? '', texts[y]?.text ?? '']]
+  let [head, tail] = [0, 0]
+  if (was[0]?.key === texts[0]?.key) while (head < a[0].length && a[0][head] === b[0][head]) head++
+  const most = Math.min(a[1].length - (z ? 0 : head), b[1].length - (y ? 0 : head))
+  while (tail < most && a[1][a[1].length - 1 - tail] === b[1][b[1].length - 1 - tail]) tail++
+  ;[head, tail] = [Math.max(head - 64, 0), Math.max(tail - 64, 0)]
+  return { head: head - +half(a[0], head), tail: tail - +half(a[1], a[1].length - tail), first: !y }
+}
+
+/** what a change leaves whose characters are known; none when some of it is in another order now */
+export function leaves(before: Block[], was: Spans, next: Block[], ids: Spans): Keep | undefined {
+  const [a, z, b, y] = [before[0], before[before.length - 1], next[0], next[1]?.t === 'sect' || next.length === 1 ? next[0] : next[next.length - 1]]
+  if (a?.t !== 'p' || z.t !== 'p' || b?.t !== 'p' || y.t !== 'p' || a.pid !== b.pid) return undefined
+  const cuts = cutter([[...was.values()].flat(), [...ids.values()].flat()])
+  const [from, to, first, last] = [cuts(was.get(a.pid!) ?? []), cuts(was.get(z.pid!) ?? []), cuts(ids.get(b.pid!) ?? []), cuts(ids.get(y.pid!) ?? [])]
+  let [i, j] = [0, 0]
+  while (from[i] && from[i].id === first[i]?.id) i++
+  while (j < (a.pid === z.pid ? to.length - i : to.length) && j < (b === y ? last.length - i : last.length) && to[to.length - 1 - j].id === last[last.length - 1 - j].id) j++
+  const [head, tail] = [first.slice(0, i), last.slice(last.length - j)]
+  const seen = new Set([...head, ...tail].map((s) => s.id))
+  const at = new Map<number, number>()
+  let n = 0
+  for (const s of [...was.values()].flatMap(cuts)) (at.set(s.id, n), (n += s.n))
+  const mid: number[] = []
+  n = 0
+  for (const s of [...ids.values()].flatMap(cuts)) {
+    const x = seen.has(s.id) ? undefined : at.get(s.id)
+    const k = mid.length - 3
+    if (x !== undefined) {
+      if (k >= 0 && mid[k] + mid[k + 2] === x && mid[k + 1] + mid[k + 2] === n) mid[k + 2] += s.n
+      else if (k >= 0 && x < mid[k] + mid[k + 2]) return undefined
+      else mid.push(x, n, s.n)
+    }
+    n += s.n
+  }
+  return mid.length ? [len(head), len(tail), mid] : [len(head), len(tail)]
+}
+
+/** a character or some that stay together, or a block (`key`) */
+interface Atom {
+  key?: string
+  id?: number
+  n?: number
+  text?: string
+  /** when its numbers are not in a row */
+  spans?: Span[]
+}
+const name = (x: Atom) => (x.key === undefined ? x.text! : BLOCK + x.key)
+const BLOCK = '\0'
+
+const lastOf = (x: string | Span): Mark => (typeof x === 'string' ? x : x.id + x.n - 1)
+const firstOf = (l: (string | Span)[], i: number): Mark => {
+  const x = l[i]
+  if (typeof x === 'object') return x.id
+  for (let k = i - 1; k >= 0; k--) if (typeof l[k] === 'string') return endOf(l[k] as string)
+  return x
+}
+
+function hashOf(s: string): number {
+  let [a, b] = [0xdeadbeef, 0x41c6ce57]
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i)
+    a = Math.imul(a ^ c, 2654435761)
+    b = Math.imul(b ^ c, 1597334677)
+  }
+  a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909)
+  b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909)
+  return 4294967296 * (2097151 & b) + (a >>> 0)
+}
+
+type Taken = string | (Span & { text?: string; hash?: number })
+
+/** `seq` with the places of an edit as they were: without what it put there, with what it took out again */
+function takeBack(seq: Tok[], hunks: Hunk[], place: 'prev' | 'next' | 'end' | 'start'): Taken[] | undefined {
+  const put = hunks.flatMap((h) => h.put)
+  const [keys, spans] = [new Set(put.filter((x) => typeof x === 'string')), all(put.filter((x) => typeof x === 'object'))]
+  // (cut where something goes or comes)
+  const marks = hunks.flatMap((h): Span[] => [...(typeof h.prev === 'number' ? [{ id: h.prev, n: 1 }] : []), ...(typeof h.next === 'number' ? [{ id: h.next, n: 1 }] : [])])
+  const cuts = cutter([spans, marks])
+  let list: (Taken & {})[] = seq.flatMap((x): Taken[] => (typeof x === 'string' ? [x] : cuts([x]).map((s) => ({ ...s, text: x.text.slice(s.id - x.id, s.id - x.id + s.n) }))))
+  // (where the places are is told before what was put there goes)
+  const at = (h: Hunk): number => {
+    const after = h.prev === undefined ? -1 : list.findIndex((x) => lastOf(x) === h.prev)
+    let before = h.next === undefined ? -1 : list.findIndex((x) => (typeof x === 'object' ? x.id : undefined) === h.next)
+    if (before < 0 && typeof h.next === 'string') {
+      before = list.findIndex((x) => typeof x === 'string' && endOf(x) === h.next)
+      if (before >= 0) do before++
+      while (before < list.length && typeof list[before] === 'object')
+    }
+    if (place === 'end') return list.length
+    if (place === 'start') return 0
+    return place === 'prev' ? (after >= 0 ? after + 1 : before >= 0 ? before : hunks.length > 1 ? (h === hunks[0] && h.prev === undefined ? 0 : list.length) : -1) : before
+  }
+  const to = hunks.map(at)
+  if (to.some((k) => k < 0)) return undefined
+  const out: Taken[] = []
+  for (let i = 0; i <= list.length; i++) {
+    hunks.forEach((h, k) => to[k] === i && out.push(...h.out))
+    const x = list[i]
+    if (i < list.length && !(typeof x === 'string' ? keys.has(x) : has(spans, x))) out.push(x)
+  }
+  return out
+}
+
+/** the numbers of `texts`, when they are what `list` has; a table that comes back (one of `keys`) may have another id now, told there */
+function fits(list: Taken[], texts: { key: string; pid?: number; text: string }[], keys: Map<string, string>): Spans | undefined {
+  const out: Spans = new Map()
+  const table = (x: string | undefined) => !!x && /^[ti]/.test(x)
+  let [u, at] = [-1, 0]
+  let to: Span[] = []
+  for (const x of list) {
+    if (typeof x === 'string') {
+      const key = u >= 0 && at !== texts[u].text.length ? undefined : texts[++u]?.key
+      if (key !== x && !(keys.has(x) && table(x) && table(key))) return undefined
+      if (keys.has(x)) keys.set(x, key!)
+      at = 0
+      to = []
+      if (texts[u].pid !== undefined) out.set(texts[u].pid!, to)
+      continue
+    }
+    const { text } = texts[u] ?? { text: '' }
+    if (at + x.n > text.length || (x.text !== undefined ? !text.startsWith(x.text, at) : hashOf(text.slice(at, at + x.n)) !== x.hash)) return undefined
+    push(to, x.id, x.n)
+    at += x.n
+  }
+  return u === texts.length - 1 && (u < 0 || at === texts[u].text.length) ? out : undefined
+}
 
 /** the characters [a, a + n) of `spans` */
 function cut(spans: Span[], a: number, n: number): Span[] {
@@ -298,21 +647,55 @@ function cut(spans: Span[], a: number, n: number): Span[] {
   return out
 }
 
+const MARK = /^[\p{M}\p{EMod}\u200d]/u
+const FLAG = /^\p{RI}/u
+/** whether `b`, what comes after character `a`, is shown as one with it: an accent, a part of an emoji */
+const joined = (a: string | undefined, b: string | undefined) => !!a && !!b && (MARK.test(b) || a.endsWith('\u200d') || (FLAG.test(b) && FLAG.test(a)))
+
+/** whether `i` is in the middle of a character written as two units */
+const half = (s: string, i: number) => i > 0 && i < s.length && (s.charCodeAt(i) & 0xfc00) === 0xdc00 && (s.charCodeAt(i - 1) & 0xfc00) === 0xd800
+
+/**
+ * The one range of `a` replaced to give `b` (see `textDiff`), never a part of a character written as two units. Where text
+ * was replaced by other text, what is shown as one was replaced as one: two emoji may begin or end alike.
+ */
+function replaced(a: string, b: string): { at: number; del: number; ins: number } {
+  let { at, del, ins } = textDiff(a, b) ?? { at: a.length, del: 0, ins: 0 }
+  // (put in or taken out only: the same a unit before is as good)
+  if ((!del || !ins) && (half(a, at) || half(b, at) || half(a, at + del) || half(b, at + ins)) && a[at - 1] === (ins ? b[at + ins - 1] : a[at + del - 1])) at--
+  const before = (s: string, i: number) => s.slice(half(s, i - 1) ? i - 2 : Math.max(i - 1, 0), i)
+  const after = (s: string, i: number) => s.slice(i, i + 2)
+  const inside = (s: string, i: number) => half(s, i) || (del > 0 && ins > 0 && joined(before(s, i), after(s, i)))
+  while (at > 0 && (inside(a, at) || inside(b, at))) (at--, del++, ins++)
+  while (at + del < a.length && at + ins < b.length && (inside(a, at + del) || inside(b, at + ins))) (del++, ins++)
+  return { at, del, ins }
+}
+
 /**
  * Tells which of `a` are still in `b`: all but one range replaced by another, or what is left between the blocks both
  * have there. Of two that both changed, one has to be the other without some of its characters: else it was replaced.
  */
 function align(a: string[], b: string[], same: (i: number, j: number) => void) {
+  const block = (x: string) => x.startsWith(BLOCK)
   const part = (a0: number, a1: number, b0: number, b1: number, blocks: boolean) => {
-    while (a0 < a1 && b0 < b1 && a[a0] === b[b0]) same(a0++, b0++)
-    while (a0 < a1 && b0 < b1 && a[a1 - 1] === b[b1 - 1]) same(--a1, --b1)
+    const [i0, i1] = [a0, a1]
+    const [j0, j1] = [b0, b1]
+    while (a0 < a1 && b0 < b1 && a[a0] === b[b0]) (a0++, b0++)
+    while (a0 < a1 && b0 < b1 && a[a1 - 1] === b[b1 - 1]) (--a1, --b1)
+    // (what is shown as one is replaced as one: see `replaced`)
+    if (a0 < a1 && b0 < b1) {
+      while (a0 > i0 && !block(a[a0 - 1]) && (joined(a[a0 - 1], a[a0]) || joined(b[b0 - 1], b[b0]))) (a0--, b0--)
+      while (a1 < i1 && !block(a[a1]) && (joined(a[a1 - 1], a[a1]) || joined(b[b1 - 1], b[b1]))) (a1++, b1++)
+    }
+    for (let k = 0; i0 + k < a0; k++) same(i0 + k, j0 + k)
+    for (let k = 1; i1 - k >= a1; k++) same(i1 - k, j1 - k)
     if (a0 === a1 || b0 === b1) return
     if (blocks) {
       const at = new Map<string, number>()
-      for (let i = a0; i < a1; i++) if (a[i].length > 1) at.set(a[i], i)
+      for (let i = a0; i < a1; i++) if (block(a[i])) at.set(a[i], i)
       let [i, j] = [a0, b0]
       for (let k = b0; k < b1; k++) {
-        const x = b[k].length > 1 ? at.get(b[k]) : undefined
+        const x = block(b[k]) ? at.get(b[k]) : undefined
         if (x === undefined || x < i) continue
         part(i, x, j, k, false)
         same(x, k)
@@ -512,12 +895,13 @@ function add<K>(to: Map<K, Item[]>, k: K, x: Item) {
 function arrange(all: Item[], present: Item[], known: Set<number | string>, dies: Set<number | string>, side: 'before' | 'after'): Item[] {
   const lines: Item[][] = []
   for (const x of present) text(x) ? lines[lines.length - 1].push(x) : lines.push([x])
-  // a paragraph that goes: what others put in it, or joined to it, stays there (taken back, only when none of its own text
+  // a paragraph that goes: text others joined to it stays there, with what they typed. (Typed only, it goes with what is
+  // next to it. Taken back: that too stays there, but only when none of its own text
   // does: else the step had split it off)
   const leaves = new Set<Item>()
   for (const [head, ...line] of lines) {
     const put = line.filter((x) => !known.has(x.id))
-    if (head.unit.pid === undefined || !dies.has(head.id) || !put.length || (side === 'before' && line.some((x) => known.has(x.id) && !dies.has(x.id)))) continue
+    if (head.unit.pid === undefined || !dies.has(head.id) || !(side === 'before' ? put.length : put.some((x) => (x.id as number) < TYPED)) || (side === 'before' && line.some((x) => known.has(x.id) && !dies.has(x.id)))) continue
     for (const x of [head, ...put]) leaves.add(x)
   }
   const own = all.filter((x) => !leaves.has(x))
@@ -555,7 +939,8 @@ function arrange(all: Item[], present: Item[], known: Set<number | string>, dies
     const k = put.findIndex((y) => !text(y))
     seq.push(x, ...(k < 0 ? put : put.slice(0, k)))
     // (a paragraph they split off comes after all the text that comes back there)
-    if (k >= 0) split = put.slice(k)
+    // (one split off at the start, right there)
+    if (k >= 0) text(x) || k ? (split = put.slice(k)) : seq.push(...put.slice(k))
     if (!next || next.live || !text(next)) {
       seq.push(...split)
       split = []
