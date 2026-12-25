@@ -16,7 +16,7 @@ import { cellsIn, deleteCol, deleteRow, distributeCols, gridOf, idsOf, insertCol
 import { changeSpans, hasChanges, resolveRuns, trackEdit } from './track'
 import type { Lines } from './paginate'
 import { leaves, rerun, Trace, type Hunk, type Keep, type Span, type Step } from './trace'
-import { collapsed, deleteRange, formatRange, linkSpan, markRange, normalize, placeAfter, plen, rebaseRuns, replacedAlike, rlen, runAt, runsText, shiftPa, splitRuns, stillIn, textDiff, type Pos, type RRun, type Sel } from '../edit/rich'
+import { collapsed, deleteRange, formatRange, linkSpan, markRange, normalize, placeAfter, plen, rebaseRuns, replacedAlike, rlen, runAt, runsText, shiftPa, sliceRuns, splitRuns, stillIn, textDiff, type Pos, type RRun, type Sel } from '../edit/rich'
 
 /** a place in a paragraph that survives edits elsewhere: paragraph id, page-break part, offset */
 export interface ParaPos {
@@ -91,6 +91,8 @@ interface Entry {
   made?: number
   /** see `ReplaceOpts.keep` (typing gone on with: of all of it) */
   keep?: [head: number, tail: number]
+  /** the text `takeOut` took out, and where it was (then, and when it was put in): for the redo */
+  text?: { runs: RRun[]; by: Hunk[] }
   /** what the edit did, in a document others edit too: which characters and paragraphs came and went (see `Trace`) */
   did?: Hunk[][]
   /** paragraphs a page break cuts: which part of its paragraph the first one is (none: the first) */
@@ -558,7 +560,15 @@ export class DocxEditor implements RichHost<Paragraph> {
     const list = this.splice(pas[0], pas.length, next)
     // split paragraphs: trailing page-break parts follow the paragraph that now ends the range
     const moved = this.followParts(list, at + next.length, before[before.length - 1], next[next.length - 1])
-    const hunks = was.length ? this.trace.changed(was, list.slice(lo, hi + next.length - pas.length), this.takes, moved.length ? undefined : keep) : undefined
+    // same paragraph, not just same address: a collaborator's edit above can bring another paragraph to that address
+    // (not one step with typing a collaborator's edit of the paragraph came after: undoing it would take theirs along)
+    const now = Date.now()
+    const last = this.history[this.history.length - 1]
+    const typing =
+      opts.history !== false && opts.label === 'type' && last?.label === 'type' && pas.length === 1 && next.length === 1 && last.after.length === 1 &&
+      last.pas[0] === pas[0] && last.after[0].pid === before[0].pid && now - last.t < 1500 && linesOf(last.after) === linesOf(before) && !this.editedSince(last, last.after)
+    const step = typing ? last.did?.[last.did.length - 1] : undefined
+    const hunks = was.length ? this.trace.changed(was, list.slice(lo, hi + next.length - pas.length), this.takes, moved.length ? undefined : keep, step) : undefined
     const did = known && hunks ? [hunks] : undefined
     // heights: estimate from what was there, remeasure soon
     if (!c.cell) {
@@ -567,19 +577,14 @@ export class DocxEditor implements RichHost<Paragraph> {
       if (at < this.st.frontier) this.st.frontier = Math.max(0, this.st.frontier + next.length - pas.length)
     }
     if (opts.history !== false) {
-      const now = Date.now()
-      const last = this.history[this.history.length - 1]
       const label = opts.label ?? 'edit'
       const selBefore = this.input.caret ?? sel
-      // same paragraph, not just same address: a collaborator's edit above can bring another paragraph to that address
-      const typing = label === 'type' && last?.label === 'type' && pas.length === 1 && next.length === 1 && last.after.length === 1
-      // (not one step with typing a collaborator's edit of the paragraph came after: undoing it would take theirs along)
-      if (typing && last.pas[0] === pas[0] && last.after[0].pid === before[0].pid && now - last.t < 1500 && linesOf(last.after) === linesOf(before) && !this.editedSince(last, last.after)) {
+      if (typing) {
         last.after = next
         last.selAfter = sel
         last.t = now
         last.at = ++this.tick
-        last.did = last.did && did && (last.did.includes(did[0]) ? last.did : [...last.did, ...did])
+        if (hunks !== step) last.did = last.did && did && [...last.did, ...did]
         last.keep = last.keep && opts.keep && [Math.min(last.keep[0], opts.keep[0]), Math.min(last.keep[1], opts.keep[1])]
       } else {
         let part = 0
@@ -1267,6 +1272,7 @@ export class DocxEditor implements RichHost<Paragraph> {
    */
   private forget() {
     if (this.trace.on && this.steps().next().done) this.trace.clear()
+    this.trace.sweep(() => [...this.steps()].flatMap((e) => [{ out: e.blocks?.step?.known.units ?? [], put: e.blocks?.step?.known.chars ?? [] }, ...(e.did ?? []).flat(), ...(e.text?.by ?? [])]))
     const maps = [this.back, this.joinedTo, this.went, this.stepText, this.wroteAt]
     if (!this.remoteAt.size && maps.every((m) => !m.size)) return
     // (a step to redo was made after those to undo, and the next one to redo before the others)
@@ -1563,6 +1569,7 @@ export class DocxEditor implements RichHost<Paragraph> {
       return
     }
     if (!e.pas.length) return this.styleOnly(e, this.history, e.selAfter)
+    if (this.putBack(e)) return
     const at = this.whereNow(e.before, e.pas[0], e.part)
     if (at === undefined) return
     const pasNow = e.before.map((_, i) => shiftPa(at, i))
@@ -1578,6 +1585,28 @@ export class DocxEditor implements RichHost<Paragraph> {
     if (done) this.history.push(done)
   }
 
+  /** paragraph `i` of the document, but not one a page break cuts */
+  private wholeAt(i: number): Paragraph | undefined {
+    const [a, b, c] = [-1, 0, 1].map((k) => this.st.blocks[i + k] as Block | undefined)
+    return b?.t === 'p' && b.pid !== undefined && !(a && sameBlock(a, b)) && !(c && sameBlock(b, c)) ? b : undefined
+  }
+
+  /** Redo of what `takeOut` did to text: it goes next to the character it stood by */
+  private putBack(e: Entry): boolean {
+    const spot = e.text && this.trace.spot(e.text.by)
+    const i = spot ? this.st.blocks.findIndex((b) => b.t === 'p' && b.pid === spot.pid) : -1
+    const p = this.wholeAt(i)
+    if (!p || !spot) return false
+    const [now, n] = [p.runs as RRun[], plen(e.text!.runs)]
+    const next = this.withRuns(p, normalize([...sliceRuns(now, 0, spot.at), ...e.text!.runs, ...sliceRuns(now, spot.at, plen(now))]))
+    const keep: [number, number] = [spot.at, plen(now) - spot.at]
+    const at = { pa: String(i), o: spot.at + n }
+    const sel = { a: at, f: at }
+    this.replace([at.pa], [next], sel, { history: false, label: 'redo', want: true, keep })
+    this.history.push({ ...e, pas: [at.pa], before: [p], after: [next], selBefore: sel, selAfter: sel, at: ++this.tick, keep, part: undefined, text: undefined, did: [this.trace.last] })
+    return true
+  }
+
   /**
    * Undo of an entry that only put text or paragraphs in, where others changed its paragraphs too much to put them back:
    * what of it is in the document goes, wherever it is. (Not text they changed, or put something into.)
@@ -1586,30 +1615,29 @@ export class DocxEditor implements RichHost<Paragraph> {
     const hunks = (e.did ?? []).flat()
     if (hunks.some((h) => h.out.length || h.put.some((x) => typeof x === 'string' && !x.startsWith('p')))) return
     const { blocks } = this.st
-    const whole = (b: Block | undefined): b is Paragraph => b?.t === 'p' && b.pid !== undefined && this.partsOf(blocks, b.pid, blocks.indexOf(b)).length === 1
-    const there = (x: Span) => blocks.flatMap((b, i) => (whole(b) ? this.trace.find(b.pid, x).map(([at, n]) => ({ i, at, n })) : []))
     const put = hunks.flatMap((h) => h.put)
-    if (put.some((x) => typeof x === 'object' && there(x).some((y) => y.n !== x.n))) return
+    const texts = put.filter((x) => typeof x === 'object')
+    const find = this.trace.finder(texts)
+    const found = blocks.map((_, i) => find(this.wholeAt(i)?.pid ?? -1))
+    const size = new Map(texts.map((x) => [x.id, x.n]))
+    if (found.some((l) => l.some((x) => size.get(x.id) !== x.n))) return
+    const starts = new Set(put.filter((x) => typeof x === 'string'))
     const parts: Entry[] = []
-    const swap = (i: number, n: number, next: Paragraph, keep: [number, number], x: string | Span) => {
-      const pas = Array.from({ length: n }, (_, k) => String(i + k))
-      const now = blocks.slice(i, i + n) as Paragraph[]
+    const swap = (i: number, now: Paragraph[], next: Paragraph, keep: [number, number], x: string | Span, text?: Entry['text']) => {
+      const pas = now.map((_, k) => String(i + k))
       const at = { pa: pas[0], o: keep[0] }
       const sel = { a: at, f: at }
       this.replace(pas, [next], sel, { history: false, label: 'undo', want: true, keep })
-      parts.unshift({ ...e, pas, before: [next], after: now, selBefore: sel, selAfter: sel, at: ++this.tick, keep, part: undefined, did: [[{ out: [], put: [x] }]] })
+      parts.unshift({ ...e, pas, before: [next], after: now, selBefore: sel, selAfter: sel, at: ++this.tick, keep, part: undefined, did: [[{ out: [], put: [x] }]], text })
     }
-    for (const x of put) {
-      if (typeof x === 'string') {
-        const i = blocks.findIndex((b) => b.t === 'p' && 'p' + b.pid === x)
-        const [a, b] = [blocks[i - 1], blocks[i]]
-        if (whole(a) && whole(b)) swap(i - 1, 2, this.join(a, b, normalize([...a.runs, ...b.runs] as RRun[])), [plen(a.runs as RRun[]), plen(b.runs as RRun[])], x)
-        continue
-      }
-      for (const { i, at, n } of there(x)) {
+    // (from the end: what is before stays where it is)
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      for (const { id, n, at } of found[i].reverse()) {
         const p = blocks[i] as Paragraph
-        swap(i, 1, this.withRuns(p, deleteRange(p.runs as RRun[], at, at + n)), [at, plen(p.runs as RRun[]) - at - n], x)
+        swap(i, [p], this.withRuns(p, deleteRange(p.runs as RRun[], at, at + n)), [at, plen(p.runs as RRun[]) - at - n], { id, n }, { runs: sliceRuns(p.runs as RRun[], at, at + n), by: [this.trace.about(p.pid!, at, n), ...hunks.filter((h) => h.put.some((x) => typeof x === 'object' && x.id === id))] })
       }
+      const [a, b] = [this.wholeAt(i - 1), this.wholeAt(i)]
+      if (a && b && starts.has('p' + b.pid)) swap(i - 1, [a, b], this.join(a, b, normalize([...a.runs, ...b.runs] as RRun[])), [plen(a.runs as RRun[]), plen(b.runs as RRun[])], 'p' + b.pid)
     }
     if (parts.length) this.future.push(parts.length === 1 ? parts[0] : { ...e, group: parts, at: ++this.tick })
   }

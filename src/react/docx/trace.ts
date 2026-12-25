@@ -98,6 +98,7 @@ export class Trace {
 
   /** there are steps to follow the characters for */
   on = false
+  private short = false
 
   clear() {
     this.on = false
@@ -152,8 +153,11 @@ export class Trace {
     return { took, put: minus(b, a), known: { chars: all([...a.chars, ...b.chars]), units: [...a.units, ...b.units] }, out: took, sides: { before: was, after: this.of(after) }, order: [...inOrder(before, was), ...inOrder(after, this.of(after))] }
   }
 
-  /** an edit put `next` in the place of `before` in the document (`back`: an undo or a redo; what a person typed is always new) */
-  changed(before: Block[], next: Block[], back: boolean, keep?: Keep): Hunk[] | undefined {
+  /**
+   * An edit put `next` in the place of `before` in the document (`back`: an undo or a redo; what a person typed is always
+   * new). `step`: what the step of the history it goes on with did last, typing gets into that
+   */
+  changed(before: Block[], next: Block[], back: boolean, keep?: Keep, step?: Hunk[]): Hunk[] | undefined {
     if (!this.on) return
     const [was, now] = [unitsOf(before), unitsOf(next)]
     const followed = () => [...was, ...now].some((u) => this.now.has(u.pid!) || this.away.has(u.key))
@@ -181,30 +185,59 @@ export class Trace {
     const { ids, hunks } = found
     for (const u of was) if (u.pid !== undefined) this.now.delete(u.pid)
     for (const [pid, spans] of ids) this.now.set(pid, spans)
-    return this.keep(hunks)
+    return this.keep(hunks, step)
   }
 
-  /** the characters `x` in paragraph `pid`: where, and how many in a row */
-  find(pid: number | undefined, x: Span): [at: number, n: number][] {
-    const out: [number, number][] = []
-    let at = 0
-    for (const s of cutter([[x]])(this.peek(pid))) {
-      if (has([x], s)) out.push([at, s.n])
-      at += s.n
+  /** tells where in a paragraph the characters `spans` are, each of `spans` for itself */
+  finder(spans: Span[]): (pid: number) => (Span & { at: number })[] {
+    const [want, cuts] = [all(spans), cutter([spans])]
+    return (pid) => {
+      let at = 0
+      return cuts(this.peek(pid)).map((s) => ({ ...s, at: (at += s.n) - s.n })).filter((s) => has(want, s))
     }
-    return out
   }
 
-  private keep(hunks: Hunk[]): Hunk[] {
+  /** the last edit there was */
+  get last(): Hunk[] {
+    return this.log[this.log.length - 1] ?? []
+  }
+
+  /** the characters before and after `n` of them at `at` in paragraph `pid` */
+  about(pid: number, at: number, n: number): Hunk {
+    const spans = this.peek(pid)
+    return { prev: cut(spans, at - 1, 1)[0]?.id, next: cut(spans, at + n, 1)[0]?.id, out: [], put: [] }
+  }
+
+  /** where text goes that stood at one of `places`: next to the first character about them that is there */
+  spot(places: Hunk[]): { pid: number; at: number } | undefined {
+    for (const [mark, after] of places.flatMap((h) => [[h.prev, 1], [h.next, 0]] as const)) {
+      if (typeof mark !== 'number') continue
+      const find = this.finder([{ id: mark, n: 1 }])
+      for (const pid of this.now.keys()) for (const s of find(pid)) return { pid, at: s.at + after }
+    }
+    return undefined
+  }
+
+  /** the log was cut short: the paragraphs neither it nor `more`, what the history knows, has anything of are followed no longer */
+  sweep(more: () => Hunk[]) {
+    if (!this.short) return
+    this.short = false
+    const used = [...this.log.flat(), ...more()].flatMap((h) => [h.prev, h.next, ...h.out, ...h.put])
+    const units = new Set(used)
+    const chars = all(used.flatMap((x) => (typeof x === 'object' ? [x] : typeof x === 'number' ? [{ id: x, n: 1 }] : [])))
+    const cuts = cutter([chars])
+    for (const [pid, spans] of this.now) if (!units.has('p' + pid) && !cuts(spans).some((s) => has(chars, s))) this.now.delete(pid)
+  }
+
+  private keep(hunks: Hunk[], step?: Hunk[]): Hunk[] {
     const size = (l: Hunk[]) => l.reduce((n, h) => n + 1 + h.out.length + h.put.length, 0)
     const [h] = hunks
-    const last = this.log[this.log.length - 1]
-    // (typing on: one edit)
-    if (hunks.length === 1 && !h.out.length && last?.length === 1 && !last[0].out.length) {
-      const [a, b] = [last[0].put[last[0].put.length - 1], h.put[0]]
+    // (typing on in one step: one edit)
+    if (hunks.length === 1 && !h.out.length && step?.length === 1 && !step[0].out.length) {
+      const [a, b] = [step[0].put[step[0].put.length - 1], h.put[0]]
       if (typeof a === 'object' && typeof b === 'object' && h.put.length === 1 && h.prev === a.id + a.n - 1 && b.id === a.id + a.n) {
         a.n += b.n
-        return last
+        return step
       }
     }
     if (!hunks.length) return hunks
@@ -215,22 +248,23 @@ export class Trace {
     let i = 0
     while (i < this.log.length - 1 && this.size > KEPT / 2) this.size -= size(this.log[i++])
     this.log.splice(0, i)
+    this.short = true
     this.away = new Set(this.log.flatMap((l) => l.flatMap((h) => h.out.filter((x) => typeof x === 'string'))))
     return hunks
   }
 
-  /** the edit of the log that gives `texts` when taken back in `seq` */
+  /** the edit of the log that gives `texts` when taken back in `seq`: one whose place is there, before any that only the letters fit */
   private known(seq: Tok[], texts: { key: string; pid?: number; text: string }[]): { ids: Spans; hunks: Hunk[] } | undefined {
     const size = (l: (string | Span)[]) => l.reduce((n, x) => n + (typeof x === 'string' ? 0 : x.n), 0)
     const more = texts.reduce((n, u) => n + u.text.length, 0) - size(seq)
-    for (let i = this.log.length - 1, tries = 0; i >= 0 && tries < 50; i--) {
+    for (const places of [['prev', 'next'], ['end', 'start']] as const) for (let i = this.log.length - 1, tries = 0; i >= 0 && tries < 50; i--) {
       const hunks = this.log[i]
       const [out, put] = [hunks.reduce((n, h) => n + size(h.out), 0), hunks.reduce((n, h) => n + size(h.put), 0)]
       if (more > out || more < out - put) continue
       tries++
       const spans = hunks.flatMap((h) => h.out.filter((x) => typeof x === 'object'))
       if (this.present(spans, hunks.flatMap((h) => h.put.filter((x) => typeof x === 'object')))) continue
-      for (const place of hunks.length > 1 ? (['prev'] as const) : (['prev', 'next', 'end', 'start'] as const)) {
+      for (const place of hunks.length > 1 ? places.filter((x) => x === 'prev') : places) {
         const list = takeBack(seq, hunks, place)
         const keys = new Map(hunks.flatMap((h) => h.out.flatMap((x): [string, string][] => (typeof x === 'string' ? [[x, x]] : []))))
         const ids = list && fits(list, texts, keys)

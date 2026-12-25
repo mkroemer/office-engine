@@ -27,10 +27,10 @@ async function load(src: Blob) {
 type E = Awaited<ReturnType<typeof load>>
 const shows = (x: E) => x.st.blocks.map((b) => (b.t === 'p' ? runsText(b.runs as RRun[]) : b.t === 'tbl' ? '[t]' : '§')).join(' | ')
 
-async function two(src: Blob) {
+async function room(src: Blob, names: string) {
   const hub = new CollabHub()
   const all = await Promise.all(
-    ['A', 'B'].map(async (name) => {
+    [...names].map(async (name) => {
       const x = await load(src)
       registerHost(x.client, 'docx', { editor: x.ed, st: x.st })
       return { ...x, collab: startCollab(x.client, { transport: new MemoryTransport(hub, () => 0), room: 'd', user: { name } }) }
@@ -40,17 +40,16 @@ async function two(src: Blob) {
     for (let i = 0; i < 2000; i++) {
       await new Promise((r) => (i < 60 ? setImmediate(r) : setTimeout(r, 1)))
       await Promise.all(all.map((x) => x.collab.session.idle()))
-      const [p, q] = all.map((x) => x.collab.session.rev)
-      if (p === q && all.every((x) => !x.ed.busy && x.collab.pending === 0 && x.collab.status === 'live')) return
+      if (all.every((x) => x.collab.session.rev === all[0].collab.session.rev && !x.ed.busy && x.collab.pending === 0 && x.collab.status === 'live')) return
     }
     throw new Error('did not settle')
   }
-  /** what both show, and both files */
+  /** what all show, and all files */
   const shown = async () => {
     await quiet()
     const out = shows(all[0])
-    expect(shows(all[1])).toBe(out)
     for (const x of all) {
+      expect(shows(x)).toBe(out)
       const again = await load(await x.client.call('save'))
       expect(shows(again)).toBe(out)
       again.client.destroy()
@@ -58,8 +57,9 @@ async function two(src: Blob) {
     return out
   }
   await quiet()
-  return { a: all[0], b: all[1], quiet, shown, close: () => all.forEach((x) => (x.collab.close(), x.client.destroy())) }
+  return { a: all[0], b: all[1], c: all[2], quiet, shown, close: () => all.forEach((x) => (x.collab.close(), x.client.destroy())) }
 }
+const two = (src: Blob) => room(src, 'AB')
 const T = table([['t']])
 const doc = (...texts: string[]) => texts.map((t) => (t === '[t]' ? T : para(t))).join('')
 type Kept = { log: { out: unknown[]; put: unknown[] }[][]; now: Map<number, unknown[]> }
@@ -246,6 +246,48 @@ describe('a deletion over a table made again after another took text out and put
       expect(await r.shown()).toBe(want)
       r.close()
     }, 60_000)
+})
+
+describe('undo and redo take and give each what it put in itself, not what was typed next to it', () => {
+  type Move = (r: Awaited<ReturnType<typeof room>>) => void
+  const three = doc('abc', '[t]', 'def', 'ghi')
+  const cases: [name: string, src: string, moves: Move[], want: string][] = [
+    ['by another', three, [(r) => opInsert(r.a.ed, at(2, 2), 'X'), (r) => opInsert(r.b.ed, at(2, 3), 'Y'), (r) => opDelete(r.b.ed, at(0, 1, 2, 1)), (r) => r.a.ed.undo()], 'aeYf | ghi'],
+    ['by another, and what stood about it is back', doc('def'), [(r) => opInsert(r.a.ed, at(0, 2), 'X'), (r) => opInsert(r.b.ed, at(0, 3), 'Y'), (r) => opDelete(r.b.ed, at(0, 0, 0, 2)), (r) => r.a.ed.undo(), (r) => r.b.ed.undo(), (r) => r.b.ed.undo(), (r) => r.a.ed.redo()], 'deXf'],
+    ['in the step after it', three, [(r) => opInsert(r.a.ed, at(2, 2), 'X'), (r) => { (r.a.ed as unknown as { history: { t: number }[] }).history[0].t = 0; opInsert(r.a.ed, at(2, 3), 'Y') }, (r) => opDelete(r.b.ed, at(0, 1, 2, 1)), (r) => r.a.ed.undo()], 'aeXf | ghi'],
+    ['the same letters taken out by a third, elsewhere', doc('abc', '[t]', 'dxy', 'ghi'), [(r) => opDelete(r.a.ed, at(0, 1, 2, 1)), (r) => r.a.ed.undo(), (r) => opInsert(r.b.ed, at(2, 3), 'bc'), (r) => opDelete(r.b.ed, at(2, 3, 2, 5)), (r) => opDelete(r.c.ed, at(0, 1, 0, 3)), (r) => r.b.ed.undo(), (r) => r.a.ed.redo()], 'axybc | ghi'],
+  ]
+  for (const [name, src, moves, want] of cases)
+    test(name, async () => {
+      const r = await room(await bareDocx(src), 'ABC')
+      for (const move of moves) {
+        move(r)
+        await r.quiet()
+      }
+      expect(await r.shown()).toBe(want)
+      r.close()
+    })
+})
+
+test('long typing is one piece, and a paragraph nothing kept has to do with is not followed on', async () => {
+  const r = await two(await bareDocx(doc('abc')))
+  for (let i = 0; i < 100; i++) opInsert(r.a.ed, at(0, 3 + i), 'x')
+  const { history } = r.a.ed as unknown as { history: { did: Kept['log'] }[] }
+  expect([history.length, history[0].did.length, history[0].did[0].length, history[0].did[0][0].put.length]).toEqual([1, 1, 1, 1])
+  r.close()
+
+  const trace = new Trace()
+  const p = (pid: number, text: string) => [{ t: 'p', pid, runs: [{ t: 'text', text, s: {} }] }] as unknown as Block[]
+  trace.of(p(0, 'ab'))
+  const [first] = trace.peek(0)
+  for (let i = 1; i <= 30_000; i++) {
+    trace.of(p(i, 'ab'))
+    trace.changed(p(i, 'ab'), p(i, 'axb'), false, [1, 1])
+    trace.sweep(() => [{ out: [], put: [first] }])
+  }
+  const { log, now } = trace as unknown as Kept
+  expect(now.size).toBeLessThanOrEqual(25_001)
+  expect([now.has(0), now.has(1), now.has(30_000), log.length < now.size]).toEqual([true, false, true, true])
 })
 
 /**
