@@ -123,6 +123,14 @@ export function docxInit(initial: readonly Block[], final: readonly Block[], his
   let prev: BKey | null = null
   const idOf = (b: Block) => (b.t === 'p' ? b.pid : b.t === 'tbl' && b.item !== undefined ? `t${b.item}` : undefined)
   const stood = new Map(initial.map((b, k) => [idOf(b), k]))
+  /** the parts of a paragraph of the upload, by its id (a table is one block) */
+  const parts = new Map<ReturnType<typeof idOf>, Block[]>()
+  for (const b of initial) {
+    const id = idOf(b)
+    const list = parts.get(id)
+    if (list) list.push(b)
+    else parts.set(id, [b])
+  }
   const moved = new Set<Block>()
   const region = (ii: number, jj: number) => {
     // a block that stands before one it stood after (a table an undo brought back) is taken from its old place first:
@@ -132,7 +140,7 @@ export function docxInit(initial: readonly Block[], final: readonly Block[], his
       const was = initial[id === undefined ? -1 : (stood.get(id) ?? -1)]
       if (!was || stood.get(id)! < ii || moved.has(was)) continue
       ops.push({ t: 'blocks', before: [keyOf(was)!], prev: null, next: [] })
-      for (const x of initial) if (idOf(x) === id) moved.add(x)
+      for (const x of parts.get(id)!) moved.add(x)
     }
     const removed = initial.slice(i, ii).filter((b) => !moved.has(b))
     const added = final.slice(j, jj)
