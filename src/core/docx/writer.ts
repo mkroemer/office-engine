@@ -81,6 +81,67 @@ export function collectRunsRaw(p: RNode): RNode[] {
   return out
 }
 
+// ---------------------------------------------------------------- namespaces
+
+/** the namespaces declared at a place of the body, by the attribute that does (`xmlns`, `xmlns:w`): the declaration as written */
+type Scope = ReadonlyMap<string, string>
+const uriOf = (decl: string | undefined) => decl?.slice(decl.search(/["']/) + 1, -1)
+
+/** the scope inside an element with the attributes `a` that stands in `s` */
+function inside(s: Scope, a: string): Scope {
+  if (!a.includes('xmlns')) return s
+  const own = [...a.matchAll(/([^\s=]+)\s*=\s*(?:"[^"]*"|'[^']*')/g)].filter(([decl, name]) => /^xmlns(?::|$)/.test(name) && uriOf(s.get(name)) !== uriOf(decl))
+  return own.length ? new Map([...s, ...own.map(([decl, name]) => [name, decl] as const)]) : s
+}
+
+const bodyScopes = new WeakMap<DocxDocument, Scope>()
+function bodyScope(doc: DocxDocument): Scope {
+  let s = bodyScopes.get(doc)
+  if (!s) bodyScopes.set(doc, (s = inside(new Map(), doc.prefix)))
+  return s
+}
+
+/** the scope the elements of the file stand in, where an element of their body item declares something (else the body's) */
+const scopes = new WeakMap<RNode, Scope>()
+const scopeOf = (doc: DocxDocument, n: RNode): Scope => scopes.get(n) ?? bodyScope(doc)
+
+/** a body item, parsed */
+function parseItem(doc: DocxDocument, item: number): RChild[] {
+  const xml = doc.items[item] ?? ''
+  const nodes = parseRaw(xml)
+  const body = bodyScope(doc)
+  const rec = (list: RChild[], s: Scope) => {
+    for (const n of list) {
+      if (!isNode(n)) continue
+      if (s !== body) scopes.set(n, s)
+      rec(n.c, inside(s, n.a))
+    }
+  }
+  if (xml.includes('xmlns')) rec(nodes, body)
+  return nodes
+}
+
+/** `n`, taken out of `from`: with the namespaces it uses that are declared there */
+function takenOut(n: RNode, from: { a: string }): RNode {
+  let xml: string | undefined
+  let add = ''
+  for (const [decl, name] of from.a.matchAll(/([^\s=]+)\s*=\s*(?:"[^"]*"|'[^']*')/g)) {
+    if (!/^xmlns(?::|$)/.test(name) || getAttr(n, name) !== undefined) continue
+    xml ??= serialize(n)
+    // (a prefix is also used in values: mc:Ignorable, Requires)
+    if ((name === 'xmlns' ? /<[^\s:/>!?]+[\s/>]/ : new RegExp(`[<\\s"']${name.slice(6).replace(/\W/g, '\\$&')}[:\\s"']`)).test(xml)) add += ` ${decl}`
+  }
+  n.a = add + n.a
+  return n
+}
+
+/** what stood in the scope `from`, to be written where `to` holds: with the namespaces it uses that are not declared, or otherwise, there */
+function moved(n: RNode, from: Scope, to: Scope): RNode {
+  const a = from === to ? '' : [...from].flatMap(([name, decl]) => (uriOf(to.get(name)) === uriOf(decl) ? [] : [decl])).join(' ')
+  return a ? takenOut({ ...n }, { a }) : n
+}
+const movedXml = (xml: string, from: Scope, to: Scope): string => (from === to ? xml : serialize(parseRaw(xml).map((n) => (isNode(n) ? moved(n, from, to) : n))))
+
 // ---------------------------------------------------------------- source lookup
 
 const itemCache = new WeakMap<DocxDocument, Map<number, ParaLoc[]>>()
@@ -90,7 +151,7 @@ function itemParas(doc: DocxDocument, item: number): ParaLoc[] {
   if (!m) itemCache.set(doc, (m = new Map()))
   let paras = m.get(item)
   if (!paras) {
-    paras = collectParasRaw(parseRaw(doc.items[item] ?? ''))
+    paras = collectParasRaw(parseItem(doc, item))
     if (m.size > 64) m.delete(m.keys().next().value as number)
     m.set(item, paras)
   }
@@ -125,15 +186,15 @@ function wrapChains(p: RNode): Map<RNode, RNode[]> {
 }
 
 /** the opening of a wrapper element: its own properties come with it */
-function wrapOpen(n: RNode): string {
+function wrapOpen(n: RNode, a: string): string {
   const l = local(n.q)
   const q = n.q
   if (l === 'sdt') {
     const pr = kidOf(n, 'sdtPr')
-    return `<${q}${n.a}>${pr ? serialize(pr) : ''}<${prefixOf(q)}sdtContent>`
+    return `<${q}${a}>${pr ? serialize(pr) : ''}<${prefixOf(q)}sdtContent>`
   }
   const pr = kidsOf(n).filter((c) => local(c.q) === 'smartTagPr' || local(c.q) === 'customXmlPr')
-  return `<${q}${n.a}>${pr.map((c) => serialize(c)).join('')}`
+  return `<${q}${a}>${pr.map((c) => serialize(c)).join('')}`
 }
 function wrapClose(n: RNode): string {
   if (local(n.q) !== 'sdt') return `</${n.q}>`
@@ -165,6 +226,8 @@ function origRun(doc: DocxDocument, src: SrcRef | undefined): RNode | undefined 
  */
 function objectRun(run: RNode, k: number): RNode {
   const r = clone(run)
+  const scope = scopes.get(run)
+  if (scope) scopes.set(r, scope)
   let n = 0
   r.c = r.c.filter((c) => {
     if (!isNode(c)) return true
@@ -667,7 +730,7 @@ interface TrackIds {
 interface PointMark {
   /** the number of runs (as the converter counts them) before it: it stands before run `at` */
   at: number
-  xml: string
+  node: RNode
   start: boolean
 }
 
@@ -690,32 +753,33 @@ function pointMarks(doc: DocxDocument, spec: ParaSpec) {
       const l = local(c.q)
       if (l === 'commentRangeStart' || l === 'commentRangeEnd') return true
       if (RUN_LIKE.has(l)) runs++
-      else if (START_MARKS.has(l)) list.push({ at: runs, xml: serialize(c), start: true })
-      else if (END_MARKS.has(l)) list.push({ at: runs, xml: serialize(c), start: false })
+      else if (START_MARKS.has(l)) list.push({ at: runs, node: c, start: true })
+      else if (END_MARKS.has(l)) list.push({ at: runs, node: c, start: false })
       return RUN_STOP.has(l)
     }, DOCX_UNDERSTOOD)
     if (list.length) queues.push({ pid, list, i: 0, runs })
   }
+  const xmlOf = (m: PointMark, to: Scope) => serialize(moved(m.node, scopeOf(doc, m.node), to))
   return {
-    /** the points before the run `src`: those of its paragraph up to it, and everything of the paragraphs that come before it */
-    before(src: SrcRef | undefined): string {
+    /** the points before the run `src`: those of its paragraph up to it, and everything of the paragraphs that come before it (`to`: where they are written) */
+    before(src: SrcRef | undefined, to: Scope): string {
       const at = src ? queues.findIndex((q) => q.pid === src[0]) : -1
       if (!src || at < 0) return ''
       let out = ''
       for (let k = 0; k <= at; k++) {
         const q = queues[k]
-        while (q.i < q.list.length && (k < at || q.list[q.i].at <= src[1])) out += q.list[q.i++].xml
+        while (q.i < q.list.length && (k < at || q.list[q.i].at <= src[1])) out += xmlOf(q.list[q.i++], to)
       }
       return out
     },
-    rest(): { starts: string; ends: string } {
+    rest(to: Scope): { starts: string; ends: string } {
       let starts = ''
       let ends = ''
       for (const q of queues)
         for (; q.i < q.list.length; q.i++) {
           const m = q.list[q.i]
-          if (m.start && m.at < q.runs) starts += m.xml
-          else ends += m.xml
+          if (m.start && m.at < q.runs) starts += xmlOf(m, to)
+          else ends += xmlOf(m, to)
         }
       return { starts, ends }
     },
@@ -758,6 +822,10 @@ function linkOf(doc: DocxDocument, src: SrcRef | undefined, lk: string): RNode |
   return (rid ? 'r:' + rid : anchor ? 'a:' + anchor : undefined) === lk ? hl : undefined
 }
 
+/**
+ * A paragraph as XML that stands where the one it is made from (`spec.from`) does in the file: what comes from another
+ * one has the namespaces it uses that are not declared there (see `moved`).
+ */
 export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{ xml: string; map: GenRun[] }> {
   const tpl = origPara(doc, spec.from)
   const pq = tpl?.q ?? 'w:p'
@@ -770,6 +838,7 @@ export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{
   // a copy of a paragraph (or the second half of a split one) is not the file's: its tracked changes get ids of their own
   const ids: TrackIds = { keep: spec.pid === spec.from, used: new Set() }
   const points = pointMarks(doc, spec)
+  const here = tpl ? inside(scopeOf(doc, tpl), tpl.a) : bodyScope(doc)
 
   const map: GenRun[] = []
   let body = ''
@@ -786,21 +855,31 @@ export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{
   let openLink: string | undefined
   // the w:hyperlink of the file the open link was written from (its attributes were carried along)
   let openLinkNode: RNode | undefined
+  let openLinkTag: { q: string; a: string } | undefined
   const closeLink = () => {
-    if (openLink !== undefined) body += `</${W}hyperlink>`
+    if (openLinkTag) body += `</${openLinkTag.q}>`
     openLink = undefined
     openLinkNode = undefined
+    openLinkTag = undefined
   }
   // content controls, smart tags… around the runs, as the source had them
   const openWraps: RNode[] = []
+  const wrapScopes: Scope[] = []
+  /** the scope of what is written next */
+  const scope = () => inside(wrapScopes[wrapScopes.length - 1] ?? here, openLinkTag?.a ?? '')
   const syncWrap = (chain: RNode[]) => {
     let k = 0
     while (k < openWraps.length && k < chain.length && openWraps[k] === chain[k]) k++
     if (k === openWraps.length && k === chain.length) return
     closeLink()
-    while (openWraps.length > k) body += wrapClose(openWraps.pop()!)
+    while (openWraps.length > k) {
+      body += wrapClose(openWraps.pop()!)
+      wrapScopes.pop()
+    }
     for (const n of chain.slice(k)) {
-      body += wrapOpen(n)
+      const { a } = moved({ ...n, c: n.c.filter((c) => isNode(c) && /Pr$/.test(c.q)) }, scopeOf(doc, n), scope())
+      body += wrapOpen(n, a)
+      wrapScopes.push(inside(scope(), a))
       openWraps.push(n)
     }
   }
@@ -834,7 +913,7 @@ export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{
     }
   const openMarks = (run: SpecRun) => {
     // (the points of the file that stood before the run this one is written from: bookmarks, permission ranges)
-    body += points.before('src' in run ? run.src : undefined)
+    body += points.before('src' in run ? run.src : undefined, scope())
     for (const id of run.cm ?? []) if (firstAt.get(id) === run) body += markStart(W, id)
   }
   const closeMarks = (run: SpecRun) => {
@@ -887,6 +966,7 @@ export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{
         } else {
           const src = origRun(doc, run.src)
           if (src) {
+            const raw = (r: RNode) => serialize(moved(r, scopeOf(doc, src), scope()))
             if (run.size || run.alt !== undefined || run.rid) {
               const r = clone(src)
               const cx = run.size && String(Math.round(run.size[0] * 12700))
@@ -903,8 +983,8 @@ export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{
                   setAttr(n, m ? `${m[1]}:embed` : 'r:embed', run.rid)
                 }
               })
-              body += run.tc ? trackXml(W, run.tc, serialize(r), ids) : serialize(r)
-            } else body += run.tc ? trackXml(W, run.tc, serialize(src), ids) : serialize(src)
+              body += run.tc ? trackXml(W, run.tc, raw(r), ids) : raw(r)
+            } else body += run.tc ? trackXml(W, run.tc, raw(src), ids) : raw(src)
             map.push({ src: run.src, cm: run.cm })
           }
         }
@@ -919,11 +999,9 @@ export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{
         closeLink()
         if (run.lk) {
           // the attributes of the file's own w:hyperlink come along (w:tooltip, w:history, w:tgtFrame, w:docLocation…)
-          if (hl) body += `<${hl.q}${hl.a}>`
-          else {
-            const attr = run.lk.startsWith('r:') ? `r:id="${escAttr(run.lk.slice(2))}"` : `${W}anchor="${escAttr(run.lk.slice(2))}"`
-            body += `<${W}hyperlink ${attr}>`
-          }
+          const attr = run.lk.startsWith('r:') ? `r:id="${escAttr(run.lk.slice(2))}"` : `${W}anchor="${escAttr(run.lk.slice(2))}"`
+          openLinkTag = hl ? { q: hl.q, a: moved({ ...hl, c: [] }, scopeOf(doc, hl), scope()).a } : { q: `${W}hyperlink`, a: ` ${attr}` }
+          body += `<${openLinkTag.q}${openLinkTag.a}>`
           openLink = run.lk
           openLinkNode = hl
         }
@@ -932,6 +1010,8 @@ export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{
       let rPr = baseRPr(run.src)
       if (run.set && Object.keys(run.set).length) applyRunSet((rPr ??= el(W + 'rPr')), run.set, W)
       if (!run.text) continue
+      const from = origRun(doc, run.src)
+      if (rPr && from) rPr = moved(rPr, inside(scopeOf(doc, from), from.a), scope())
       openMarks(run)
       const props = rPr && rPr.c.length ? serialize(rPr) : ''
       // (a tracked change too: text of one change, written alike, is one run of one change element). Runs that differ
@@ -961,7 +1041,7 @@ export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{
   // the points whose place was not met (the runs around them are gone, or none comes after them): a start goes to the
   // start of the paragraph and an end to its end, so that what a cross-reference or a table of contents elsewhere points
   // to is not lost with the text; those that stood after the last run stay at the end
-  const { starts, ends } = points.rest()
+  const { starts, ends } = points.rest(here)
 
   let attrs = tpl?.a ?? ''
   if (spec.pid !== spec.from) attrs = attrs.replace(/\s+w14:(paraId|textId)="[^"]*"/g, '')
@@ -1303,7 +1383,10 @@ function settleRange(doc: DocxDocument, from: number, to: number, out: Map<strin
   const next = places.map((): number[] => [])
   /** whether something may end with block `id` that what is new after it is not in */
   const ends = (id: number) => id < 0 || /<(?:[\w.-]+:)?sectPr\b/.test(doc.genXml.get(id) ?? (origPara(doc, id) ? serialize(origPara(doc, id)!) : ''))
-  const madeAt = (id: number) => homes.get(doc.madeFrom.get(doc.newTables.get(id)?.[0] ?? id) ?? id)
+  const madeAt = (id: number) => {
+    const pid = doc.newTables.get(id)?.[0] ?? id
+    return homes.get((doc.origLoc.has(pid) ? pid : doc.madeFrom.get(pid)) ?? id)
+  }
   /** block → its place: the file's blocks that stay where they are, then what was made from a paragraph whose place is between those */
   const home = new Map<number, number>()
   const settle = (ids: number[], of: (id: number) => number | undefined, from: number, to: number) => {
@@ -1357,6 +1440,12 @@ function checkIds(pids: number[], tid?: number) {
   if (pids.some((pid) => !isBlockId(pid) || pid === tid) || (tid !== undefined && !isBlockId(tid))) throw new Error('Not the id of a paragraph or a new table')
 }
 
+/** notes what a paragraph is made from (see `DocxDocument.madeFrom`) */
+function made(doc: DocxDocument, { pid, from }: ParaSpec) {
+  if (from !== pid) doc.madeFrom.set(pid, from)
+  else doc.madeFrom.delete(pid)
+}
+
 export async function applyEdit(doc: DocxDocument, op: EditOp): Promise<EditResult> {
   if (!doc.ready) throw new Error('Document is still loading')
   const anchor = doc.info.get(op.anchor)
@@ -1399,7 +1488,7 @@ export async function applyEdit(doc: DocxDocument, op: EditOp): Promise<EditResu
     keepPara(doc, spec.pid, x)
     const { blocks: bl, rec } = doc.reconvert(spec.pid, x.xml, x.map, tplInfo.layer, prev?.marker, x.file)
     doc.info.set(spec.pid, { ...rec, item, ord, marker: prev?.marker, lst: prev?.lst })
-    if (!doc.origLoc.has(spec.pid)) doc.madeFrom.set(spec.pid, spec.from)
+    made(doc, spec)
     if (op.want) blocks[spec.pid] = bl
   }
   return editResult(doc, blocks, listy || op.list.some((x) => doc.info.get(x.pid)?.num))
@@ -1556,27 +1645,13 @@ function parentsOf(nodes: RChild[], parent?: RNode, into = new Map<RNode, RNode>
 const hasBlock = (c: RChild): boolean =>
   isNode(c) ? !NO_BLOCKS.has(local(c.q)) && (!BLOCK_WRAPS.has(local(c.q)) || c.c.some(hasBlock)) : !!c.trim() && !/^<(?:!--|\?)/.test(c)
 
-/** `n`, taken out of `from`: with the namespaces it uses that are declared there */
-function takenOut(n: RNode, from: RNode): RNode {
-  let xml: string | undefined
-  let add = ''
-  for (const [decl, name] of from.a.matchAll(/([^\s=]+)\s*=\s*(?:"[^"]*"|'[^']*')/g)) {
-    if (!/^xmlns(?::|$)/.test(name) || getAttr(n, name) !== undefined) continue
-    xml ??= serialize(n)
-    // (a prefix is also used in values: mc:Ignorable, Requires)
-    if ((name === 'xmlns' ? /<[^\s:/>!?]+[\s/>]/ : new RegExp(`[<\\s"']${name.slice(6)}[:\\s"']`)).test(xml)) add += ` ${decl}`
-  }
-  n.a = add + n.a
-  return n
-}
-
-/** a table of the file as it is, with the content controls that hold it alone */
-function withControls(table: RNode, parents: Map<RNode, RNode>): string {
+/** a table of the file as it is, with the content controls that hold it alone, taken out of the elements around them */
+function withControls(table: RNode, parents: Map<RNode, RNode>): RNode {
   let n = table
   let p = parents.get(n)
   for (; p && BLOCK_WRAPS.has(local(p.q)) && p.c.every((c) => c === n || !hasBlock(c)); p = parents.get(p)) n = p
   for (; p; p = parents.get(p)) takenOut(n, p)
-  return serialize(n)
+  return n
 }
 
 /** the bookmarks and other marks between the blocks of an element, taken out of it */
@@ -1637,8 +1712,11 @@ async function genTable(doc: DocxDocument, spec: TableSpec, paras: { spec: ParaS
   let orig: RNode | undefined
   if (spec.item !== undefined) {
     const { item, nth } = placeOfTable(spec.item)
-    orig = rawTables(parseRaw(doc.items[item] ?? ''))[nth]?.node
+    orig = rawTables(parseItem(doc, item))[nth]?.node
   }
+  // (a row, or what is in a cell, can come from another one, or from a control or cell that declares what it uses: see `moved`)
+  const inTable = orig ? inside(scopeOf(doc, orig), orig.a) : bodyScope(doc)
+  let inRow = inTable
   const W = orig ? prefixOf(orig.q) || 'w:' : 'w:'
   const val = W + 'val'
   const rows = orig ? rawRows(orig) : []
@@ -1651,7 +1729,7 @@ async function genTable(doc: DocxDocument, spec: TableSpec, paras: { spec: ParaS
     tblPr = parseRaw(`<${W}tblPr>${style}<${W}tblW ${W}w="0" ${W}type="auto"/>${borders}<${W}tblLook ${val}="04A0" ${W}firstRow="1" ${W}lastRow="0" ${W}firstColumn="1" ${W}lastColumn="0" ${W}noHBand="0" ${W}noVBand="1"/></${W}tblPr>`)[0] as RNode
   }
   /** the cells of the file that hold tables, each read once */
-  const read = new Map<string, { tables: ParaLoc[]; parents: Map<RNode, RNode> }>()
+  const read = new Map<string, { tables: ParaLoc[]; parents: Map<RNode, RNode>; scope: Scope }>()
   const grid = `<${W}tblGrid>${spec.cols.map((w) => `<${W}gridCol ${W}w="${Math.round(w * 20)}"/>`).join('')}</${W}tblGrid>`
   const firstTcPr = rows.length ? kidOf(rawCells(rows[0])[0], 'tcPr') : undefined
   // the merged cells by the column they start at, `end` the row after their last one
@@ -1659,7 +1737,8 @@ async function genTable(doc: DocxDocument, spec: TableSpec, paras: { spec: ParaS
   let out = `<${W}tbl${orig?.a ?? ''}>${serialize(tblPr)}${grid}`
   const tcPrFor = (src: [number, number] | undefined, g: number, span: number, vm?: 'restart' | 'continue', shd?: string, cell?: CellSpec) => {
     const tpl = src ? kidOf(rawCells(rows[src[0]] ?? ({ c: [] } as unknown as RNode))[src[1]], 'tcPr') : undefined
-    const pr = clone(tpl ?? firstTcPr ?? el(W + 'tcPr'))
+    const from = tpl ?? firstTcPr
+    const pr = from ? clone(from) : el(W + 'tcPr')
     pr.q = W + 'tcPr'
     removeKids(pr, (l) => l === 'gridSpan' || l === 'vMerge' || l === 'hMerge')
     const w = spec.cols.slice(g, g + span).reduce((a, b) => a + b, 0)
@@ -1674,7 +1753,7 @@ async function genTable(doc: DocxDocument, spec: TableSpec, paras: { spec: ParaS
       setOrdered(pr, xml ? (parseRaw(`<${W}tcBorders>${xml}</${W}tcBorders>`)[0] as RNode) : undefined, 'tcBorders', TCPR_ORDER)
     }
     if (cell?.vAlign) setOrdered(pr, el(W + 'vAlign', { [val]: cell.vAlign === 'middle' ? 'center' : cell.vAlign }), 'vAlign', TCPR_ORDER)
-    return serialize(pr)
+    return serialize(from ? moved(pr, scopeOf(doc, from), inRow) : pr)
   }
   for (const [ri, row] of spec.rows.entries()) {
     const trSrc = row.src !== undefined ? rows[row.src] : undefined
@@ -1689,6 +1768,8 @@ async function genTable(doc: DocxDocument, spec: TableSpec, paras: { spec: ParaS
       removeKids((trPr = clone(trPr)), (l) => l === 'gridBefore' || l === 'wBefore')
       g = 0
     }
+    const attrs = trSrc ? moved({ q: W + 'tr', a: trSrc.a, c: trPr ? [trPr] : [], self: false }, scopeOf(doc, trSrc), inTable).a : ''
+    inRow = inside(inTable, attrs)
     // every cell of the row is written, also past the grid's last column (a file's grid may have fewer than its rows)
     for (;;) {
       const c = cont.get(g)
@@ -1722,10 +1803,10 @@ async function genTable(doc: DocxDocument, spec: TableSpec, paras: { spec: ParaS
           let held = read.get(key)
           if (!held) {
             const tc = rawCells(rows[t.src[0]] ?? ({ c: [] } as unknown as RNode))[t.src[1]]
-            read.set(key, (held = { tables: rawTables(tc?.c ?? []), parents: parentsOf(tc ? [tc] : []) }))
+            read.set(key, (held = { tables: rawTables(tc?.c ?? []), parents: parentsOf(tc ? [tc] : []), scope: tc ? scopeOf(doc, tc) : inRow }))
           }
           const node = held.tables[t.src[2]]?.node
-          if (node) xml += withControls(node, held.parents)
+          if (node) xml += serialize(moved(withControls(node, held.parents), held.scope, inRow))
         }
         return xml
       }
@@ -1742,7 +1823,7 @@ async function genTable(doc: DocxDocument, spec: TableSpec, paras: { spec: ParaS
       if (cell.rowSpan > 1) cont.set(g, { end: ri + cell.rowSpan, span, cell })
       g += span
     }
-    out += `<${W}tr${trSrc?.a ?? ''}>${trPr ? serialize(trPr) : ''}${tcs}</${W}tr>`
+    out += `<${W}tr${attrs}>${trPr ? serialize(trPr) : ''}${tcs}</${W}tr>`
   }
   return out + `</${W}tbl>`
 }
@@ -1791,7 +1872,7 @@ export async function applyTable(doc: DocxDocument, op: TableOp): Promise<EditRe
   const want = new Set(op.want)
   const blocks: Record<number, Block[]> = {}
   for (const { spec, xml, map, file } of paras) {
-    if (!doc.origLoc.has(spec.pid)) doc.madeFrom.set(spec.pid, spec.from)
+    made(doc, spec)
     const prev = doc.info.get(spec.pid)
     const tpl = doc.info.get(spec.from) ?? prev
     if (!tpl || (prev?.xml === xml && !want.has(spec.pid))) continue
@@ -2044,26 +2125,44 @@ function applyHF(sect: RNode, doc: DocxDocument) {
 async function bodyXml(doc: DocxDocument): Promise<string | undefined> {
   if (!doc.groups.size && !doc.itemXml.size) return undefined
   const regen = await remarked(doc, bodyOrder(doc))
-  const written = async (pid: number): Promise<string> => {
+  const body = bodyScope(doc)
+  /** block `pid` as it is written where `to` holds */
+  const written = async (pid: number, to: Scope): Promise<string> => {
     // (a table of the file, next to the block it stands by now)
     if (pid < 0) {
       const { item, nth } = placeOfTable(tableOf(pid))
-      if (doc.tableItems.has(item)) return (await itemXml(item)).trimEnd()
+      if (doc.tableItems.has(item)) return movedXml((await itemXml(item)).trimEnd(), body, to)
       const xml = doc.itemXml.get(tableOf(pid))
-      return xml !== undefined ? fill(xml) : itemXml(item, nth)
+      const from = scopeOf(doc, rawTables(parseItem(doc, item))[nth].node)
+      return xml !== undefined ? fill(movedXml(xml, from, to), to) : movedXml(await itemXml(item, nth), from, to)
     }
     const xml = doc.genXml.get(pid)
     // (a new table: the paragraphs of its cells go in their places)
-    if (xml !== undefined) return fill(xml)
-    if (regen.has(pid)) return writtenAsRead(doc, pid)
-    const orig = origPara(doc, pid)
-    return orig ? serialize(orig) : ''
+    if (doc.newTables.has(pid)) return fill(movedXml(xml ?? '', body, to), to)
+    // (one written otherwise than as read stands where the one it is made from does)
+    const orig = origPara(doc, xml !== undefined ? (doc.madeFrom.get(pid) ?? pid) : pid)
+    const from = orig ? scopeOf(doc, orig) : body
+    if (xml !== undefined) return movedXml(xml, from, to)
+    if (regen.has(pid)) return movedXml(await writtenAsRead(doc, pid), from, to)
+    return orig ? serialize(moved(orig, from, to)) : ''
   }
-  const fill = async (xml: string): Promise<string> => {
+  /** a regenerated table that stands in the scope `at`, with its paragraphs */
+  const fill = async (xml: string, at: Scope): Promise<string> => {
     if (!xml.includes('\u0001')) return xml
+    if (xml.includes('xmlns')) {
+      const nodes = parseRaw(xml)
+      const rec = async (list: RChild[], s: Scope) => {
+        for (const [i, n] of list.entries()) {
+          if (isNode(n)) await rec(n.c, inside(s, n.a))
+          else if (n.includes('\u0001')) list[i] = await fill(n, s)
+        }
+      }
+      await rec(nodes, at)
+      return serialize(nodes)
+    }
     const parts = xml.split(SLOT_RE)
     // (split keeps the ids caught: every other part)
-    for (let k = 1; k < parts.length; k += 2) parts[k] = await written(Number(parts[k]))
+    for (let k = 1; k < parts.length; k += 2) parts[k] = await written(Number(parts[k]), at)
     return parts.join('')
   }
   const touched = new Set<number>()
@@ -2082,7 +2181,7 @@ async function bodyXml(doc: DocxDocument): Promise<string | undefined> {
   /** body item `i` with its paragraphs and tables as they are now; `only`: just that one of its tables, as the file has it but for its paragraphs (it stands elsewhere) */
   const itemXml = async (i: number, only?: number): Promise<string> => {
     if (only === undefined && !touched.has(i)) return doc.items[i]
-    const nodes = parseRaw(doc.items[i])
+    const nodes = parseItem(doc, i)
     const tables = doc.tables.get(i) ?? []
     const locs = tables.length ? rawTables(nodes) : []
     // (the paragraphs of a regenerated table are written with it)
@@ -2097,22 +2196,18 @@ async function bodyXml(doc: DocxDocument): Promise<string | undefined> {
       if (!g) continue
       const loc = paras[o]
       const xml: string[] = []
-      for (const pid of g) xml.push(await written(pid))
+      for (const pid of g) xml.push(await written(pid, scopeOf(doc, loc.node)))
       loc.list[loc.index] = xml.join('')
     }
-    if (only !== undefined) {
-      const { node } = locs[only]
-      const parents = parentsOf(nodes)
-      for (let p = parents.get(node); p; p = parents.get(p)) takenOut(node, p)
-      return serialize(node)
-    }
+    if (only !== undefined) return serialize(locs[only].node)
     const xml: (string | undefined)[] = []
     for (const [nth, t] of tables.entries()) {
       const id = fileTable(t.id)
       // (what is put next to a table that is the whole item goes next to the item, see below)
       const g = (doc.tableItems.has(i) ? undefined : groups.get(`${i}:${-1 - nth}`)) ?? [id]
+      const at = scopeOf(doc, locs[nth].node)
       const parts: string[] = []
-      for (const x of g) parts.push(x !== id ? await written(x) : doc.itemXml.has(t.id) ? await fill(doc.itemXml.get(t.id)!) : serialize(locs[nth].node))
+      for (const x of g) parts.push(x !== id ? await written(x, at) : doc.itemXml.has(t.id) ? await fill(doc.itemXml.get(t.id)!, at) : serialize(locs[nth].node))
       xml.push(g.length === 1 && g[0] === id && !doc.itemXml.has(t.id) ? undefined : parts.join(''))
     }
     return serialize(tables.length ? putTables(nodes, locs, xml) : nodes)
@@ -2127,7 +2222,7 @@ async function bodyXml(doc: DocxDocument): Promise<string | undefined> {
     }
     // the place of a table that is the whole item: that item, and what was put next to it (of a deleted one, the marks beside it stay)
     if (doc.itemXml.get(i) === '') out.push((await itemXml(i)).trimEnd())
-    for (const id of g) out.push(await written(id))
+    for (const id of g) out.push(await written(id, body))
     out.push(/\s*$/.exec(doc.items[i])?.[0] ?? '')
   }
   out.push(doc.suffix)

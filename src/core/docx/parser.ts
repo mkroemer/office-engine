@@ -1313,7 +1313,7 @@ export class DocxDocument {
   groups = new Map<string, number[]>()
   /** the body items that are one table and nothing else: what is put next to it goes next to the item, not into a content control around it */
   tableItems = new Set<number>()
-  /** paragraphs new to the file → the paragraph they were made from (see `ParaSpec.from`) */
+  /** paragraphs → the other paragraph they were made from, as nearly all are that are new to the file (see `ParaSpec.from`) */
   madeFrom = new Map<number, number>()
   /** paragraphs removed with nothing in their place → the member of their group they followed (undefined: none), see applyEdit */
   gone = new Map<number, number | undefined>()

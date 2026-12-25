@@ -14,6 +14,7 @@ import { DocxEditor, type DocState } from '../src/react/docx/DocxEditor'
 import { opDelete, opEnter } from '../src/react/edit/input'
 import { plen, runsText, type RRun, type Sel } from '../src/react/edit/rich'
 import { bareDocx, para, table } from './docx-builder'
+import { unbound } from './xml-names'
 
 /**
  * The paragraphs and tables of a saved file stand in the editor's order, whatever was edited, undone and redone (#132),
@@ -54,9 +55,11 @@ async function reopened(saved: Blob): Promise<string[]> {
   return out
 }
 
-/** the body as saved, each table as its text alone (one brought back is written anew) */
+const partOf = async (saved: Blob) => new TextDecoder().decode(await (await ZipArchive.open(new BlobSource(saved))).bytes('word/document.xml'))
+
+/** the body as saved, each table as its text alone (one brought back is written anew); `w:` for the prefixes `prefixed` gives */
 async function body(saved: Blob): Promise<string> {
-  const xml = new TextDecoder().decode(await (await ZipArchive.open(new BlobSource(saved))).bytes('word/document.xml'))
+  const xml = (await partOf(saved)).replace(/ xmlns(:z)?="[^"]*"(?=[^<]*>)/g, '').replace(/(<\/?)(z:)?(?=\w+[ />])/g, '$1w:')
   return xml.replace(/^[^]*<w:body>/, '').replace(/<w:tbl>[^]*?<\/w:tbl>/g, (t) => `[${[...t.matchAll(/<w:t [^>]*>([^<]*)/g)].map((m) => m[1]).join('|')}]`)
 }
 
@@ -81,11 +84,13 @@ function pasteTable(x: Open, bi: number, o: number, text: string) {
 const undo = (x: Open, n = 1) => { for (let i = 0; i < n; i++) x.ed.undo() }
 const redo = (x: Open, n = 1) => { for (let i = 0; i < n; i++) x.ed.redo() }
 
-/** the file saved now has the editor's order (returned) */
+/** the file saved now has the editor's order (returned), and its XML no name whose namespace is not declared */
 async function check(x: Open): Promise<string[]> {
   await settle(x.ed)
   const now = order(x.st.blocks)
-  expect(await reopened(await x.client.call('save'))).toEqual(now)
+  const saved = await x.client.call('save')
+  expect(await reopened(saved)).toEqual(now)
+  expect(unbound(await partOf(saved))).toEqual([])
   return now
 }
 
@@ -93,6 +98,9 @@ const start = (n: number) => `<w:bookmarkStart w:id="${n}" w:name="b${n}"/>`
 const end = (n: number) => `<w:bookmarkEnd w:id="${n}"/>`
 const mark = (n: number) => start(n) + end(n)
 const control = (xml: string) => `<w:sdt><w:sdtPr><w:tag w:val="c"/></w:sdtPr><w:sdtContent>${xml}</w:sdtContent></w:sdt>`
+const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
+/** `element` with what it holds under another prefix, or none, which it declares */
+const prefixed = (element: string, z: 'z:' | '' = 'z:') => element.replace(/^(<[\w:]+)([^>]*>)([^]*)(<\/[\w:]+>)$/, (_, q, rest, xml: string, close) => `${q} xmlns${z ? ':z' : ''}="${W_NS}"${rest}${z ? xml.replaceAll('w:', 'z:') : xml.replace(/(<\/?)w:/g, '$1')}${close}`)
 /** content for a program that knows more, and what is read here: several blocks of one body item */
 const alternate = (xml: string) => `<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:zz="urn:x"><mc:Choice Requires="zz"><w:p/></mc:Choice><mc:Fallback>${xml}</mc:Fallback></mc:AlternateContent>`
 const SECT = '<w:sectPr><w:type w:val="continuous"/><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>'
@@ -247,6 +255,63 @@ describe('new and restored blocks beside what the editor does not show', () => {
   })
 })
 
+/** the paragraph or table of the saved body that holds `text`, as written */
+const holding = (xml: string, text: string) => [...xml.matchAll(/<((?:\w+:)?(?:p|tbl))[ >](?:(?!<\/\1>)[^])*<\/\1>/g)].map((m) => m[0]).find((t) => t.includes(text)) ?? ''
+
+describe('what is written elsewhere than the file has it has the namespaces it uses', () => {
+  const run = (text: string, rPr = '') => `<w:r>${rPr}<w:t>${text}</w:t></w:r>`
+  const FULL = `<w:p>${start(5)}${run('Ab', '<w:rPr><w:b/></w:rPr>')}${end(5)}<w:hyperlink w:anchor="b5" w:tooltip="q">${run('link')}</w:hyperlink><w:sdt><w:sdtPr><w:tag w:val="in"/></w:sdtPr><w:sdtContent>${run('held')}</w:sdtContent></w:sdt><w:r><w:sym w:font="Wingdings" w:char="F0FC"/></w:r><w:r><w:object/></w:r>${run('end')}</w:p>`
+  /** the paragraph of the control joined to the one before it, or that one's text put in the control */
+  const saved = async (x: Open) => (await check(x), partOf(await x.client.call('save')))
+
+  test.each<['z:' | '']>([['z:'], ['']])('the runs, links, marks and controls of a paragraph joined to one before its control (`%s`)', async (z) => {
+    const x = await editor(await bareDocx(para('One') + prefixed(control(FULL + para('Two')), z) + para('End')))
+    x.ed.deleteAcross({ pa: '0', o: 2 }, { pa: '1', o: 1 })
+    const xml = holding(await saved(x), 'held')
+    expect(xml.startsWith('<w:p>')).toBe(true)
+    expect(xml).toContain(`<${z}bookmarkStart xmlns${z ? ':z' : ''}="${W_NS}"`)
+    expect(xml.match(/\btag |bookmark(Start|End) |<(z:)?object|<b\/>|<z:b\/>/g)).toHaveLength(5)
+    if (z) expect(xml).toMatch(/<z:hyperlink xmlns:z="[^"]*" z:anchor="b5" z:tooltip="q">.*<\/z:hyperlink>/)
+    undo(x)
+    expect(await saved(x)).not.toContain(z ? '<z:p xmlns' : '<p xmlns')
+  })
+
+  test('text of the body put in a control, paragraphs split and tables pasted there: nothing is declared again', async () => {
+    const x = await editor(await bareDocx(prefixed(control(para('Four') + FULL)) + para('One') + para('End')))
+    opEnter(x.ed, at(0, 2))
+    x.ed.deleteAcross({ pa: '2', o: 1 }, { pa: '3', o: 1 })
+    pasteTable(x, 1, 1, 'v')
+    expect((await saved(x)).match(/xmlns:z=/g)).toHaveLength(1)
+  })
+
+  test('a new table in a control that declares `w` as something else', async () => {
+    const other = prefixed(control(para('Four') + para('Five'))).replace('xmlns:z', 'xmlns:w="urn:x" xmlns:z').replace('<w:sdt ', '<z:sdt ').replace('</w:sdt>', '</z:sdt>')
+    const x = await editor(await bareDocx(para('One') + other + para('End')))
+    pasteTable(x, 2, 0, 'v')
+    expect(await saved(x)).toContain(`<w:tbl xmlns:w="${W_NS}">`)
+  })
+
+  test('cells, rows and the tables in cells, each declaring its own', async () => {
+    const cell = (text: string) => `<w:tc xmlns:z="${W_NS}"><z:tcPr><z:tcW z:w="100" z:type="dxa"/><z:shd z:val="clear" z:fill="FF0000"/></z:tcPr>${(para(text) + table([[`in ${text}`]]) + para('')).replaceAll('w:', 'z:')}</w:tc>`
+    const row = (a: string, b: string) => `<w:tr>${cell(a)}${cell(b)}</w:tr>`
+    const inRow = (xml: string) => xml.replaceAll(` xmlns:z="${W_NS}"`, '').replace('<w:tr>', `<w:tr xmlns:z="${W_NS}">`)
+    const bySdt = (xml: string) => `<w:sdt xmlns:z="${W_NS}"><w:sdtPr/><w:sdtContent>${xml.replaceAll(` xmlns:z="${W_NS}"`, '').replace('<w:tr>', '<w:tr z:rsidR="00AA00AA">')}</w:sdtContent></w:sdt>`
+    const x = await editor(await bareDocx(para('One') + `<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="100"/><w:gridCol w:w="100"/></w:tblGrid>${row('a', 'b')}${inRow(row('c', 'd'))}${bySdt(row('e', 'f'))}</w:tbl>` + para('End')))
+    const step = async (kind: Parameters<DocxEditor['tableOp']>[0], pa: string) => {
+      x.ed.input.sel = () => ({ a: { pa, o: 0 }, f: { pa, o: 0 } })
+      x.ed.tableOp(kind)
+      return saved(x)
+    }
+    expect((await step('rowBelow', '1.0.0.0')).match(/in [a-f]</g)).toHaveLength(6)
+    expect((await step('colRight', '1.0.0.0')).match(/in [a-f]</g)).toHaveLength(6)
+    expect(await step('rowAbove', '1.3.0.0')).toContain('rsidR="00AA00AA"')
+    deleteTable(x, 1)
+    await saved(x)
+    undo(x)
+    expect((await saved(x)).match(/in [a-f]</g)).toHaveLength(6)
+  })
+})
+
 /** a number from 0 to 1, the same ones for a seed */
 const random = (a: number) => () => {
   a = (a + 0x6d2b79f5) | 0
@@ -271,7 +336,7 @@ function randomBody(rnd: () => number, rich = false, sections = rich): string {
     const r = rnd()
     if (r < 0.4) xml += p()
     else if (r < 0.75) xml += t()
-    else if (r < 0.9) xml += (rich && rnd() < 0.3 ? alternate : control)(rich ? Array.from({ length: 1 + Math.floor(rnd() * 4) }, () => (rnd() < 0.5 ? p() : t())).join('') : p() + (rnd() < 0.5 ? p() : ''))
+    else if (r < 0.9) xml += (rich && rnd() < 0.3 ? alternate : rnd() < 0.5 ? control : (xml: string) => prefixed(control(xml), rnd() < 0.7 ? 'z:' : ''))(rich ? Array.from({ length: 1 + Math.floor(rnd() * 4) }, () => (rnd() < 0.5 ? p() : t())).join('') : p() + (rnd() < 0.5 ? p() : ''))
     else xml += mark(100 + i)
   }
   return xml + (open ? end(open) : '')
@@ -348,6 +413,8 @@ test('random deletions, joins, splits, pastes, undo and redo: the file has the e
       const saved = await x.client.call('save')
       const [got, want] = [await reopened(saved), order(x.st.blocks)]
       if (got.join('\n') !== want.join('\n')) throw fail(`saved: ${got.join(' ')}`)
+      const open = unbound(await partOf(saved))
+      if (open.length) throw fail(`not declared: ${open.join(' ')}`)
       // what is worked out for the blocks around what moved is what the whole body gives
       const groups = [settled(x.doc), settled(x.doc, [[0, x.doc.items.length - 1]])].map((g) => JSON.stringify([...g].sort()))
       if (groups[0] !== groups[1]) throw fail(`not as the whole body gives it: ${groups.join(' ')}`)
@@ -388,7 +455,7 @@ describe('the order of a shared document', () => {
   async function same(...copies: Copy[]): Promise<string[]> {
     await idle(...copies)
     const now = await check(copies[0])
-    const xml = async (c: Copy) => new TextDecoder().decode(await (await ZipArchive.open(new BlobSource(await c.client.call('save')))).bytes('word/document.xml'))
+    const xml = async (c: Copy) => partOf(await c.client.call('save'))
     const first = await xml(copies[0])
     const digest = await copies[0].client.call('collab.digest')
     for (const c of copies.slice(1)) {
@@ -475,6 +542,25 @@ describe('the order of a shared document', () => {
     expect(a.st.blocks.every(Boolean)).toBe(true)
     expect(await same(a, b)).toEqual(['Ohree', '[t]'])
     expect((a.st.blocks[1] as Table).tid).toBeDefined()
+  })
+
+  // (undone where the other editor joined paragraphs before it meanwhile: the table comes back after what the control holds)
+  test.each<[string, string, number, [string, string], string]>([
+    ['a table', para('One') + para('Two') + para('Three') + prefixed(control(table([['t']]) + para('Four'))) + para('Five') + para('Six') + para('Seven'), 3, ['0', '3'], 'Oour Five Six [t] Seven'],
+    ['the paragraph before it', para('One') + para('Two') + table([['t']]) + prefixed(control(para('Four') + para('Five'))) + para('Six'), 2, ['0', '1'], 'Owo Four [t] ( Five ) Six'],
+    ['the paragraph before it, with no prefix', para('One') + para('Two') + table([['t']]) + prefixed(control(para('Four') + para('Five')), '') + para('Six'), 2, ['0', '1'], 'Owo Four [t] ( Five ) Six'],
+  ])('%s written outside the content control that declares its prefix', async (_, xml, bi, [from, to], want) => {
+    const src = await bareDocx(xml)
+    const hub = new CollabHub()
+    const [a, b] = [await join(hub, src, 'a'), await join(hub, src, 'b')]
+    await idle(a, b)
+    deleteTable(a, bi)
+    await idle(a, b)
+    b.ed.deleteAcross({ pa: from, o: 1 }, { pa: to, o: 1 })
+    await idle(a, b)
+    undo(a)
+    await same(a, b, await join(hub, src, 'c'))
+    expect(short(await body(await a.client.call('save')))).toBe(want)
   })
 
   /** the first paragraph of `x`, split by a client that gives the new one what it likes for an id */
