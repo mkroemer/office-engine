@@ -2,8 +2,8 @@
  * A change of top-level blocks (a table pasted into a paragraph, a deletion across a table, the undo of one) and typing
  * in the paragraphs it takes apart or joins, made at the same time. The op says where the text of those paragraphs went
  * (`moved`), character by character: found by comparing texts it would be uncertain where equal characters stand next to
- * the cut. Typing on either side of it then finds its place, and typing in what was taken out is put there. (What the cells of a changed table hold is not a matter of
- * the op at all: see `keepCells`.)
+ * the cut. Typing on either side of it then finds its place, and typing in what was taken out is put there. (What the
+ * cells of a changed table hold is not a matter of the op at all: see `keepCells`.)
  */
 import type { Block, Inline, Paragraph } from '../core/docx/types'
 import { normalize, plen, runsText, sliceRuns, splitRuns, textDiff, type RRun } from '../react/edit/rich'
@@ -23,11 +23,58 @@ export type Span = [from: number, a: number, b: number, to: number, at: number]
 const isPara = (b: Block): b is Paragraph => b.t === 'p'
 const textOf = (p: Paragraph) => runsText(p.runs as RRun[])
 
-/** the spans of an op as received */
-function spansOf(op: BlocksOp): Span[] {
-  const ok = (s: unknown): s is Span => Array.isArray(s) && s.length === 5 && s.every((n) => Number.isSafeInteger(n) && n >= 0) && s[1] <= s[2]
-  return Array.isArray(op.moved) ? op.moved.filter(ok) : []
+/** what a change of blocks says beyond its blocks (see `DocxOp`), as far as it can be: an op comes from anyone */
+interface Told {
+  /** ids only */
+  set: Set<number>
+  gone: Set<number>
+  cells: boolean
+  /** from a paragraph taken away to one in a cell of the op's tables */
+  into: Map<number, number>
+  /** from paragraphs the op replaces to ones it puts, each inside the text there, in order; else none at all */
+  moved: Span[]
 }
+
+const isId = (x: unknown): x is number => Number.isSafeInteger(x)
+const list = (x: unknown): unknown[] => (Array.isArray(x) ? x : [])
+const read = new WeakMap<BlocksOp, Told>()
+
+/** The one reader of those fields, the same in every copy: what makes no sense is as if it was not said. */
+export function toldBy(op: BlocksOp): Told {
+  let told = read.get(op)
+  if (!told) read.set(op, (told = { set: new Set(list(op.set).filter(isId)), gone: new Set(list(op.gone).filter(isId)), cells: op.cells === true, into: new Map(), moved: movedOf(op) }))
+  else return told
+  const pairs = list(op.into)
+  if (!pairs.length) return told
+  const inCells = new Set<number>()
+  for (const t of op.next) if (t.t === 'tbl') for (const r of t.rows) for (const c of r.cells) for (const b of c.blocks) if (isPara(b) && b.pid !== undefined) inCells.add(b.pid)
+  // (none leads to another: a paragraph is taken away or in a cell, not both)
+  for (const p of pairs) if (Array.isArray(p) && p.length === 2 && told.gone.has(p[0]) && !inCells.has(p[0]) && inCells.has(p[1]) && !told.into.has(p[0])) told.into.set(p[0], p[1])
+  return told
+}
+
+function movedOf(op: BlocksOp): Span[] {
+  const spans = list(op.moved)
+  if (!spans.length) return []
+  const was = new Set(op.before.flatMap((k) => ('p' in k ? [k.p] : [])))
+  const now = new Map<number, number>()
+  for (const b of op.next) if (isPara(b) && b.pid !== undefined) now.set(b.pid, now.has(b.pid) ? -1 : textOf(b).length)
+  // where the last span ended, in the paragraph it is from and in the one it is in
+  const [ends, puts] = [new Map<number, number>(), new Map<number, number>()]
+  const ok = (s: unknown): s is Span => {
+    if (!Array.isArray(s) || s.length !== 5 || !s.every((n) => isId(n) && n >= 0)) return false
+    const [from, a, b, to, at] = s as Span
+    if (!was.has(from) || a > b || a < (ends.get(from) ?? 0) || at < (puts.get(to) ?? 0) || at + b - a > (now.get(to) ?? -1)) return false
+    ends.set(from, b)
+    puts.set(to, at + b - a)
+    return true
+  }
+  return spans.every(ok) ? (spans as Span[]) : []
+}
+
+/** whether an edit of text says it only gave the text another look, and the cell paragraph it goes after if its own is gone */
+export const looksOnly = (op: TextOp): boolean => op.look === true
+export const goesInto = (op: TextOp | ParasOp): number | undefined => (isId(op.into) ? op.into : undefined)
 
 /** Where a change of `before` to `next` that moved text between paragraphs left it; undefined: that is not known. `set`: see `DocxOp` */
 export function movedIn(before: Block[], next: Block[], m: Moved, set: number[]): Span[] | undefined {
@@ -84,9 +131,9 @@ function place(op: TextOp, spans: Span[]): Placed {
     const [x, y] = [Math.max(a, op.at), Math.min(b, end)]
     return from === op.pid && x < y ? [{ i, x, y }] : []
   })
-  if (parts.length) return { parts, look: op.look === true && plen(op.ins as RRun[]) === op.del, host: parts[0].i, at: parts[0].x, out: 0 }
+  if (parts.length) return { parts, look: looksOnly(op) && plen(op.ins as RRun[]) === op.del, host: parts[0].i, at: parts[0].x, out: 0 }
   let [host, out]: [number, Placed['out']] = [-1, 0]
-  if (op.look !== true && plen(op.ins as RRun[])) {
+  if (!looksOnly(op) && plen(op.ins as RRun[])) {
     const find = (is: (a: number, b: number) => boolean) => spans.flatMap(([from, a, b], i) => (from === op.pid && is(a, b) ? [i] : []))
     // (at the cut: still in the text before it, or after it)
     const inside = find((a, b) => a <= op.at && op.at <= b)
@@ -100,7 +147,7 @@ function place(op: TextOp, spans: Span[]): Placed {
 
 /** `op` with the text `prior` (sequenced first) put in one of the paragraphs it takes apart or joins, where that text is now */
 export function blocksOverText(op: BlocksOp, prior: TextOp): BlocksOp {
-  const spans = spansOf(op)
+  const spans = toldBy(op).moved
   if (!spans.some(([from]) => from === prior.pid)) return op
   const { parts, look, host, at, out } = place(prior, spans)
   const put = plen(prior.ins as RRun[])
@@ -155,12 +202,11 @@ function textIn(op: ParasOp, pid: number): TextOp | undefined {
  * it did to the text each of them keeps under its id.
  */
 export function blocksOverParas(op: BlocksOp, prior: ParasOp): BlocksOp {
-  // (the paragraphs it put in a cell that is taken away, or merged into another when it was empty, go with the cell)
-  const gone = new Set(Array.isArray(op.gone) ? op.gone : [])
-  const made = prior.before.some((pid) => gone.has(pid)) ? prior.next.flatMap((p) => (p.pid !== undefined && !gone.has(p.pid) ? [p.pid] : [])) : []
-  const to = Array.isArray(op.into) ? op.into.find(([pid]) => prior.before.includes(pid)) : undefined
-  let out = made.length ? { ...op, gone: [...gone, ...made], ...(to ? { into: [...op.into!, ...made.map((pid): [number, number] => [pid, to[1]])] } : {}) } : op
-  for (const pid of new Set(spansOf(op).map(([from]) => from))) {
+  // (the paragraphs it put in a cell that is taken away go with the cell; merged into another, the cell isn't empty now)
+  const { gone, into, moved } = toldBy(op)
+  const made = prior.before.some((pid) => gone.has(pid) && !into.has(pid)) ? prior.next.flatMap((p) => (p.pid !== undefined && !gone.has(p.pid) ? [p.pid] : [])) : []
+  let out = made.length ? { ...op, gone: [...gone, ...made] } : op
+  for (const pid of new Set(moved.map(([from]) => from))) {
     const typed = textIn(prior, pid)
     if (typed) out = blocksOverText(out, typed)
   }
@@ -172,7 +218,7 @@ export function blocksOverParas(op: BlocksOp, prior: ParasOp): BlocksOp {
  * its place is now, or that of the text it was in; null: nothing of it is left. Undefined: `prior` does not say.
  */
 export function textOverBlocks(op: TextOp, prior: BlocksOp): TextOp | null | undefined {
-  const spans = spansOf(prior)
+  const spans = toldBy(prior).moved
   if (!spans.some(([from]) => from === op.pid)) return undefined
   const { parts, look, host, at } = place(op, spans)
   const to = (i: number, o: number, del: number, ins: Inline[]): TextOp => {
@@ -193,7 +239,7 @@ export function textOverBlocks(op: TextOp, prior: BlocksOp): TextOp | null | und
  * (`text`), or the paragraph their text was joined to (`to`): what the op made of them goes after it.
  */
 export function parasInBlocks(op: ParasOp, prior: BlocksOp): { cut: TextOp[]; text?: TextOp | null; to?: number } {
-  const spans = spansOf(prior)
+  const spans = toldBy(prior).moved
   const of = (pid: number) => spans.find(([from]) => from === pid)
   const now = (pid: number) => prior.next.find((b): b is Paragraph => isPara(b) && b.pid === pid)
   const pids = [...new Set(op.before)]

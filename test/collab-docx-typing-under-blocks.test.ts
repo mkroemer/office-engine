@@ -7,16 +7,17 @@ import { describe, expect, test } from 'bun:test'
 import { compact, startCollab } from '../src/collab'
 import { decode, encode } from '../src/collab/codec'
 import { DocxCollab, type DocxOp } from '../src/collab/docx'
+import { toldBy } from '../src/collab/docx-blocks'
 import { registerHost } from '../src/collab/hosts'
 import { CollabHub } from '../src/collab/hub'
-import type { Snapshot } from '../src/collab/protocol'
+import { OPS_REV, type Snapshot } from '../src/collab/protocol'
 import { MemoryTransport } from '../src/collab/transport'
 import type { Block, Paragraph } from '../src/core/docx/types'
 import { BlobSource } from '../src/core/source'
 import { DocumentClient } from '../src/core/worker/client'
 import { ZipArchive } from '../src/core/zip'
 import { DocxEditor, type DocState } from '../src/react/docx/DocxEditor'
-import { opBackspace, opDelete, opEnter, opInsert } from '../src/react/edit/input'
+import { opBackspace, opDelete, opEnter, opInsert, opInsertRuns } from '../src/react/edit/input'
 import { runsText, type RRun, type Sel } from '../src/react/edit/rich'
 import { idsTwice } from './collab-fuzz-docx'
 import { bareDocx, para, table } from './docx-builder'
@@ -258,9 +259,39 @@ describe('collab docx: typing under a change of blocks', () => {
         await settle([a, b])
         await check('One [a/b/XYZ] End')
       })
-      await race(body, first, merge('1.0.0.0', '1.0.2.0'), all(enter('1.0.1.0', 0), type('1.0.1.1', 0, 'X')), (_a, _b, check) => check(first === 'Ann' ? 'One [a/b//X] End' : 'One [a/b/X] End'))
+      await race(body, first, merge('1.0.0.0', '1.0.2.0'), all(enter('1.0.1.0', 0), type('1.0.1.1', 0, 'X')), (_a, _b, check) => check('One [a/b//X] End'))
       // (nothing put in it: it is left out as before)
       await race(body, first, merge('1.0.0.0', '1.0.2.0'), type('1.0.0.0', 1, 'X'), (_a, _b, check) => check('One [aX/b] End'))
+    }
+  }, 30_000)
+
+  test('Enter and typing in an empty cell that is merged with others, and is there again', async () => {
+    const body = para('One') + table([['a', '']]) + para('End')
+    const back: Act = all(merge('1.0.0.0', '1.0.1.0'), (c) => c.ed.undo())
+    for (const first of ['Ann', 'Bob'] as const)
+      for (const [bob, cell] of [
+        [all(enter('1.0.1.0', 0), keys('1.0.1.1', 0, 'XYZ')), '/XYZ'],
+        [enter('1.0.1.0', 0), '/'],
+        [all(type('1.0.1.0', 0, 'Z'), enter('1.0.1.0', 0), type('1.0.1.0', 0, 'XY')), 'XY/Z'],
+      ] as [Act, string][]) {
+        await race(body, first, back, bob, (_a, _b, check) => check(`One [a|${cell}] End`))
+        // (its column stays, the other is deleted)
+        await race(body, first, all(back, tableOp('1.0.0.0', 'delCol')), bob, (_a, _b, check) => check(`One [${cell}] End`))
+        await race(body, first, merge('1.0.0.0', '1.0.1.0'), bob, (_a, _b, check) => check(`One [a/${cell}] End`))
+      }
+  }, 30_000)
+
+  test('the same text typed over a selection is typing, not a look', async () => {
+    const body = '<w:p><w:r><w:t>O</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>ne</w:t></w:r></w:p>' + table([['a', 'b']]) + para('Two') + para('End')
+    const again: Act = (c) => opInsertRuns(c.ed, at(0, 1, 0, 3), [[{ t: 'text', text: 'ne', s: {} } as RRun]])
+    for (const first of ['Ann', 'Bob'] as const) {
+      await race(body, first, remove(at(0, 1, 2, 3)), again, async (a, b, check) => {
+        await check('One End')
+        expect([boldText(a), boldText(b)]).toEqual(['', ''])
+      })
+      // (its undo and redo too; a look undone is one)
+      await race(body, first, remove(at(0, 1, 2, 3)), all(again, (c) => c.ed.undo(), (c) => c.ed.redo()), (_a, _b, check) => check('One End'))
+      await race(body, first, remove(at(0, 1, 2, 3)), all(bold(at(0, 1, 0, 3)), (c) => c.ed.undo()), (_a, _b, check) => check('O End'))
     }
   }, 30_000)
 
@@ -341,10 +372,53 @@ describe('collab docx: typing under a change of blocks', () => {
     const old: DocxOp = { t: 'blocks', before: [{ p: 1 }], prev: null, next: [p(1, 'T'), p(9, 'wo')], set: [1] }
     expect(t.transform(old, typed)).toBe(old)
     expect(t.transform(typed, old)).toBe(typed)
-    for (const moved of [5, [[1, 0, 0, 1, 7]], [[1, 3, 3, 1, 7], [1, 2, 2, 1, 0]], [5], [[1, 0, 'x', 1, 0]], [[1, -1, 4, 1, 0]], [[1, 0, 9e15, 77, 0]], [[1, 0, 1, 1]]]) {
-      const bad = { ...old, moved, into: moved, cells: true } as unknown as DocxOp
-      expect(() => t.transform(bad, typed)).not.toThrow()
-      expect(() => t.transform(typed, bad)).not.toThrow()
+    // each as if it was not said, all of `moved` where a part of it is wrong
+    const bad = (o: object) => ({ ...old, ...o }) as unknown as DocxOp
+    for (const moved of [5, [5], [null], [[1, 0, 'x', 1, 0]], [[1, 0, 1, 1]], [[1, -1, 0, 1, 0]], [[1, 2, 1, 1, 0]], [[1, 0, 9e15, 1, 0]], [[1, 0, 0, 1, 7]], [[1, 0, 2, 1, 0]], [[1, 0, 1, 77, 0]], [[1, 0, 1, 1, 0], [1, 0, 1, 9, 0]], [[1, 0, 1, 1, 0], [1, 1, 2, 1, 0]], [[1, 0, 1, 1, 0], [2, 0, 1, 9, 0]]]) {
+      const op = bad({ moved })
+      expect(t.transform(op, typed)).toBe(op)
+      expect(t.transform(typed, op)).toBe(typed)
+    }
+    expect(t.transform(typed, bad({ moved: [[1, 0, 1, 1, 0], [1, 1, 3, 9, 0]] }))).toMatchObject({ pid: 1, at: 1 })
+    // a paragraph the op doesn't replace, into one that isn't there
+    const other = { ...typed, pid: 2, at: 0 } as DocxOp
+    expect(t.transform(other, bad({ moved: [[2, 0, 1, 999, 0]] }))).toBe(other)
+  }, 30_000)
+
+  test('cells said to be merged that are not: ignored, by every copy', async () => {
+    const cell = (...blocks: Paragraph[]) => ({ blocks, colSpan: 1, rowSpan: 1, borders: {}, pad: [0, 0, 0, 0] })
+    const p = (pid: number) => ({ t: 'p', pid, ps: {}, runs: [{ t: 'text', text: `p${pid}`, s: {} }] }) as unknown as Paragraph
+    const op = (o: object) => ({ t: 'blocks', before: [{ tid: 9 }], prev: null, next: [{ t: 'tbl', tid: 9, cols: [50, 50], rows: [{ cells: [cell(p(5)), cell(p(6))] }] }], cells: true, gone: [7, 8], ...o }) as unknown as Extract<DocxOp, { t: 'blocks' }>
+    const into = (x: unknown, o = {}) => [...toldBy(op({ into: x, ...o })).into]
+    expect(into([[7, 5], [8, 6]])).toEqual([[7, 5], [8, 6]])
+    // not a pair of ids, itself, twice, in a circle, from or to one that isn't there, one that stays
+    expect(into([null, 5, {}, [7], [7, 5, 6], ['7', 5], [7, null], [7.5, 5], [5, 5], [7, 7], [7, 8], [8, 7], [3, 5], [7, 3], [5, 6], [8, 5], [8, 6]])).toEqual([[8, 5]])
+    for (const x of [null, 5, 'ab', { length: 3 }]) expect(into(x, { gone: x, set: x, moved: x })).toEqual([])
+    const t = new DocxCollab(null as unknown as DocumentClient)
+    for (const x of [[null], [[5, 5]], [[7]]]) for (const prior of [{ t: 'text', pid: 7, at: 0, del: 0, ins: [] }, { t: 'paras', before: [7], next: [p(7)], base: ['p7'] }] as unknown as DocxOp[]) {
+      expect(t.transform(op({ into: x }), prior)).toMatchObject({ gone: [7, 8] })
+      expect(t.transform(prior, op({ into: x }))).not.toHaveProperty('into')
+    }
+
+    const hub = new CollabHub()
+    const src = await bareDocx(BODY)
+    const [a, b] = [await join(hub, 'Ann', src), await join(hub, 'Bob', src)]
+    await settle([a, b])
+    const eve = hub.connect(() => {})
+    eve.receive({ t: 'hello', room: 'd', user: { name: 'Eve' }, rev: OPS_REV })
+    const tbl = a.st.blocks[1] as Extract<Block, { t: 'tbl' }>
+    const [one, two] = tbl.rows[0].cells.map((c) => (c.blocks[0] as Paragraph).pid!)
+    const say = async (id: string, o: object) => {
+      eve.receive(decode(encode({ t: 'ops', id, base: hub.rooms.get('d')!.seq, ops: [{ t: 'blocks', before: [{ tid: tbl.tid, item: tbl.item }], prev: null, next: [tbl], cells: true, ...o }] })))
+      await sleep(20)
+      await settle([a, b])
+    }
+    await say('1', { into: Array(12).fill([one, one]) })
+    await say('2', { into: [null, [one, two], [two, one], [one, 1e6]], gone: [one, two], moved: [[one, 0, 1, 999, 0]] })
+    await same([a, b], hub, src, 'One [a|b;c|d] Two End')
+    for (const c of [a, b]) {
+      c.collab.close()
+      c.client.destroy()
     }
   }, 30_000)
 })

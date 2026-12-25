@@ -1,5 +1,5 @@
 /** What the cells of a table hold when the table is changed, undone or redone, while others edit the paragraphs in them. */
-import type { Block, Table, TableCell } from '../../core/docx/types'
+import type { Block, Paragraph, Table, TableCell } from '../../core/docx/types'
 import { blankPara, gridOf } from './tables'
 
 const cellsOf = (t: Table) => t.rows.flatMap((r) => r.cells)
@@ -32,9 +32,9 @@ export function mergedInto(was: Table, now: Table): [number, number][] {
  * so the paragraphs of the cells stay as they are now, wherever their cell is, with those put after them since (Enter,
  * lines pasted). `had`: the paragraphs the change found or put in the cells: another one is new since, and one of them
  * that is gone from a cell the others are still in was joined to them. `set`: those the change wrote itself. `into`: see
- * `mergedInto`.
+ * `mergedInto`: a cell that isn't empty any more, typed in or with a paragraph put in it, isn't left out.
  */
-export function keepCells(next: Table, cur: Table, had: Set<number>, set: Set<number> = new Set(), into: [number, number][] = []): Table {
+export function keepCells(next: Table, cur: Table, had: Set<number>, set: Set<number> = new Set(), into: Iterable<[number, number]> = []): Table {
   const now = new Map<number, Block[]>()
   for (const cell of cellsOf(cur)) {
     let group: Block[] = []
@@ -51,7 +51,8 @@ export function keepCells(next: Table, cur: Table, had: Set<number>, set: Set<nu
   }
   for (const [pid, to] of into) {
     const group = now.get(pid)
-    if (group && !group.every(blankPara)) now.get(to)?.push(...group)
+    const host = now.get(to)
+    if (group && host && group !== host && group.some((b) => !blankPara(b) || (b as Paragraph).pid !== pid)) for (const b of group) host.push(b)
   }
   const cellNow = (cell: TableCell): TableCell => {
     // (a cell that is new, or that someone else took away: as the change has it)

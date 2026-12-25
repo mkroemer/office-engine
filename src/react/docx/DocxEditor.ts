@@ -267,7 +267,7 @@ export interface Moved {
 
 /**
  * a model change: contiguous paragraphs replaced (`over`: more of them than their texts tell, see `replacedAlike`;
- * `head`: how many characters stand before what it put, see `ReplaceOpts.keep`), or top-level blocks replaced (`moved`:
+ * `head`: typed or pasted, after that many characters, see `ReplaceOpts.keep`), or top-level blocks replaced (`moved`:
  * with text that went from one paragraph to another)
  */
 export type DocxCommit = { kind: 'paras'; before: Paragraph[]; next: Paragraph[]; over?: boolean; head?: number } | { kind: 'blocks'; bi: number; before: Block[]; next: Block[]; moved?: Moved }
