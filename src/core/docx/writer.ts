@@ -15,7 +15,7 @@ import type { Theme } from '../theme'
 import { DOCX_UNDERSTOOD, kid, parseXml, type XEl } from '../xml'
 import { Numbering } from './numbering'
 import { docxCommentFiles, fixCommentMarks, markEnd, markStart, numbering as commentNumbering, refsIn, writeDocxComments, type DocxCommentFile } from './comments'
-import { fileTable, PAGE_FIELD, paraSpec, placeOfTable, tableId, tableOf, TRACK_SLOT } from './spec'
+import { fileTable, isBlockId, PAGE_FIELD, paraSpec, placeOfTable, tableId, tableOf, TRACK_SLOT } from './spec'
 import { markerLook, type DocxDocument, type GenRun } from './parser'
 import { fontName, HIGHLIGHT, readPPr, readRPr } from './styles'
 import type {
@@ -1349,10 +1349,19 @@ function detach(doc: DocxDocument, pid: number) {
   if (i >= 0) g.splice(i, 1)
 }
 
+/**
+ * Throws for ids of paragraphs, and of the table new to the file they are in, that would be taken for something else: a
+ * table of the file (`fileTable`), or the table for a paragraph in itself.
+ */
+function checkIds(pids: number[], tid?: number) {
+  if (pids.some((pid) => !isBlockId(pid) || pid === tid) || (tid !== undefined && !isBlockId(tid))) throw new Error('Not the id of a paragraph or a new table')
+}
+
 export async function applyEdit(doc: DocxDocument, op: EditOp): Promise<EditResult> {
   if (!doc.ready) throw new Error('Document is still loading')
   const anchor = doc.info.get(op.anchor)
   if (!anchor) throw new Error(`Unknown paragraph ${op.anchor}`)
+  checkIds(op.list.map((x) => x.pid))
   doc.markEdited()
   // list numbering only needs recomputing when list paragraphs or paragraph properties are involved
   const involved = [op.anchor, ...op.list.map((x) => x.pid), ...(op.remove ?? [])]
@@ -1744,6 +1753,7 @@ async function genTable(doc: DocxDocument, spec: TableSpec, paras: { spec: ParaS
  */
 export async function applyTable(doc: DocxDocument, op: TableOp): Promise<EditResult> {
   if (!doc.ready) throw new Error('Document is still loading')
+  checkIds(op.spec?.rows.flatMap((r) => r.cells.flatMap((c) => c.paras.map((p) => p.pid))) ?? [], op.item === undefined && op.spec ? op.tid : undefined)
   doc.markEdited()
   const paras: { spec: ParaSpec; xml: string; map: GenRun[]; file: boolean }[] = []
   const xml = op.spec ? await genTable(doc, op.spec, paras) : ''

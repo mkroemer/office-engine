@@ -95,6 +95,9 @@ export function tableSpec(t: Table): TableSpec {
   }
 }
 
+/** whether `x` can be the id of a paragraph, or of a table new to the file */
+export const isBlockId = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) > 0
+
 /**
  * What names a table of the file (`Table.item`) where blocks are named by id (see `BlockPlace`): below the ids of
  * paragraphs and new tables.

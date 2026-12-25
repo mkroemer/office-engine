@@ -7,6 +7,7 @@ import { DocumentClient } from '../src/core/worker/client'
 import { ZipArchive } from '../src/core/zip'
 import { compact, startCollab, type Collab } from '../src/collab'
 import { registerHost } from '../src/collab/hosts'
+import type { DocxOp } from '../src/collab/docx'
 import { CollabHub } from '../src/collab/hub'
 import { MemoryTransport } from '../src/collab/transport'
 import { DocxEditor, type DocState } from '../src/react/docx/DocxEditor'
@@ -474,6 +475,60 @@ describe('the order of a shared document', () => {
     expect(a.st.blocks.every(Boolean)).toBe(true)
     expect(await same(a, b)).toEqual(['Ohree', '[t]'])
     expect((a.st.blocks[1] as Table).tid).toBeDefined()
+  })
+
+  /** the first paragraph of `x`, split by a client that gives the new one what it likes for an id */
+  const split = (x: Open, id: unknown): DocxOp => {
+    const p = x.st.blocks[0] as Paragraph
+    return { t: 'paras', before: [p.pid!], next: [p, { ...p, pid: id as number, from: p.pid, orig: [], edited: true }] }
+  }
+
+  test('an op with ids no client gives is refused by every copy, and by one that starts from it', async () => {
+    const src = await bareDocx(para('One') + table([['t']]) + para('Two'))
+    const hub = new CollabHub({ retain: 0 })
+    const [a, b] = [await join(hub, src, 'a'), await join(hub, src, 'b')]
+    await idle(a, b)
+    const one = a.st.blocks[0] as Paragraph
+    const t = a.st.blocks[1] as Table
+    const cell = t.rows[0].cells[0]
+    const holding = (blocks: Block[]): Table => ({ ...t, item: undefined, tid: 5_000, rows: [{ ...t.rows[0], cells: [{ ...cell, blocks }] }] })
+    const odd = { ...one, pid: -1, from: one.pid, orig: [], edited: true }
+    const put = (block: Block): DocxOp => ({ t: 'blocks', before: [], prev: { p: one.pid! }, next: [block] })
+    const ops: DocxOp[] = [
+      ...[-1, -2, 0, 1.5, NaN, '7', undefined].map((id) => split(a, id)),
+      ...[{ ...t, tid: -2, item: undefined }, { ...t, tid: undefined, item: undefined }, { ...t, tid: 5_000, item: -2 }, { ...t, tid: 5_000, item: 1.5 }, holding([odd]), holding([holding([odd])])].map(put),
+    ]
+    const errors: unknown[] = []
+    const said = console.error
+    console.error = (...x: unknown[]) => void errors.push(x)
+    try {
+      // (a client that sends them: its own copy would refuse them as well)
+      for (const op of ops) a.collab.session.push(op, null)
+      expect(await same(a, b)).toEqual(['One', '[t]', 'Two'])
+      expect(errors.length).toBeGreaterThanOrEqual(ops.length)
+      // (and the room goes on: what is made of it for those who join later holds no more than the room did)
+      const seq = a.collab.session.rev
+      expect(hub.snapshot('r', { seq, ctx: a.collab.session.context(), init: ops.slice(0, 2) })).toBe(true)
+      const seen = errors.length
+      opEnter(b.ed, at(0, 1))
+      expect(await same(a, b, await join(hub, src, 'c', () => 0, seq))).toEqual(['O', 'ne', '[t]', 'Two'])
+      expect(errors.length).toBeGreaterThan(seen)
+    } finally {
+      console.error = said
+    }
+  })
+
+  test('the worker takes no such id either, and its order ends whatever the ids are', async () => {
+    const x = await editor(await bareDocx(para('One') + table([['t']]) + para('Two')))
+    const spec = (pid: number) => ({ pid, from: 1, orig: [], parts: [[{ text: 'x' }]] })
+    const grid = (pid: number) => ({ tid: 9, cols: [100], rows: [{ cells: [{ colSpan: 1, rowSpan: 1, paras: [spec(pid)] }] }] })
+    await expect(x.client.call('docx.edit', { anchor: 1, list: [spec(1), spec(-2)] })).rejects.toThrow()
+    await expect(x.client.call('docx.table', { tid: -2, anchor: 1, spec: grid(8) })).rejects.toThrow()
+    await expect(x.client.call('docx.table', { tid: 9, anchor: 1, spec: grid(-1) })).rejects.toThrow()
+    await expect(x.client.call('docx.table', { tid: 9, anchor: 1, spec: grid(9) })).rejects.toThrow()
+    expect(await check(x)).toEqual(['One', '[t]', 'Two'])
+    x.doc.groups.set('0:0', [1, -1, -2, -3])
+    expect(x.doc.order().length).toBeLessThan(20)
   })
 
   test('random edits of two at once: both save the same file, in the order they show', async () => {
