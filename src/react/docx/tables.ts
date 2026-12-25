@@ -166,10 +166,14 @@ export const linesOf = (ps: Block[]) => ps.map((p) => (p.t === 'p' ? runsText(p.
  * `held` elsewhere in the document, those the text comes from stay as well: it may be there twice, but it is not lost.
  * (One held that the step had taken away is there because another edit kept it, with its text.)
  *
+ * What the text of a paragraph reads like does not say whose it is. `others` knows of the other editors' edits since the
+ * step: whether one `gave` a paragraph back with this very text (it is there already), whether one `wrote` its text anew
+ * (a deletion made at the same time joined others to it: what of it is the step's can't be told). It stays as it is then.
+ *
  * A paragraph of the step's own goes. What others put in it since stays: in the paragraph the step had split it off, else
  * in what is left of it.
  */
-export function putBack(list: Block[], put: Block[], now: Block[], same: (was: Block, now: Block) => boolean, held: Block[] = []): Block[] {
+export function putBack(list: Block[], put: Block[], now: Block[], same: (was: Block, now: Block) => boolean, held: Block[] = [], others?: { gave(pid: number, text: string): boolean; wrote(pid: number): boolean }): Block[] {
   const byPid = (blocks: Block[]) => {
     const out = new Map<number, Paragraph[]>()
     for (const b of blocks) if (b.t === 'p' && b.pid !== undefined) out.set(b.pid, [...(out.get(b.pid) ?? []), b])
@@ -180,8 +184,9 @@ export function putBack(list: Block[], put: Block[], now: Block[], same: (was: B
   const gets = (pid: number, to: Paragraph[]) => !!textDiff(text(was.get(pid)), text(to))?.ins
   const out = new Map<number, Paragraph[]>()
   let short = [...away].some(([pid, parts]) => was.has(pid) && gets(pid, parts))
+  const wrote = (pid: number, parts: Paragraph[]) => !!text(was.get(pid)) && text(was.get(pid)) !== text(parts) && !!others?.wrote(pid)
   // the paragraphs that go and have been given text since
-  const left = new Map([...cur].filter(([pid, parts]) => !had.has(pid) && was.has(pid) && !!textDiff(text(was.get(pid)), text(parts))?.ins))
+  const left = new Map([...cur].filter(([pid, parts]) => !had.has(pid) && was.has(pid) && !!text(parts) && (wrote(pid, parts) || !!textDiff(text(was.get(pid)), text(parts))?.ins)))
   for (const [pid, parts] of cur) {
     const [w, to] = [was.get(pid), had.get(pid)]
     if (!to) continue
@@ -191,8 +196,8 @@ export function putBack(list: Block[], put: Block[], now: Block[], same: (was: B
       left.clear()
       continue
     }
-    const wrote = w && (w.length !== to.length || w.some((p, i) => p !== to[i]))
-    const back = !wrote ? parts : w.length === parts.length && w.every((p, i) => same(p, parts[i])) ? to : withChange(parts, w, to)
+    const changed = w && (w.length !== to.length || w.some((p, i) => p !== to[i])) && !others?.gave(pid, text(to))
+    const back = !changed ? parts : w.length === parts.length && w.every((p, i) => same(p, parts[i])) ? to : wrote(pid, parts) ? undefined : withChange(parts, w, to)
     out.set(pid, back ?? parts)
     if (!back && gets(pid, to)) short = true
   }
@@ -206,7 +211,7 @@ export function putBack(list: Block[], put: Block[], now: Block[], same: (was: B
   })
   for (const [pid, parts] of left) {
     const w = was.get(pid)!
-    const r = text(w) && parts.length + w.length === 2 ? rebaseRuns(parts[0].runs as RRun[], w[0].runs as RRun[], []) : null
+    const r = text(w) && !wrote(pid, parts) && parts.length + w.length === 2 ? rebaseRuns(parts[0].runs as RRun[], w[0].runs as RRun[], []) : null
     if (r && !r.runs.length) continue
     // after the block it follows now
     let at = 0

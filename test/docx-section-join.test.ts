@@ -748,6 +748,50 @@ describe('section breaks of joined paragraphs, several editors', () => {
     r.close()
   })
 
+  test('a redo leaves the text another has joined to a paragraph that the undo brought back', async () => {
+    const r = await room(await bareDocx(para('Alpha') + T + para('Subtotal') + para('total') + end))
+    const [a, b] = r.all
+    opDelete(a.ed, at(0, 5, 2, 8))
+    await r.quiet()
+    a.ed.undo()
+    await r.quiet()
+    opDelete(b.ed, at(2, 0, 3, 0))
+    await r.alike('Alpha [t] total End')
+    a.ed.redo()
+    await r.alike('Alpha total End')
+    r.close()
+  })
+
+  // (`Atal`, what A's step left of Alpha, reads like `Alptotal` with something typed in it: it is all B's)
+  test('an undo does not take letters out of a paragraph that a deletion made at the same time has joined others to', async () => {
+    const r = await room(await bareDocx(para('Alpha') + T + para('Subtotal') + para('total') + para('Al') + end))
+    const [a, b] = r.all
+    opDelete(a.ed, at(0, 1, 2, 5))
+    opDelete(b.ed, at(0, 3, 3, 0))
+    await r.alike('Alptotal Al End')
+    a.ed.undo()
+    await r.alike('Alptotal [t] Subtotal Al End')
+    a.ed.redo()
+    await r.alike('Alptotal Al End')
+    r.close()
+  })
+
+  test('both delete one paragraph and both take it back: its text is there once', async () => {
+    for (const first of [0, 1]) {
+      const r = await room(await bareDocx(para('One') + para('Alpha') + T + para('Two') + end))
+      const [a, b] = r.all
+      const steps = [() => opDelete(a.ed, at(1, 0, 3, 3)), () => opDelete(b.ed, at(0, 3, 1, 5))]
+      steps[first]()
+      steps[1 - first]()
+      await r.alike('One End')
+      b.ed.undo()
+      await r.alike('One Alpha End')
+      a.ed.undo()
+      await r.alike('One Alpha [t] Two End')
+      r.close()
+    }
+  })
+
   test('the undo of typing before a page break does not bring back what another deleted after it', async () => {
     const r = await room(await bareDocx(cut('One', 'Oo', A) + para('Two') + para('End'), HEADERS))
     const [a, b] = r.all

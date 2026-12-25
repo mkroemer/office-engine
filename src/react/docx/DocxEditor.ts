@@ -985,7 +985,14 @@ export class DocxEditor implements RichHost<Paragraph> {
     const back = notElsewhere(this.st.blocks, bi, count, list)
     const kept = new Set(back)
     const held = list.filter((b) => !kept.has(b))
-    return putBack(back, from, this.st.blocks.slice(bi, bi + count), (was, now) => this.sameNow(was, now), held)
+    const others = {
+      gave: (pid: number, text: string) => {
+        const b = this.back.get(pid)
+        return !!b && b.t > since && b.text === text
+      },
+      wrote: (pid: number) => (this.wroteAt.get(pid) ?? 0) > since,
+    }
+    return putBack(back, from, this.st.blocks.slice(bi, bi + count), (was, now) => this.sameNow(was, now), held, others)
   }
 
   /**
@@ -1046,11 +1053,16 @@ export class DocxEditor implements RichHost<Paragraph> {
 
   /** paragraph → the text a collaborator's change of blocks last gave it, and when */
   private stepText = new Map<number, { t: number; text: string }>()
+  /** paragraph → when a collaborator's change of blocks or a join of theirs last made its text */
+  private wroteAt = new Map<number, number>()
 
   /** a collaborator's change of blocks (a deletion over a section break, the undo of one) wrote these paragraphs (collaboration hook) */
   remoteStep(paras: Paragraph[]) {
     const t = ++this.tick
-    for (const pid of new Set(paras.map((p) => p.pid!))) this.stepText.set(pid, { t, text: linesOf(paras.filter((p) => p.pid === pid)) })
+    for (const pid of new Set(paras.map((p) => p.pid!))) {
+      this.stepText.set(pid, { t, text: linesOf(paras.filter((p) => p.pid === pid)) })
+      this.wroteAt.set(pid, t)
+    }
   }
 
   /**
@@ -1081,9 +1093,10 @@ export class DocxEditor implements RichHost<Paragraph> {
   private joinedTo = new Map<number, { t: number; prior: number; pid: number; text: string }>()
   /**
    * paragraph an edit took away and a collaborator's brought back → when; `lost`: the times it did not come back with all
-   * the text it held (the author had not seen it, or brought back an older one), with that text and which of it did
+   * the text it held (the author had not seen it, or brought back an older one), with that text and which of it did;
+   * `text`: what it came back with
    */
-  private back = new Map<number, { t: number; lost: Lost[] }>()
+  private back = new Map<number, { t: number; lost: Lost[]; text: string }>()
   /** paragraph a collaborator's edit took away → when, and the text it held */
   private went = new Map<number, { t: number; text: string }>()
 
@@ -1094,6 +1107,7 @@ export class DocxEditor implements RichHost<Paragraph> {
   remoteEdit(pids: Iterable<number>, join?: { gone: number[]; pid: number; text: string }) {
     const t = (this.remoteLast = ++this.tick)
     const known = join?.gone.length ? this.inHistory(join.gone) : []
+    if (join?.gone.length) this.wroteAt.set(join.pid, t)
     // (set anew, each map has its oldest first: see `forget`)
     for (const gone of known) {
       this.joinedTo.delete(gone)
@@ -1128,7 +1142,7 @@ export class DocxEditor implements RichHost<Paragraph> {
     const lost = this.back.get(pid)?.lost ?? []
     this.went.delete(pid)
     this.back.delete(pid)
-    this.back.set(pid, { t, lost: had?.had.every(Boolean) ? lost : [...lost, { t, ...had }] })
+    this.back.set(pid, { t, lost: had?.had.every(Boolean) ? lost : [...lost, { t, ...had }], text: now })
   }
 
   /** whether paragraph `pid` came back since `t` without all the text it held */
