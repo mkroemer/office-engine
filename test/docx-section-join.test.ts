@@ -475,7 +475,7 @@ describe('section breaks of joined paragraphs, several editors', () => {
     ['splits the paragraph left empty', three, at(2, 1), [type(2, 0, 'xy'), (x: E) => opEnter(x.ed, at(2, 1))], 'One §10000 xTwo y §11000 Three', 'Owo §10000 x y §11000 Three'],
     // (the two halves of what was joined are two paragraphs now: nothing goes back)
     ['splits the joined paragraph', three, at(2, 1), [(x: E) => opEnter(x.ed, at(0, 2))], 'Ow o §10000  §11000 Three', 'Ow o §10000  §11000 Three'],
-    ['deletes from the joined paragraph over the one left empty', three, at(2, 1), [(x: E) => opDelete(x.ed, at(0, 2, 4, 1))], 'Owhree §10000 Two §11000', undefined],
+    ['deletes from the joined paragraph over the one left empty', three, at(2, 1), [(x: E) => opDelete(x.ed, at(0, 2, 4, 1))], 'Onehree §10000 Two §11000', undefined],
     ['types in the first of several left empty', four, at(6, 1), [type(2, 0, 'x')], 'One §10000 xTwo §11000 Three §12000 Four', 'Oour §10000 x §11000  §12000'],
     // (what Three held cannot come back in its place: the joined paragraph keeps its part of it)
     ['splits the first of several left empty', four, at(4, 1), [type(2, 0, 'xy'), (x: E) => opEnter(x.ed, at(2, 1))], 'Ohree §10000 xTwo y §11000  §12000 Four', 'Ohree §10000 x y §11000  §12000 Four'],
@@ -759,6 +759,74 @@ describe('section breaks of joined paragraphs, several editors', () => {
     await r.alike('Alpha [t] total End')
     a.ed.redo()
     await r.alike('Alpha total End')
+    r.close()
+  })
+
+  // A deletes over the table and takes it back, B then joins paragraphs, A does it again: what B put to a paragraph
+  // stays, what is left of A's own text goes
+  for (const [name, doc, mine, theirs, joined, redone, undone] of [
+    ['which adds nothing', para('XYZ'), at(0, 5, 2, 8), [(x: E) => opDelete(x.ed, at(2, 7, 3, 3))], 'Alpha [t] Subtota End', 'Alpha End', 'Alpha [t] Subtota End'],
+    ['of all the text of both', para('XYZ'), at(0, 5, 2, 3), [(x: E) => opDelete(x.ed, at(2, 8, 3, 0))], 'Alpha [t] SubtotalXYZ End', 'Alphatotal XYZ End', 'Alpha [t] SubtotalXYZ End'],
+    ['over another table', T + para('XYZ'), at(0, 5, 2, 3), [(x: E) => opDelete(x.ed, at(2, 8, 4, 0))], 'Alpha [t] SubtotalXYZ End', 'Alphatotal XYZ End', 'Alpha [t] SubtotalXYZ End'],
+    ['with typing before and after it', para('XYZ'), at(0, 5, 2, 8), [type(2, 3, 'q'), (x: E) => opDelete(x.ed, at(2, 9, 3, 1)), type(2, 1, 'w')], 'Alpha [t] SwubqtotalYZ End', 'Alpha wqYZ End', 'Alpha [t] SwubqtotalYZ End'],
+    ['that is taken back, and typing', para('XYZ'), at(0, 5, 2, 8), [(x: E) => opDelete(x.ed, at(2, 7, 3, 3)), (x: E) => x.ed.undo(), type(2, 3, 'q')], 'Alpha [t] Subqtotal XYZ End', 'Alpha q XYZ End', 'Alpha [t] Subqtotal XYZ End'],
+    ['of a paragraph split before', para('XYZ'), at(0, 5, 2, 8), [(x: E) => opEnter(x.ed, at(2, 3)), (x: E) => opDelete(x.ed, at(2, 3, 3, 0)), type(2, 8, 'q')], 'Alpha [t] Subtotalq XYZ End', 'Alpha q XYZ End', 'Alpha [t] Subtotalq XYZ End'],
+  ] as const)
+    test(`a deletion made again after another's join ${name}`, async () => {
+      const r = await room(await bareDocx(para('Alpha') + T + para('Subtotal') + doc + end))
+      const [a, b] = r.all
+      opDelete(a.ed, mine)
+      await r.quiet()
+      a.ed.undo()
+      await r.quiet()
+      for (const step of theirs) {
+        step(b)
+        await r.quiet()
+      }
+      await r.alike(joined)
+      for (let i = 0; i < 2; i++) {
+        a.ed.redo()
+        await r.alike(redone)
+        a.ed.undo()
+        await r.alike(undone)
+      }
+      r.close()
+    })
+
+  test('an undo leaves what another joined to the paragraph, and takes its own text out of it', async () => {
+    const r = await room(await bareDocx(para('Alpha') + T + para('Subtotal') + para('XYZ') + end))
+    const [a, b] = r.all
+    opDelete(a.ed, at(0, 5, 2, 3))
+    await r.quiet()
+    opDelete(b.ed, at(0, 7, 1, 1))
+    await r.alike('AlphatoYZ End')
+    for (let i = 0; i < 2; i++) {
+      a.ed.undo()
+      await r.alike('AlphaYZ [t] Subtotal End')
+      a.ed.redo()
+      await r.alike('AlphatoYZ End')
+    }
+    r.close()
+  })
+
+  // (Alpha empty, and the text of the paragraph the deletion would join to it gone with that)
+  test('a deletion made again does not bring text back that another has deleted since', async () => {
+    const r = await room(await bareDocx(para('Alpha') + T + para('Subtotal') + para('XYZ') + end))
+    const [a, b] = r.all
+    opDelete(a.ed, at(0, 0, 3, 3))
+    await r.quiet()
+    a.ed.undo()
+    await r.quiet()
+    opDelete(b.ed, at(0, 0, 2, 3))
+    await r.quiet()
+    b.ed.undo()
+    await r.alike('Alpha [t] Subtotal XYZ End')
+    a.ed.redo()
+    await r.alike(' End')
+    b.ed.redo()
+    await r.alike(' End')
+    a.ed.undo()
+    await r.alike('Alpha [t] Subtotal XYZ End')
     r.close()
   })
 

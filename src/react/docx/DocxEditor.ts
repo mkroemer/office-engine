@@ -12,7 +12,7 @@ import type { DocumentClient } from '../../core/worker/client'
 import { opDelete, opInsert, opInsertRuns, ordered, RichInput, type ReplaceOpts, type RichHost } from '../edit/input'
 import { htmlToParas, type PastedCell, type PastedPara } from '../../core/html'
 import { docxBodyHtml, docxToText } from '../file/text'
-import { cellsIn, deleteCol, deleteRow, distributeCols, gridOf, insertCol, insertRow, linesOf, mergeCells, newTable, notElsewhere, patchCells, putBack, rectOf, sameBlock, setBorders, tableFromRows, unmergeCell, type BorderPreset, type CellRect } from './tables'
+import { cellsIn, deleteCol, deleteRow, distributeCols, gridOf, idsOf, insertCol, insertRow, linesOf, mergeCells, newTable, notElsewhere, patchCells, putBack, rectOf, sameBlock, setBorders, tableFromRows, unmergeCell, type BorderPreset, type CellRect } from './tables'
 import { changeSpans, hasChanges, resolveRuns, trackEdit } from './track'
 import type { Lines } from './paginate'
 import { collapsed, deleteRange, formatRange, linkSpan, markRange, normalize, placeAfter, plen, rebaseRuns, replacedAlike, rlen, runAt, runsText, shiftPa, splitRuns, stillIn, textDiff, type Pos, type RRun, type Sel } from '../edit/rich'
@@ -222,6 +222,17 @@ function moveSel(sel: Sel, from: string, to: string): Sel {
 export interface Known {
   text: string
   had: boolean[]
+}
+
+/**
+ * A paragraph's text `was` became `text` when others were joined to it, or split off (`others`). `own`, for a join: how
+ * many characters at its start are certainly what it kept, those after them came from elsewhere. Null: not known
+ */
+export interface Rewrite {
+  was: string
+  text: string
+  others: number[]
+  own?: number | null
 }
 
 /** when a paragraph came back without all of its text (which: when that is known) */
@@ -990,7 +1001,7 @@ export class DocxEditor implements RichHost<Paragraph> {
         const b = this.back.get(pid)
         return !!b && b.t > since && b.text === text
       },
-      wrote: (pid: number) => (this.wroteAt.get(pid) ?? 0) > since,
+      origin: (pid: number, put: string, now: string) => this.originOf(pid, put, now, since),
     }
     return putBack(back, from, this.st.blocks.slice(bi, bi + count), (was, now) => this.sameNow(was, now), held, others)
   }
@@ -1008,7 +1019,7 @@ export class DocxEditor implements RichHost<Paragraph> {
     if (e.idle) return e.idle
     const other = side === 'before' ? 'after' : 'before'
     const { [side]: all, [other]: left, bi, held } = e.blocks!
-    const from = held ? left.filter((b) => !this.stillHeld(b, held, left)) : left
+    const from = held?.length ? this.notHeld(left, held) : left
     const at = this.placeOf(from, bi)
     if (!at) return undefined
     const now = this.st.blocks.slice(at.bi, at.bi + at.n)
@@ -1017,20 +1028,22 @@ export class DocxEditor implements RichHost<Paragraph> {
     const back = this.keepCurrent(list, from, at.bi, at.n, e.at)
     if (back.length === now.length && back.every((b, i) => b === now[i])) return { ...e, idle: e }
     const holds = (blocks: Block[]) => {
-      const pids = new Set(blocks.map((b) => (b.t === 'p' ? b.pid : undefined)))
-      const rest = blocks.filter((b) => b.t !== 'p')
-      return (b: Block) => (b.t === 'p' ? b.pid !== undefined && pids.has(b.pid) : rest.some((x) => sameBlock(x, b)))
+      const ids = new Set(blocks.flatMap(idsOf))
+      return (b: Block) => idsOf(b).some((id) => ids.has(id))
     }
     const outside = holds([...this.st.blocks.slice(0, at.bi), ...this.st.blocks.slice(at.bi + at.n)])
     // (those the document holds elsewhere stay in the entry, after the block they follow in it)
     const withHeld = (put: Block[], all: Block[]) => {
-      const out = [...put]
       const there = holds(put)
-      all.forEach((b, i) => {
-        if (there(b) || !outside(b)) return
-        out.splice(i ? out.map((x) => sameBlock(x, all[i - 1])).lastIndexOf(true) + 1 : 0, 0, b)
-      })
-      return out
+      const last = new Map(put.flatMap((b, i) => idsOf(b).map((id) => [id, i] as const)))
+      const after = new Map<number, Block[]>()
+      let at = -1
+      for (const b of all) {
+        if (there(b)) at = Math.max(...idsOf(b).map((id) => last.get(id) ?? -1))
+        else if (outside(b)) after.get(at)?.push(b) ?? after.set(at, [b])
+        else at = -1
+      }
+      return [...(after.get(-1) ?? []), ...put.flatMap((b, i) => [b, ...(after.get(i) ?? [])])]
     }
     const ours = holds(from)
     const theirs = holds(list.filter((b) => !ours(b) && outside(b)))
@@ -1041,27 +1054,85 @@ export class DocxEditor implements RichHost<Paragraph> {
     return { ...e, blocks, at: ++this.tick }
   }
 
-  /** whether another editor's edit still holds block `b` of `list`, an entry's: it stood as in `held` (see `applyBlocks`) */
-  private stillHeld(b: Block, held: Block[], list: Block[]): boolean {
-    const of = (l: Block[]) => l.filter((x) => sameBlock(x, b))
-    const was = of(held)
-    if (!was.length) return false
-    const now = of(this.st.blocks)
-    const same = (l: Block[]) => l.length === now.length && l.every((x, i) => x.t !== 'p' || sameContent(x, now[i] as Paragraph))
-    return same(was) || !same(of(list))
+  /** the blocks of `list`, an entry's, that no other editor's edit still holds: one does while it stands as in `held` (see `applyBlocks`) */
+  private notHeld(list: Block[], held: Block[]): Block[] {
+    const by = (l: Block[]) => {
+      const out = new Map<string, Block[]>()
+      for (const b of l) for (const id of idsOf(b)) out.get(id)?.push(b) ?? out.set(id, [b])
+      return (b: Block) => out.get(idsOf(b).find((id) => out.has(id))!) ?? []
+    }
+    const [was, now, own] = [held, this.st.blocks, list].map(by)
+    return list.filter((b) => {
+      if (!was(b).length) return true
+      const cur = now(b)
+      const same = (l: Block[]) => l.length === cur.length && l.every((x, i) => x.t !== 'p' || sameContent(x, cur[i] as Paragraph))
+      return !same(was(b)) && same(own(b))
+    })
   }
 
   /** paragraph → the text a collaborator's change of blocks last gave it, and when */
   private stepText = new Map<number, { t: number; text: string }>()
-  /** paragraph → when a collaborator's change of blocks or a join of theirs last made its text */
-  private wroteAt = new Map<number, number>()
+  /** paragraph → what collaborators' joins, splits and changes of blocks made of it, and when the last did */
+  private rewrites = new Map<number, { t: number; list: (Rewrite & { t: number })[] }>()
+
+  /** a collaborator's join, split or change of blocks wrote paragraph `pid` (collaboration hook) */
+  rewrote(pid: number, by: Rewrite) {
+    if (!this.inHistory([pid]).size) return
+    const list = this.rewrites.get(pid)?.list ?? []
+    const t = ++this.tick
+    list.push({ ...by, t })
+    this.rewrites.delete(pid)
+    this.rewrites.set(pid, { t, list })
+  }
+
+  /** an edit of this copy's was made again after a collaborator's of the same paragraphs (collaboration hook): see `originOf` */
+  mixed(pids: Iterable<number>) {
+    for (const pid of new Set(pids)) this.rewrites.get(pid)?.list.push({ was: '', text: '', others: [], own: null, t: ++this.tick })
+  }
+
+  /**
+   * where each character of a paragraph's text `now` was in `put`, the text a step gave it at `since`: -1 for one that a
+   * collaborator put in. Null: it can't be told; undefined: they only typed in it
+   */
+  private originOf(pid: number, put: string, now: string, since: number): number[] | null | undefined {
+    const list = this.rewrites.get(pid)?.list.filter((x) => x.t > since)
+    if (!list?.length) return undefined
+    let text = put
+    let from = Array.from(put, (_, i) => i)
+    const theirs = (n: number) => Array<number>(n).fill(-1)
+    const flow = (to: string) => {
+      const d = textDiff(text, to)
+      if (d) from = [...from.slice(0, d.at), ...theirs(d.ins), ...from.slice(d.at + d.del)]
+      text = to
+    }
+    // the text before each of them: a join taken back, or a split joined again, has it back
+    const before: { text: string; from: number[]; others: number[] }[] = []
+    for (const x of list) {
+      flow(x.was)
+      const i = before.map((b) => x.others.length > 0 && x.others.every((o) => b.others.includes(o)) && (x.own === undefined || !textDiff(b.text, x.text)?.del)).lastIndexOf(true)
+      if (i >= 0) {
+        ;({ text, from } = before[i])
+        before.length = i
+      } else {
+        before.push({ text, from, others: x.others })
+        if (x.own === null) return null
+        if (x.own !== undefined) {
+          from = [...from.slice(0, x.own), ...theirs(x.text.length - x.own)]
+          text = x.text
+        }
+      }
+      flow(x.text)
+    }
+    flow(now)
+    return from
+  }
 
   /** a collaborator's change of blocks (a deletion over a section break, the undo of one) wrote these paragraphs (collaboration hook) */
   remoteStep(paras: Paragraph[]) {
     const t = ++this.tick
     for (const pid of new Set(paras.map((p) => p.pid!))) {
+      this.stepText.delete(pid)
       this.stepText.set(pid, { t, text: linesOf(paras.filter((p) => p.pid === pid)) })
-      this.wroteAt.set(pid, t)
     }
   }
 
@@ -1107,7 +1178,6 @@ export class DocxEditor implements RichHost<Paragraph> {
   remoteEdit(pids: Iterable<number>, join?: { gone: number[]; pid: number; text: string }) {
     const t = (this.remoteLast = ++this.tick)
     const known = join?.gone.length ? this.inHistory(join.gone) : []
-    if (join?.gone.length) this.wroteAt.set(join.pid, t)
     // (set anew, each map has its oldest first: see `forget`)
     for (const gone of known) {
       this.joinedTo.delete(gone)
@@ -1168,7 +1238,8 @@ export class DocxEditor implements RichHost<Paragraph> {
    * needs it. (Not all of it when the collaboration ends: the steps are still there, and undone they keep those edits.)
    */
   private forget() {
-    if (!this.remoteAt.size && !this.back.size && !this.joinedTo.size && !this.went.size) return
+    const maps = [this.back, this.joinedTo, this.went, this.stepText, this.rewrites]
+    if (!this.remoteAt.size && maps.every((m) => !m.size)) return
     // (a step to redo was made after those to undo, and the next one to redo before the others)
     let oldest = Infinity
     for (const e of [...this.history, ...[...this.future].reverse()]) {
@@ -1181,12 +1252,13 @@ export class DocxEditor implements RichHost<Paragraph> {
       if (t > oldest) break
       this.remoteAt.delete(pid)
     }
-    for (const kept of [this.back, this.joinedTo, this.went])
+    for (const kept of maps)
       for (const [pid, { t }] of kept) {
         if (t > oldest) break
         kept.delete(pid)
       }
     for (const b of this.back.values()) if (b.lost.length && b.lost[0].t <= oldest) b.lost = b.lost.filter((x) => x.t > oldest)
+    for (const r of this.rewrites.values()) if (r.list[0].t <= oldest) r.list = r.list.filter((x) => x.t > oldest)
   }
 
   /** whether a collaborator changed one of the paragraphs since the entry was last applied */

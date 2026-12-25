@@ -1,5 +1,5 @@
 import type { Block, Paragraph, Table, TableCell, TableRow } from '../../core/docx/types'
-import { normalize, rebaseRuns, runsText, textDiff, type RRun } from '../edit/rich'
+import { normalize, plen, rebaseRuns, runsText, sliceRuns, textDiff, type RRun } from '../edit/rich'
 
 export interface GridCell {
   ri: number
@@ -140,6 +140,13 @@ export function sameBlock(a: Block, b: Block): boolean {
   return b.t === 'sect' && a.from !== undefined && a.from === b.from
 }
 
+/** the ids `sameBlock` goes by: two blocks are the same one when they have one in common */
+export function idsOf(b: Block): string[] {
+  if (b.t === 'p') return b.pid === undefined ? [] : ['p' + b.pid]
+  if (b.t === 'tbl') return [...(b.tid === undefined ? [] : ['t' + b.tid]), ...(b.item === undefined ? [] : ['i' + b.item])]
+  return b.from === undefined ? [] : ['s' + b.from]
+}
+
 /**
  * `next`, to take the place of `body[bi, bi + count)`, without the blocks the body already holds elsewhere: a table, or a
  * paragraph none of whose parts is in that range. An undo, a redo or a collaborator's table edit brings back blocks it
@@ -167,13 +174,14 @@ export const linesOf = (ps: Block[]) => ps.map((p) => (p.t === 'p' ? runsText(p.
  * (One held that the step had taken away is there because another edit kept it, with its text.)
  *
  * What the text of a paragraph reads like does not say whose it is. `others` knows of the other editors' edits since the
- * step: whether one `gave` a paragraph back with this very text (it is there already), whether one `wrote` its text anew
- * (a deletion made at the same time joined others to it: what of it is the step's can't be told). It stays as it is then.
+ * step: whether one `gave` a paragraph back with this very text (it is there already), and, where one made its text out
+ * of that of others (a join), the `origin` of each character: where it was in the text the step put there, -1 for one of
+ * theirs. Theirs stay, those of the step go. Null: that can't be told, the paragraph stays as it is.
  *
  * A paragraph of the step's own goes. What others put in it since stays: in the paragraph the step had split it off, else
  * in what is left of it.
  */
-export function putBack(list: Block[], put: Block[], now: Block[], same: (was: Block, now: Block) => boolean, held: Block[] = [], others?: { gave(pid: number, text: string): boolean; wrote(pid: number): boolean }): Block[] {
+export function putBack(list: Block[], put: Block[], now: Block[], same: (was: Block, now: Block) => boolean, held: Block[] = [], others?: { gave(pid: number, text: string): boolean; origin(pid: number, put: string, now: string): number[] | null | undefined }): Block[] {
   const byPid = (blocks: Block[]) => {
     const out = new Map<number, Paragraph[]>()
     for (const b of blocks) if (b.t === 'p' && b.pid !== undefined) out.set(b.pid, [...(out.get(b.pid) ?? []), b])
@@ -184,9 +192,17 @@ export function putBack(list: Block[], put: Block[], now: Block[], same: (was: B
   const gets = (pid: number, to: Paragraph[]) => !!textDiff(text(was.get(pid)), text(to))?.ins
   const out = new Map<number, Paragraph[]>()
   let short = [...away].some(([pid, parts]) => was.has(pid) && gets(pid, parts))
-  const wrote = (pid: number, parts: Paragraph[]) => !!text(was.get(pid)) && text(was.get(pid)) !== text(parts) && !!others?.wrote(pid)
+  const origins = new Map([...cur].map(([pid, parts]) => {
+    const [w, now] = [text(was.get(pid)), text(parts)]
+    const from = w && w !== now ? others?.origin(pid, w, now) : undefined
+    // (nor where a page break cuts it)
+    return [pid, from && from.some((i) => i < 0) && parts.length + was.get(pid)!.length > 2 ? null : from] as const
+  }))
+  // others took all the paragraphs away that go, which the text it moves comes from
+  const goes = [...was.keys()].filter((pid) => !had.has(pid))
+  const taken = goes.length > 0 && !goes.some((pid) => cur.has(pid))
   // the paragraphs that go and have been given text since
-  const left = new Map([...cur].filter(([pid, parts]) => !had.has(pid) && was.has(pid) && !!text(parts) && (wrote(pid, parts) || !!textDiff(text(was.get(pid)), text(parts))?.ins)))
+  const left = new Map([...cur].filter(([pid, parts]) => !had.has(pid) && was.has(pid) && !!text(parts) && (origins.get(pid)?.some((i) => i < 0) ?? (origins.get(pid) === null || !!textDiff(text(was.get(pid)), text(parts))?.ins))))
   for (const [pid, parts] of cur) {
     const [w, to] = [was.get(pid), had.get(pid)]
     if (!to) continue
@@ -197,7 +213,7 @@ export function putBack(list: Block[], put: Block[], now: Block[], same: (was: B
       continue
     }
     const changed = w && (w.length !== to.length || w.some((p, i) => p !== to[i])) && !others?.gave(pid, text(to))
-    const back = !changed ? parts : w.length === parts.length && w.every((p, i) => same(p, parts[i])) ? to : wrote(pid, parts) ? undefined : withChange(parts, w, to)
+    const back = !changed ? parts : w.length === parts.length && w.every((p, i) => same(p, parts[i])) ? to : origins.get(pid) === null ? undefined : withChange(parts, w, to, origins.get(pid) ?? undefined, taken)
     out.set(pid, back ?? parts)
     if (!back && gets(pid, to)) short = true
   }
@@ -211,7 +227,8 @@ export function putBack(list: Block[], put: Block[], now: Block[], same: (was: B
   })
   for (const [pid, parts] of left) {
     const w = was.get(pid)!
-    const r = text(w) && !wrote(pid, parts) && parts.length + w.length === 2 ? rebaseRuns(parts[0].runs as RRun[], w[0].runs as RRun[], []) : null
+    const from = origins.get(pid)
+    const r = from ? { runs: pick(parts[0].runs as RRun[], (i) => from[i] < 0) } : text(w) && from !== null && parts.length + w.length === 2 ? rebaseRuns(parts[0].runs as RRun[], w[0].runs as RRun[], []) : null
     if (r && !r.runs.length) continue
     // after the block it follows now
     let at = 0
@@ -221,15 +238,44 @@ export function putBack(list: Block[], put: Block[], now: Block[], same: (was: B
   return next
 }
 
+/** the content of `runs` at the places `keep` says */
+function pick(runs: RRun[], keep: (i: number) => boolean): RRun[] {
+  const out: RRun[] = []
+  const n = plen(runs)
+  for (let a = 0; a < n; a++) {
+    if (!keep(a)) continue
+    let b = a + 1
+    while (b < n && keep(b)) b++
+    out.push(...sliceRuns(runs, a, b))
+    a = b
+  }
+  return normalize(out)
+}
+
 /**
  * paragraph `to`, which a step takes back from `put`, with the change made to `put` since (it is `now`); nothing: the two
  * are of the same text. (That `now` has the characters of `to` in it says nothing: someone may have typed the same.)
+ * `from`: where each character of `now` was in `put` (see `putBack`), when that is known. `taken`: others have deleted
+ * the text the step moves here, it is not put in again.
  */
-function withChange(now: Paragraph[], put: Paragraph[], to: Paragraph[]): Paragraph[] | undefined {
+function withChange(now: Paragraph[], put: Paragraph[], to: Paragraph[], from?: number[], taken = false): Paragraph[] | undefined {
   if (linesOf(to) === linesOf(put)) return now
   const last = now[now.length - 1]
   // the step left it empty: what was put in since comes before what it had
   if (!linesOf(put)) return [...now.slice(0, -1), { ...to[0], pb: last.pb, runs: normalize([...last.runs, ...to[0].runs] as RRun[]) as Paragraph['runs'], edited: true }, ...to.slice(1)]
+  if (from) {
+    const d = textDiff(linesOf(put), linesOf(to))
+    // (not where a page break cuts it)
+    if (!d || now.length + put.length + to.length > 3) return undefined
+    // what the step put in place of what `to` has goes, wherever theirs is in it; `to`'s goes where it began
+    const next = from.findIndex((i) => i >= d.at)
+    const at = next < 0 ? from.reduce((n, i, k) => (i >= 0 ? k + 1 : n), 0) : next
+    const own = (k: number) => from[k] >= d.at && from[k] < d.at + d.del
+    const more = taken ? [] : sliceRuns(to[0].runs as RRun[], d.at, d.at + d.ins)
+    if (!more.length && !from.some((_, k) => own(k))) return now
+    const [l, r] = [pick(last.runs as RRun[], (k) => k < at && !own(k)), pick(last.runs as RRun[], (k) => k >= at && !own(k))]
+    return [{ ...last, runs: normalize([...l, ...more, ...r]) as Paragraph['runs'], orig: to[0].orig, edited: true }]
+  }
   const r = now.length + put.length + to.length === 3 && rebaseRuns(last.runs as RRun[], put[0].runs as RRun[], to[0].runs as RRun[])
   return r ? [{ ...last, runs: r.runs as Paragraph['runs'], orig: to[0].orig, edited: true }] : undefined
 }
