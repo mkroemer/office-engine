@@ -162,6 +162,14 @@ function matches(b: Block | undefined, k: BKey): boolean {
   return b.t === 'tbl' && ((k.tid !== undefined && b.tid === k.tid) || (k.item !== undefined && b.item === k.item))
 }
 
+/** the `keep` of an op as it came: only of the shape an editor gives it */
+function told<K extends Ends | Keep>(keep: K | undefined): K | undefined {
+  const count = (x: unknown) => Number.isSafeInteger(x) && (x as number) >= 0
+  if (!Array.isArray(keep) || !count(keep[0]) || !count(keep[1]) || keep.length > 3) return undefined
+  const mid: unknown = keep[2]
+  return mid === undefined || (Array.isArray(mid) && mid.length % 3 === 0 && mid.every(count)) ? keep : undefined
+}
+
 const keepOf = (before: Paragraph[], c: { before: Block[]; keep?: Ends }) => (c.keep && before.length === c.before.length ? { keep: c.keep } : {})
 
 const uniq = (xs: number[]) => [...new Set(xs)]
@@ -877,7 +885,7 @@ export class DocxCollab implements Adapter<DocxOp> {
       const p = locs[0].p
       const next: Paragraph = { ...p, runs: spliceRuns(p.runs, op.at, op.del, op.ins.map((r) => this.remap(r))), edited: true }
       // (converted again: the look of what the op brings is this copy's, see `run`)
-      ed.replace([locs[0].pa], [next], this.sel(), { history: false, label: 'collab', want: true, keep: op.keep })
+      ed.replace([locs[0].pa], [next], this.sel(), { history: false, label: 'collab', want: true, keep: told(op.keep) })
       return [{ t: 'paras', before: [p], next: [next] }]
     }
     if (op.t === 'paras') {
@@ -905,7 +913,7 @@ export class DocxCollab implements Adapter<DocxOp> {
       if (!region?.length) return steps
       const before = region.map((pa) => ed.para(pa)!).filter(Boolean)
       if (before.length !== region.length) return steps
-      ed.replace(region, next, this.sel(), { history: false, label: 'collab', want: true, keep: op.keep })
+      ed.replace(region, next, this.sel(), { history: false, label: 'collab', want: true, keep: told(op.keep) })
       steps.push({ t: 'paras', before, next })
       return steps
     }
@@ -937,7 +945,7 @@ export class DocxCollab implements Adapter<DocxOp> {
       // nor is a block put in twice: one this op brings back may still be there, elsewhere (its removal found another
       // table between its blocks, the collaborator's undo of it then did nothing, their redo does the same)
       next = notElsewhere(this.st.blocks, bi, count, next)
-      ed.replaceBlocks(bi, count, next, null, false, true, undefined, op.keep)
+      ed.replaceBlocks(bi, count, next, null, false, true, undefined, told(op.keep))
       return [{ t: 'blocks', before, next, prev: bi > 0 ? bkey(this.st.blocks[bi - 1]) : null, at: bi }]
     }
     return null

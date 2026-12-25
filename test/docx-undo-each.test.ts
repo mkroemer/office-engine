@@ -5,6 +5,7 @@
  */
 import { describe, expect, test } from 'bun:test'
 import { startCollab } from '../src/collab'
+import { bkey } from '../src/collab/docx'
 import { registerHost } from '../src/collab/hosts'
 import { CollabHub } from '../src/collab/hub'
 import { MemoryTransport } from '../src/collab/transport'
@@ -353,3 +354,25 @@ test('random steps of two editors in turn', async () => {
     r.close()
   }
 }, 120_000)
+
+describe('what an op says its edit left, in no shape an editor gives it', () => {
+  const odd: unknown[] = [{}, 'x', 7, null, [], [null], [-5, 1e9], [1e9, 1e9], [1.5, 2], [0, 0, {}], [0, 0, [1]], [0, 0, [0, 0, -1]], [0, 0, [], 1]]
+  for (const t of ['text', 'paras', 'blocks'] as const)
+    test(`${t}: the op is done as without it, on both sides`, async () => {
+      const src = await bareDocx(doc('abc', '[t]', 'def', 'End'))
+      for (const keep of odd) {
+        const r = await two(src)
+        const [p, tbl] = r.b.st.blocks
+        if (p.t !== 'p' || tbl.t !== 'tbl') throw new Error('not the document meant')
+        const op =
+          t === 'text'
+            ? { t, pid: p.pid, at: 1, del: 1, ins: [] }
+            : t === 'paras'
+              ? { t, before: [p.pid], next: [{ ...p, runs: [{ ...p.runs[0], text: 'ac' }], edited: true }] }
+              : { t, before: [bkey(tbl)], prev: bkey(p), next: [] }
+        await r.b.collab.session.submit({ ...op, keep } as never)
+        expect(`${JSON.stringify(keep)}: ${await r.shown()}`).toBe(`${JSON.stringify(keep)}: ${t === 'blocks' ? 'abc | def | End' : 'ac | [t] | def | End'}`)
+        r.close()
+      }
+    }, 60_000)
+})
