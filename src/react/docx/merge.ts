@@ -274,6 +274,83 @@ export function wrote(theirs: Theirs[]): boolean {
   return lasting(theirs).some((op) => 'pid' in op || op.cuts.some(([, del]) => del) || texted(op).includes(true))
 }
 
+/** `b`, made right after `a`, and `a` as one: what the two replaced together */
+function chain(a: Cut[], b: Cut[]): Cut[] {
+  // each as a range of the text between the two, and how much longer that was before it, or is after it
+  let grown = 0
+  const all = a.map(([at, del, ins]) => [at + (grown += ins - del) - ins + del, ins, del - ins, 0]).concat(b.map(([at, del, ins]) => [at, del, 0, ins - del]))
+  const out: number[][] = []
+  for (const [at, n, was, is] of all.sort((x, y) => x[0] - y[0])) {
+    const last = out[out.length - 1]
+    if (!last || at > last[0] + last[1]) out.push([at, n, was, is])
+    else out[out.length - 1] = [last[0], Math.max(last[1], at + n - last[0]), last[2] + was, last[3] + is]
+  }
+  let shift = 0
+  return tidy(out.map(([at, n, was, is]): Cut => [at + (shift += was) - was, n + was, n + is]))
+}
+
+/**
+ * Two changes of theirs, `b` after `a`, as one. The text of a paragraph that is another by `b` was changed here meanwhile:
+ * that goes with it. Undefined: they are of other paragraphs, or it is not known how the one is of what the other left.
+ */
+function together(a: Theirs, b: Theirs): ParaEdit | undefined {
+  if ('pid' in a) {
+    if ('pid' in b) return undefined
+    const i = b.before.indexOf(a.pid)
+    const text = b.base[i] ?? ''
+    const put = runsText(a.ins as RRun[])
+    if (!text.startsWith(put, a.at)) return undefined
+    // (what it took out is not known: one character stands for it)
+    const was = text.slice(0, a.at) + (a.del ? '\uFFFE' : '') + text.slice(a.at + put.length)
+    const e = typedIn({ ...a, del: Math.min(a.del, 1), over: true }, { ...b, base: b.base.map((t, k) => (k === i ? was : t)) })
+    return e && together(e, b)
+  }
+  const pids = a.next.map((p) => p.pid!)
+  const e = 'pid' in b ? typedIn(b, { ...a, before: pids, base: a.next.map(textOf) }) : b
+  if (!e) return undefined
+  const [i, j] = [e.before.indexOf(pids[0]), pids.indexOf(e.before[0])]
+  if (i < 0 && j < 0) return undefined
+  const [x, y] = [Math.max(i, 0), i < 0 ? j : 0]
+  const n = Math.min(pids.length - y, e.before.length - x)
+  for (let k = 0; k < n; k++) if (pids[y + k] !== e.before[x + k]) return undefined
+  const at = lengthOf(e.base.slice(0, x)) + 1
+  const starts = startsOf(a.next.map(textOf))
+  const own = a.next.slice(y, y + n).flatMap((p, k): Cut[] => {
+    const d = textDiff(textOf(p), e.base[x + k])
+    return d ? [[at + starts[y + k] + d.at, d.del, d.ins]] : []
+  })
+  const rest = pids.length - y - n
+  return {
+    before: [...e.before.slice(0, x), ...a.before, ...e.before.slice(x + n)],
+    base: [...e.base.slice(0, x), ...a.base, ...e.base.slice(x + n)],
+    next: [...a.next.slice(0, y), ...e.next, ...(rest ? a.next.slice(-rest) : [])],
+    cuts: chain(chain(a.cuts.map(([g, del, ins]) => [g + at, del, ins]), own), e.cuts.map(([g, del, ins]) => [g + starts[y], del, ins])),
+  }
+}
+
+/** the changes of the same paragraphs as one each, where that can be told */
+function summed(theirs: Theirs[]): Theirs[] {
+  const out: Theirs[] = []
+  for (let op of theirs) {
+    for (let k = out.length - 1; k >= 0; k--) {
+      const both = together(out[k], op)
+      if (!both) continue
+      op = both
+      out.splice(k, 1)
+    }
+    out.push(op)
+  }
+  return out
+}
+
+/** of each cut of `e`, whether it took out the start of a paragraph, or of a part after a page break, and whether it put one in */
+function startsIn(e: ParaEdit): [gone: boolean, made: boolean][] {
+  const has = (starts: number[], at: number, n: number) => starts.some((g) => g > at && g <= at + n)
+  const [was, is] = [startsOf(e.base), startsOf(e.next.map(textOf))]
+  let grown = 0
+  return e.cuts.map(([at, del, ins]) => [has(was, at, del), has(is, at + (grown += ins - del) - ins + del, ins)])
+}
+
 /** where a step puts text in: at `at` of `text`, the part `part` of its paragraph, which is `now` by now */
 interface PutsIn {
   text: string
@@ -284,28 +361,43 @@ interface PutsIn {
 
 /**
  * Whether `op`, which starts with that paragraph, leaves the place where `rebaseRuns` finds it: `op` took out what was
- * around it, or is all after it, what was before it being there still. (What `op` put in right there is after it only if
- * the place is as far on as it was; paragraphs an undo put back there may belong on either side.)
+ * around it, or is all after it but for text, what was before it being there still. (What `op` put in right there is after
+ * it only if the place is as far on as it was; paragraphs an undo put back there may belong on either side.)
  */
 function clear(op: ParaEdit, { text, at, part, now }: PutsIn): boolean {
-  if (!op.cuts.length || op.before[part] !== op.before[0]) return false
+  if (op.before[part] !== op.before[0]) return false
   const place = (t: string, n = 0) => placeAfter(text, t, at - n, n) ?? NaN
-  const [x, del, ins] = op.cuts[0]
   const p = startsOf(op.base)[part] + place(op.base[part])
+  const moved = startsIn(op)
+  const first = op.cuts.findIndex(([x, del], k) => x + del >= p || moved[k].includes(true))
+  if (first < 0) return false
+  const [x, del, ins] = op.cuts[first]
+  const grown = op.cuts.slice(0, first).reduce((n, c) => n + c[2] - c[1], 0)
   if (!ins && x <= p && x + del >= p && now.length - place(now) === placeOf(op.before, op.base, x + del)[1]) return true
   const starts = startsOf(op.next.map(textOf))
-  const old = op.next.some((q, j) => starts[j] > x && starts[j] <= x + ins && (q.pb || (q.from ?? q.pid) === q.pid))
+  const old = op.next.some((q, j) => starts[j] > x + grown && starts[j] <= x + grown + ins && (q.pb || (q.from ?? q.pid) === q.pid))
   return place(now, Math.min(1, at)) >= 0 && x >= p + (place(now) === at && !old ? 0 : 1)
 }
 
-/** whether they joined the paragraph `pid` to another, or put text into both, or into a part after a page break they made of it, at once (not when `step` is clear of that) */
+/**
+ * Whether they joined the paragraph `pid` to another, or put text into both, or into a part after a page break they made
+ * of it, at once: each of their changes on its own, and all of them as one. (Not when `step` is clear of that.)
+ */
 export function spread(theirs: Theirs[], pid: number, step?: PutsIn): boolean {
-  return lasting(theirs).some((op) => {
+  const wide = (op: Theirs) => {
     if ('pid' in op || (step && op.before[0] === pid && clear(op, step))) return false
     const pids = [...op.before, ...op.next.map((p) => p.pid)]
-    const [had, has] = [op.before.length, op.next.length]
-    return pids.includes(pid) && (pids.some((p) => p !== pid) ? has < had || texted(op, true).includes(true) : has > had && texted(op).includes(true))
-  })
+    const moved = startsIn(op)
+    if (!pids.includes(pid) || !moved.flat().includes(true)) return false
+    const gone = moved.some(([x]) => x)
+    return pids.some((p) => p !== pid) ? gone || texted(op, true).includes(true) : moved.some(([, y]) => y) && (gone || texted(op).includes(true))
+  }
+  const all = lasting(theirs)
+  if (!all.some(wide)) return false
+  // (as one they may be text only, as typing is: where the step's goes is told by what was before it, there now or before them)
+  const n = Math.min(1, step?.at ?? 0)
+  const told = (t: string) => !step || placeAfter(step.text, t, step.at - n, n) !== undefined
+  return summed(all).some((op) => wide(op) || !(told(step?.now ?? '') || ('before' in op && told(op.base[op.before.indexOf(pid) + (step?.part ?? 0)] ?? ''))))
 }
 
 /** whether what `b` did cannot be told from what `a`, a step taken back, puts back or takes out: at the same place, or a look */

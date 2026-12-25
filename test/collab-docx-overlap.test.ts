@@ -492,6 +492,51 @@ describe('collab docx: an undo that takes nothing of the other person along, or 
     }
   })
 
+  test('several steps of the others that are plain typing as one do not keep a step from being taken back or made again', async () => {
+    const blocksOf = (blocks: Block[], cell: boolean) => (cell ? ((blocks[0] as Table).rows[0].cells[0].blocks as Block[]) : blocks)
+    const SPLIT = CUT('ab', 'cdef') + para('gh')
+    /** A's step and one of its own taken back, two of theirs, then `then`; the part of `^cdef` is `p` */
+    const cases = (cell: boolean) => {
+      const to = (p: number, o: number, b = p, q = o): Sel => (cell ? { a: { pa: `0.0.0.${p}`, o }, f: { pa: `0.0.0.${b}`, o: q } } : at(p, o, b, q))
+      const put = (p: number, o: number, ...ls: string[]): Step => (c) => opInsertRuns(c.ed, to(p, o), ls.map(line))
+      const typed = (p: number, o: number, t: string): Step => (c) => opInsert(c.ed, to(p, o), t)
+      const cut = (p: number, o: number, q: number): Step => (c) => opDelete(c.ed, to(p, o, p, q))
+      const split = (p: number, o: number): Step => (c) => opEnter(c.ed, to(p, o))
+      const join = (p: number): Step => (c) => opBackspace(c.ed, to(p, 0))
+      const [undo, redo]: Step[] = [(c) => c.ed.undo(), (c) => c.ed.redo()]
+      const gone = (p: number): [number, Step][] => [[0, cut(p, 2, 3)], [0, typed(p, 0, 'T')], [0, undo]]
+      return [
+        [SPLIT, [...gone(1), [1, put(1, 0, 'M', 'N')], [1, join(2)], [0, undo]], ['ab', '^MNcdef', 'gh']],
+        [body('cdef', 'gh'), [...gone(0), [1, put(0, 0, 'M', 'N')], [1, join(1)], [0, undo]], ['MNcdef', 'gh']],
+        [SPLIT, [[0, typed(0, 1, 'X')], [0, typed(1, 2, 'T')], [0, undo], [1, put(1, 0, 'M', 'N')], [1, join(2)], [0, undo], [0, redo], [0, redo]], ['aXb', '^MNcdTef', 'gh']],
+        // (one each of two others)
+        [SPLIT, [...gone(1), [1, put(1, 0, 'M', 'N')], [2, join(2)], [0, undo]], ['ab', '^MNcdef', 'gh']],
+        // (typing, an Enter, the join; and a step of one's own between theirs)
+        [SPLIT, [...gone(1), [1, typed(1, 0, 'Q')], [1, split(1, 1)], [1, join(2)], [0, undo]], ['ab', '^Qcdef', 'gh']],
+        [SPLIT, [[0, cut(1, 2, 3)], [1, put(1, 0, 'M', 'N')], [0, typed(0, 1, 'T')], [1, join(2)], [0, undo], [0, undo]], ['ab', '^MNcdef', 'gh']],
+        // (joined and split again elsewhere: the text is in another paragraph now, and the step left out)
+        [body('ab', 'cd', 'gh'), [[0, cut(0, 1, 2)], [0, typed(0, 0, 'T')], [0, undo], [1, join(1)], [1, split(0, 2)], [0, undo]], ['ac', 'd', 'gh']],
+      ] as [string, [number, Step][], string[]][]
+    }
+    for (const cell of [false, true])
+      for (const [doc, steps, want] of cases(cell))
+        // (whoever came to the document first)
+        for (const first of [0, 1])
+          await room(cell ? table([['#']]).replace(para('#'), doc) + para('End') : doc, 3, async (cs, hub, src) => {
+            for (const [who, step] of steps) {
+              step(cs[(who + first) % 3])
+              await settle(cs)
+            }
+            if (!cell) return same(cs, want, hub, src)
+            for (const c of cs) {
+              expect(said(blocksOf(c.st.blocks, cell))).toEqual(want)
+              const again = await load(await c.client.call('save'))
+              expect(said(blocksOf(again.st.blocks, cell))).toEqual(want)
+              again.client.destroy()
+            }
+          })
+  })
+
   test('text the other took out and typed anew is theirs: the step is left out, unless they undid it', async () => {
     const b = [{ t: 'text', text: 'X', s: { b: true }, d: { b: true } } as unknown as RRun & Inline]
     const paged = para('ab') + CUT('c', 'd')
