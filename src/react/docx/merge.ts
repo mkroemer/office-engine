@@ -197,7 +197,13 @@ export function textEdit(pid: number, text: string, at: number, del: number, ins
  * a change a collaborator made: of paragraphs, or `ins` in place of `del` characters at `at` of one. `was`: where they put
  * something in, a paragraph and how much text it had after it, there being an edit here that they did not know of
  */
-export type Theirs = (ParaEdit & { was?: [pid: number, rest: number] }) | { pid: number; at: number; del: number; ins: Inline[]; over?: boolean }
+export type Theirs = ((ParaEdit & { was?: [pid: number, rest: number] }) | { pid: number; at: number; del: number; ins: Inline[]; over?: boolean }) & StepOf
+
+/** `step`: the step of its author's history a change is of (an id no other step in the room has); `back`: it is an undo or a redo of it */
+export interface StepOf {
+  back?: boolean
+  step?: string
+}
 
 /** the text op `op` as a change of the paragraphs of `e`, which has its paragraph once (a page break does not cut it) */
 export function typedIn(op: Exclude<Theirs, ParaEdit>, e: ParaEdit): ParaEdit | undefined {
@@ -211,18 +217,25 @@ function slim(op: Exclude<Theirs, ParaEdit>, e: ParaEdit): typeof op {
   return d ? { ...op, at: op.at + d.at, del: d.del, ins: sliceRuns(op.ins as RRun[], d.at, d.at + d.ins) as Inline[] } : op
 }
 
-/** whether `b`, made right after `a`, takes it back */
+/**
+ * Whether `b`, made right after `a`, takes it back: it is the undo of it (the same text put in again by hand is another
+ * text, and theirs), or takes out just what `a` put in
+ */
 function backs(a: Theirs | undefined, b: Theirs): boolean {
-  if (!a || 'pid' in a || 'pid' in b || a.look || b.look) return false
+  if (!a) return false
+  const undone = b.back === true && b.step !== undefined && a.step === b.step
+  if ('pid' in a && 'pid' in b) return a.pid === b.pid && a.at === b.at && b.del === plen(a.ins as RRun[]) && plen(b.ins as RRun[]) === a.del && (undone || (!a.del && !a.over))
+  if ('pid' in a || 'pid' in b || a.look || b.look) return false
+  if (!undone) {
+    let grown = 0
+    const out = a.cuts.map(([at, , ins]): Cut => {
+      grown += ins
+      return [at + grown - ins, ins, 0]
+    })
+    if (a.cuts.some(([, del]) => del) || JSON.stringify(b.cuts) !== JSON.stringify(out)) return false
+  }
   const same = (pids: number[], texts: string[], ps: Paragraph[]) => ps.length === pids.length && ps.every((p, i) => p.pid === pids[i] && textOf(p) === texts[i])
   return same(b.before, b.base, a.next) && same(a.before, a.base, b.next)
-}
-
-/** the same for changes of text, `a` being made of the paragraphs of `e` */
-function backsText(a: Theirs, b: Theirs | undefined, e: ParaEdit): boolean {
-  if (!b || !('pid' in a) || !('pid' in b) || a.pid !== b.pid || a.at !== b.at || b.del !== plen(a.ins as RRun[])) return false
-  const text = e.before.lastIndexOf(a.pid) === e.before.indexOf(a.pid) ? e.base[e.before.indexOf(a.pid)] : undefined
-  return text?.slice(a.at, a.at + a.del) === runsText(b.ins as RRun[])
 }
 
 /** place `g` of the paragraphs: which one, and how much text it has after it */
@@ -298,14 +311,8 @@ export function mergeStep(from: Paragraph[], to: Paragraph[], theirs: Theirs[], 
   const step = paraEdit(from.map((p) => p.pid), from.map(textOf), to, cuts)
   if (!step?.cuts.length || relooked(from, to, step.cuts)) return undefined
   let edit: ParaEdit = step
-  const ops = lasting(theirs)
-  for (let i = 0; i < ops.length; i++) {
-    const op = ops[i]
+  for (const op of lasting(theirs)) {
     const { before } = edit
-    if (backsText(op, ops[i + 1], edit)) {
-      i++
-      continue
-    }
     if (!('pid' in op ? before.includes(op.pid) : op.before.some((pid) => before.includes(pid)))) continue
     const b = 'pid' in op ? typedIn(slim(op, edit), edit) : op
     if (!b || mixed(edit, b)) return undefined
@@ -318,6 +325,12 @@ export function mergeStep(from: Paragraph[], to: Paragraph[], theirs: Theirs[], 
   const starts = startsOf(edit.next.map(textOf))
   const j = rowAt(starts, end)
   return { edit, at: { j, o: end - starts[j] }, moved: edit !== step }
+}
+
+/** whether they made no paragraphs but as many as they had joined before */
+export function level(theirs: Theirs[]): boolean {
+  let n = 0
+  return theirs.every((op) => 'pid' in op || (n += op.next.length - op.before.length) <= 0) && !n
 }
 
 /** the first `n` parts of paragraph `pid`, which page breaks cut, as the first of `theirs` that is of it found them */

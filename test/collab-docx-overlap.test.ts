@@ -10,7 +10,7 @@ import { registerHost } from '../src/collab/hosts'
 import { CollabHub } from '../src/collab/hub'
 import type { Snapshot } from '../src/collab/protocol'
 import { MemoryTransport } from '../src/collab/transport'
-import type { Block, Inline, Paragraph } from '../src/core/docx/types'
+import type { Block, Inline, Paragraph, Table } from '../src/core/docx/types'
 import { BlobSource } from '../src/core/source'
 import { DocumentClient } from '../src/core/worker/client'
 import { ZipArchive } from '../src/core/zip'
@@ -18,7 +18,7 @@ import { DocxEditor, type DocState } from '../src/react/docx/DocxEditor'
 import { opBackspace, opDelete, opDeleteForward, opEnter, opInsert, opInsertRuns } from '../src/react/edit/input'
 import { runsText, type RRun, type Sel } from '../src/react/edit/rich'
 import { idsTwice } from './collab-fuzz-docx'
-import { bareDocx, para } from './docx-builder'
+import { bareDocx, para, table } from './docx-builder'
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
@@ -407,6 +407,70 @@ describe('collab docx: an undo that takes nothing of the other person along, or 
       })
   })
 
+  test('however the file writes the page break, in the body and in a cell', async () => {
+    const cellOf = (c: Copy) => (c.st.blocks[0] as Table).rows[0].cells[0].blocks
+    for (const br of ["<w:br w:type='page'/>", '<w:br w:type = "page" ></w:br>', '<x:br xmlns:x="http://schemas.openxmlformats.org/wordprocessingml/2006/main" x:type="page"/>'])
+      for (const cell of [false, true]) {
+        const doc = para('ab') + CUT('cd', 'ef').replace('<w:br w:type="page"/>', br) + para('g')
+        const to = (a: number, o: number, b = a, p = o): Sel => (cell ? { a: { pa: `0.0.0.${a}`, o }, f: { pa: `0.0.0.${b}`, o: p } } : at(a, o, b, p))
+        await room(cell ? table([['#']]).replace(para('#'), doc) + para('End') : doc, 2, async (cs) => {
+          const blocks = (c: Copy) => (cell ? cellOf(c) : c.st.blocks)
+          opDelete(cs[0].ed, to(0, 2, 1, 2))
+          await settle(cs)
+          opEnter(cs[1].ed, to(0, 2))
+          await settle(cs)
+          cs[0].ed.undo()
+          await settle(cs)
+          for (const c of cs) {
+            expect(said(blocks(c))).toEqual(['ab', 'cd', '', '^ef', 'g'])
+            const again = await load(await c.client.call('save'))
+            expect(said(cell ? ((again.st.blocks[0] as Table).rows[0].cells[0].blocks as Block[]) : again.st.blocks)).toEqual(['ab', 'cd', '', '^ef', 'g'])
+            again.client.destroy()
+          }
+        })
+      }
+  })
+
+  test('text the other took out and typed anew is theirs: the step is left out, unless they undid it', async () => {
+    const b = [{ t: 'text', text: 'X', s: { b: true }, d: { b: true } } as unknown as RRun & Inline]
+    const paged = para('ab') + CUT('c', 'd')
+    for (const typed of [line('X'), b])
+      for (const [doc, a, x, want] of [
+        [body('ab', 'cd'), paste(0, 1, 'X', 'Y'), at(0, 1, 0, 2), ['aX', 'Yb', 'cd']],
+        // (a paragraph a page break cuts is changed as a whole)
+        [paged, all(paste(1, 0, 'Y', 'X')), at(2, 0, 2, 1), ['ab', 'Y', 'Xc', '^d']],
+      ] as [string, Step, Sel, string[]][])
+        await room(doc, 2, async (cs, hub, src) => {
+          const step = async (f: () => void) => (f(), await settle(cs))
+          await step(() => a(cs[0]))
+          await same(cs, want, hub, src)
+          await step(() => opDelete(cs[1].ed, x))
+          await step(() => opInsertRuns(cs[1].ed, { a: x.a, f: x.a }, [typed]))
+          await step(() => cs[0].ed.undo())
+          await same(cs, want, hub, src)
+        })
+    // (a step that only puts back, all being as it left it: there is one place for it)
+    await room(body('ab', 'cd', 'ef'), 2, async (cs, hub, src) => {
+      const step = async (f: () => void) => (f(), await settle(cs))
+      await step(() => del(0, 0, 0, 1)(cs[0]))
+      await step(() => del(0, 0, 2, 1)(cs[1]))
+      await step(() => paste(0, 0, 'b', 'cd', 'e')(cs[1]))
+      await step(() => cs[0].ed.undo())
+      await same(cs, ['ab', 'cd', 'ef'], hub, src)
+    })
+    // (a redo of the typing puts in the typed one, one of the deletion that is undone again leaves nothing of it)
+    for (const [keys, want] of [[['undo', 'redo'], ['aX', 'Yb', 'cd']], [['undo', 'undo', 'redo', 'undo'], ['ab', 'cd']]] as const)
+      await room(body('ab', 'cd'), 2, async (cs, hub, src) => {
+        const step = async (f: () => void) => (f(), await settle(cs))
+        await step(() => paste(0, 1, 'X', 'Y')(cs[0]))
+        await step(() => del(0, 1, 0, 2)(cs[1]))
+        await step(() => type(0, 1, 'X')(cs[1]))
+        for (const k of keys) await step(() => cs[1].ed[k]())
+        await step(() => cs[0].ed.undo())
+        await same(cs, [...want], hub, src)
+      })
+  })
+
   test('one undoes a join, the other a deletion there: the text goes to its own paragraph, or the step is left out', async () => {
     const undo = (who: number) => [who, (c: Copy) => c.ed.undo()] as const
     const DOC = body('ab', 'cd', 'ef', 'gh')
@@ -636,6 +700,7 @@ describe('collab docx: ops of other editors', () => {
     const log = console.error
     console.error = () => {}
     const run = (r: unknown) => [{ t: 'p', pid: 1, ps: {}, runs: [r] }]
+    const tbl = (blocks: unknown[]) => [{ t: 'tbl', tid: 1, rows: [{ cells: [{ blocks }] }] }]
     const odd: ({ t: string } & Record<string, unknown>)[] = [
       { t: 'paras', before: [1], base: {}, next: null },
       { t: 'paras', before: [1], base: ['Aeta'], next: run(null) },
@@ -646,6 +711,13 @@ describe('collab docx: ops of other editors', () => {
       { t: 'text', pid: 1, at: 1, del: 0, ins: [{ t: 'text' }] },
       { t: 'text', pid: 1, at: 'x', del: 1, ins: [{ t: 'text', text: 'X' }] },
       { t: 'blocks', before: [], next: [null] },
+      { t: 'blocks', before: [], next: tbl([null]) },
+      { t: 'blocks', before: [], next: tbl(tbl([null])) },
+      { t: 'blocks', before: [], next: tbl([{ t: 'p', pid: 9, ps: {}, runs: [null] }]) },
+      { t: 'blocks', before: [], prev: 'x', next: [] },
+      { t: 'paras', before: [1], base: ['Aeta'], next: [{ t: 'p', pid: 1, ps: {}, runs: [], orig: 5 }] },
+      { t: 'paras', before: [1], base: ['Aeta'], next: [{ t: 'p', pid: 1, runs: [] }] },
+      { t: 'paras', before: [1], base: ['Aeta'], next: run({ t: 'box', w: 1, h: 1, blocks: [null] }) },
     ]
     try {
       for (const op of odd)
