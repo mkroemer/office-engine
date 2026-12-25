@@ -473,12 +473,12 @@ describe('section breaks of joined paragraphs, several editors', () => {
     ['types in the joined paragraph', three, at(2, 1), [type(0, 1, 'x')], 'Oxne §10000 Two §11000 Three', 'Oxwo §10000  §11000 Three'],
     ['types in both', three, at(2, 1), [type(0, 1, 'x'), type(2, 0, 'y')], 'Oxne §10000 yTwo §11000 Three', 'Oxwo §10000 y §11000 Three'],
     ['splits the paragraph left empty', three, at(2, 1), [type(2, 0, 'xy'), (x: E) => opEnter(x.ed, at(2, 1))], 'One §10000 xTwo y §11000 Three', 'Owo §10000 x y §11000 Three'],
-    // (the two halves of what was joined are two paragraphs now: nothing goes back)
-    ['splits the joined paragraph', three, at(2, 1), [(x: E) => opEnter(x.ed, at(0, 2))], 'Ow o §10000  §11000 Three', 'Ow o §10000  §11000 Three'],
-    ['deletes from the joined paragraph over the one left empty', three, at(2, 1), [(x: E) => opDelete(x.ed, at(0, 2, 4, 1))], 'Onehree §10000 Two §11000', undefined],
+    // (the o is Two's, and their split is before it)
+    ['splits the joined paragraph', three, at(2, 1), [(x: E) => opEnter(x.ed, at(0, 2))], 'One §10000 Tw o §11000 Three', 'Ow o §10000  §11000 Three'],
+    // (they took the o out, and joined hree to the w)
+    ['deletes from the joined paragraph over the one left empty', three, at(2, 1), [(x: E) => opDelete(x.ed, at(0, 2, 4, 1))], 'One §10000 Twhree §11000', undefined],
     ['types in the first of several left empty', four, at(6, 1), [type(2, 0, 'x')], 'One §10000 xTwo §11000 Three §12000 Four', 'Oour §10000 x §11000  §12000'],
-    // (what Three held cannot come back in its place: the joined paragraph keeps its part of it)
-    ['splits the first of several left empty', four, at(4, 1), [type(2, 0, 'xy'), (x: E) => opEnter(x.ed, at(2, 1))], 'Ohree §10000 xTwo y §11000  §12000 Four', 'Ohree §10000 x y §11000  §12000 Four'],
+    ['splits the first of several left empty', four, at(4, 1), [type(2, 0, 'xy'), (x: E) => opEnter(x.ed, at(2, 1))], 'One §10000 xTwo y §11000 Three §12000 Four', 'Ohree §10000 x y §11000  §12000 Four'],
     ['types in what is left of a paragraph with a page break', cutLast, at(3, 1), [type(2, 0, 'x')], 'One §10000 xTwo ^Too §11000 Three', undefined],
   ] as const)
     test(`undo and redo of a deletion after another ${name}`, async () => {
@@ -506,9 +506,10 @@ describe('section breaks of joined paragraphs, several editors', () => {
     ['types the very text that was deleted', three, type(2, 0, 'Two'), 'One §10000 TwoTwo §11000 Three', 'Owo §10000 Two §11000 Three'],
     ['types a text with the letter that was deleted', para('One', A) + para('A', B) + para('Three'), type(2, 0, 'A new section'), 'One §10000 A new sectionA §11000 Three', 'O §10000 A new section §11000 Three'],
     ['moves other text of the same letters there', para('One', A) + para('Two', B) + para('XTwo'), (x: E) => opDelete(x.ed, at(2, 0, 4, 1)), 'One §10000 TwoTwo §11000', 'Owo §10000 Two §11000'],
-    ['types the joined text before it', three, type(0, 0, 'Owo'), 'OneOwo §10000 Two §11000 Three', 'OwoOwo §10000  §11000 Three'],
+    // (typed before or after the same letters: that can't be told, it counts as after them)
+    ['types the joined text before it', three, type(0, 0, 'Owo'), 'One §10000 TwoOwo §11000 Three', 'OwoOwo §10000  §11000 Three'],
     ['types what One had after the O', three, type(0, 1, 'ne'), 'Onene §10000 Two §11000 Three', 'Onewo §10000  §11000 Three'],
-    ['types a letter next to the same one', three, type(0, 1, 'w'), 'Owne §10000 Two §11000 Three', 'Owwo §10000  §11000 Three'],
+    ['types a letter next to the same one', three, type(0, 1, 'w'), 'One §10000 Twwo §11000 Three', 'Owwo §10000  §11000 Three'],
     ['deletes a letter next to the same one', para('Oone', A) + para('Two', B) + para('Three'), (x: E) => opDelete(x.ed, at(0, 0, 0, 1)), 'one §10000 Two §11000 Three', 'wo §10000  §11000 Three'],
   ] as const)
     test(`undo and redo in turn after another ${name}: only the text of the deletion comes and goes`, async () => {
@@ -802,7 +803,8 @@ describe('section breaks of joined paragraphs, several editors', () => {
     await r.alike('AlphatoYZ End')
     for (let i = 0; i < 2; i++) {
       a.ed.undo()
-      await r.alike('AlphaYZ [t] Subtotal End')
+      // (tal is what they took out)
+      await r.alike('Alpha [t] SubtoYZ End')
       a.ed.redo()
       await r.alike('AlphatoYZ End')
     }

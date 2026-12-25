@@ -13,10 +13,10 @@
 import type { Block, HFSetResult, Inline, PageSetResult, Paragraph, StyleInfo } from '../core/docx/types'
 import type { DocumentClient } from '../core/worker/client'
 import type { Methods } from '../core/worker/protocol'
-import type { DocState, DocxCommit, DocxEditor, Rewrite } from '../react/docx/DocxEditor'
+import type { DocState, DocxCommit, DocxEditor } from '../react/docx/DocxEditor'
 import { hadOf } from './docx-brought'
 import { domFromPos, paraRanges } from '../react/edit/input'
-import { linesOf, notElsewhere, putBack } from '../react/docx/tables'
+import { notElsewhere, putBack } from '../react/docx/tables'
 import { normalize, plen, runsText, splitRuns, textDiff, type Pos, type RRun, type Sel } from '../react/edit/rich'
 import { watchHost } from './hosts'
 import type { Adapter, ApplyResult } from './session'
@@ -347,41 +347,6 @@ function joinOf(op: DocxOp): { gone: number[]; pid: number; text: string } | und
   const kept = uniq(op.next.map((p) => p.pid!))
   const text = kept.length === 1 ? foundIn(op, kept[0]) : undefined
   return text === undefined ? undefined : { gone: uniq(op.before).filter((pid) => pid !== kept[0]), pid: kept[0], text }
-}
-
-/**
- * The paragraphs an op joined others to, or split others off, and those a change of blocks wrote, for the editor's
- * history: see `Rewrite`. What a join kept of the paragraph is told by the texts that stood here (`steps`), unless its
- * author had others (`merged`: an edit of these paragraphs it had not seen).
- */
-function rewrites(op: DocxOp, steps: Step[], merged: boolean): (Rewrite & { pid: number })[] {
-  if (op.t !== 'paras' && op.t !== 'blocks') return []
-  const before = steps.flatMap((s) => s.before as Block[]).filter((b): b is Paragraph => b.t === 'p' && b.pid !== undefined)
-  const next = (op.next as Block[]).filter((b): b is Paragraph => b.t === 'p' && b.pid !== undefined)
-  const [were, are] = [before, next].map((l) => uniq(l.map((p) => p.pid!)))
-  const gone = were.filter((pid) => !are.includes(pid))
-  const came = are.filter((pid) => !were.includes(pid))
-  if (op.t === 'paras' && (gone.length ? are.length !== 1 : were.length !== 1 || !came.length)) return []
-  const text = (l: Paragraph[], pid: number) => linesOf(l.filter((p) => p.pid === pid))
-  const known = op.t === 'paras' ? !op.over && op.base?.join(SEP) === linesOf(before) : !merged
-  return (op.t === 'paras' ? are.filter((pid) => were.includes(pid)) : uniq(Array.isArray(op.set) ? op.set : [])).map((pid) => {
-    const was = text(before, pid)
-    const now = text(next, pid)
-    if (!gone.length && were.includes(pid) && !(merged && op.t === 'blocks')) return { pid, was, text: now, others: came }
-    const last = were[were.length - 1]
-    return { pid, was, text: now, others: gone, own: known && pid === were[0] && pid !== last ? keptOf(was, text(before, last), now) : null }
-  })
-}
-
-/** how much of `was` is in `text`, a join of it with (the end of) `last`; what is of neither was typed there. Null: not known */
-function keptOf(was: string, last: string, text: string): number | null {
-  const all = was + SEP + last
-  const d = textDiff(all, text)
-  if (!d) return null
-  let own = Math.min(d.at, was.length)
-  // (equal characters where it was cut may be of either: they count as the other's)
-  if (!d.ins) while (own > 0 && own + d.del > was.length + 1 && all[own - 1] === all[own - 1 + d.del]) own--
-  return own
 }
 
 /** `x` (a position in the text before `prior` replaced [at, at+del) by `ins` chars) after it */
@@ -805,12 +770,9 @@ export class DocxCollab implements Adapter<DocxOp> {
       if (kind === 'remote' && undo) {
         this.ed.remoteEdit(undo.flatMap((s) => (s.t === 'paras' ? [...s.before, ...s.next].flatMap((p) => (p.pid !== undefined ? [p.pid] : [])) : [])), joinOf(op))
         this.brought(op, undo)
-        const m = this.merges.get(op)
-        const unseen = new Set(m?.prior.flatMap((o) => this.touched(o)))
-        for (const w of rewrites(op, undo, this.touched(op).some((k) => unseen.has(k)))) this.ed.rewrote(w.pid, w)
       }
-      // (made again over what came in meanwhile, it is not told what of a paragraph is whose)
-      if (kind === 'replay' && undo) this.ed.mixed(pidsOf(undo.flatMap((s) => [...s.before, ...s.next] as Block[])))
+      // (made at the same time as an edit of this copy's of the same paragraphs, whichever came first)
+      if (undo && (op.t === 'paras' || op.t === 'blocks') && (kind === 'replay' || this.unseen(op))) this.ed.mixed(pidsOf(undo.flatMap((s) => [...s.before, ...s.next] as Block[])))
       if (kind === 'remote' && undo && op.t === 'blocks' && Array.isArray(op.set)) {
         const set = new Set(op.set)
         this.ed.remoteStep(op.next.filter((b): b is Paragraph => b.t === 'p' && b.pid !== undefined && set.has(b.pid)))
@@ -846,6 +808,12 @@ export class DocxCollab implements Adapter<DocxOp> {
     if (!put.length) return
     const m = op.t === 'paras' ? this.merges.get(op) : undefined
     for (const pid of this.ed.inHistory(put)) this.ed.cameBack(pid, now.get(pid)!, m ? hadOf(m.sent, m.ops.indexOf(op), m.prior, pid) : null)
+  }
+
+  /** whether the author of a collaborator's op had not seen one that changed the same */
+  private unseen(op: DocxOp): boolean {
+    const theirs = new Set(this.touched(op))
+    return !!this.merges.get(op)?.prior.some((o) => this.touched(o).some((k) => theirs.has(k)))
   }
 
   merged(ops: DocxOp[], prior: DocxOp[], sent: DocxOp[]) {
