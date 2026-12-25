@@ -1,6 +1,7 @@
 /**
  * Text typed at the same moment as someone else changes the table it is in, pastes a table into its paragraph or
- * deletes across a table (#150): it stays, whichever of the two the hub has first, unless its place was taken away.
+ * deletes across a table (#150): it stays, whichever of the two the hub has first. Only what is typed in a cell that is
+ * taken away goes with it.
  */
 import { describe, expect, test } from 'bun:test'
 import { compact, startCollab } from '../src/collab'
@@ -127,7 +128,8 @@ const merge = (from: string, to: string): Act => (c) => {
   c.ed.input.lastSel = at(from, 0, to, 0)
   c.ed.mergeCells()
 }
-const type = (pa: number | string, o: number, text: string): Act => (c) => opInsert(c.ed, at(pa, o), text)
+/** `to`: over the text up to there */
+const type = (pa: number | string, o: number, text: string, to = o): Act => (c) => opInsert(c.ed, at(pa, o, pa, to), text)
 /** key by key, each an op of its own */
 const keys = (pa: number | string, o: number, text: string): Act => (c) => [...text].forEach((k, i) => opInsert(c.ed, at(pa, o + i), k))
 const remove = (s: Sel): Act => (c) => opDelete(c.ed, s)
@@ -167,7 +169,24 @@ const CASES: [string, Act, Act, string][] = [
   ['deleted across the table, typed after the first letter', remove(at(0, 1, 2, 1)), keys(0, 1, 'XYZ'), 'OXYZwo End'],
   ['deleted across the table, typed at the end of the last', remove(at(0, 1, 2, 1)), keys(2, 3, 'XYZ'), 'OwoXYZ End'],
   ['deleted across the table, typed at both', remove(at(0, 1, 2, 1)), all(type(0, 0, 'X'), type(2, 1, 'Y'), type(2, 4, 'Z')), 'XOYwoZ End'],
-  ['deleted across the table, typed in what goes', remove(at(0, 1, 2, 1)), all(type(0, 2, 'X'), type('1.0.0.0', 0, 'Y'), type(2, 0, 'Z')), 'Owo End'],
+  ['deleted across the table, typed in what goes of the first', remove(at(0, 1, 2, 1)), keys(0, 2, 'XYZ'), 'OXYZwo End'],
+  ['deleted across the table, typed at the end of the first', remove(at(0, 1, 2, 1)), type(0, 3, 'XYZ'), 'OXYZwo End'],
+  ['deleted across the table, typed in what goes of the last', remove(at(0, 1, 2, 1)), keys(2, 0, 'XYZ'), 'OXYZwo End'],
+  ['deleted across the table, typed in all that goes', remove(at(0, 1, 2, 1)), all(type(0, 2, 'X'), type('1.0.0.0', 0, 'Y'), type(2, 0, 'Z')), 'OXZwo End'],
+  ['deleted across the table, typed over what goes', remove(at(0, 1, 2, 1)), type(0, 1, 'XY', 3), 'OXYwo End'],
+  ['deleted across the table, typed over what stays and what goes', remove(at(0, 1, 2, 1)), all(type(0, 0, 'X', 2), type(2, 0, 'Y', 2)), 'XYo End'],
+  ['deleted across the table, some of it deleted by both, more typed after', remove(at(0, 1, 2, 1)), all(remove(at(0, 1, 0, 2)), type(0, 2, 'X'), type(0, 1, 'Y')), 'OYXwo End'],
+]
+
+const MORE = para('One') + para('Mid') + table([['a']]) + para('Und') + para('Two') + para('End')
+/** the same for a deletion with paragraphs between its ends, in `MORE` */
+const BETWEEN: [string, Act, string][] = [
+  ['typed in a paragraph that goes', keys(1, 1, 'XYZ'), 'OXYZwo End'],
+  ['typed at the start of it, before a letter like it', keys(1, 0, 'MN'), 'OMNwo End'],
+  ['typed over all of it', type(3, 0, 'XYZ', 3), 'OXYZwo End'],
+  ['typed everywhere: in the order of the document', all(keys(3, 3, 'UV'), keys(4, 0, 'TS'), keys(1, 0, 'MN'), type(0, 2, 'X'), type(1, 0, 'K'), type(0, 4, 'Q'), type(4, 5, 'Z')), 'OXQKMNUVTSwoZ End'],
+  ['typed and some of that deleted', all(type(1, 1, 'XYZ'), remove(at(1, 2, 1, 5))), 'OXwo End'],
+  ['bold and typing', all(bold(at(1, 0, 1, 3)), type(1, 1, 'X'), bold(at(3, 0, 3, 3))), 'OXwo End'],
 ]
 
 describe('collab docx: typing under a change of blocks', () => {
@@ -176,13 +195,42 @@ describe('collab docx: typing under a change of blocks', () => {
       for (const first of ['Ann', 'Bob'] as const) await race(BODY, first, ann, bob, (_a, _b, check) => check(want))
     }, 30_000)
 
+  for (const [name, bob, want] of BETWEEN)
+    test(`deleted across a table and paragraphs, ${name}`, async () => {
+      for (const first of ['Ann', 'Bob'] as const) await race(MORE, first, remove(at(0, 1, 4, 1)), bob, (_a, _b, check) => check(want))
+    }, 30_000)
+
+  test('typed in a paragraph with a page break in it, which goes', async () => {
+    const body = para('One') + '<w:p><w:r><w:t>Mi</w:t></w:r><w:r><w:br w:type="page"/></w:r><w:r><w:t>dd</w:t></w:r></w:p>' + table([['a']]) + para('Two') + para('End')
+    for (const first of ['Ann', 'Bob'] as const)
+      for (const part of [1, 2]) await race(body, first, remove(at(0, 1, 4, 1)), keys(part, 1, 'XYZ'), (_a, _b, check) => check('OXYZwo End'))
+  }, 30_000)
+
+  test('Enter in a paragraph that goes, and typing after it', async () => {
+    await race(MORE, 'Ann', remove(at(0, 1, 4, 1)), all(enter(1, 1), type(2, 0, 'X')), (_a, _b, check) => check('Owo Xid End'))
+    const bob = all(type(3, 1, 'X'), enter(3, 2), type(4, 0, 'Y'))
+    await race(MORE, 'Ann', remove(at(0, 1, 4, 1)), bob, (_a, _b, check) => check('OXwo Ynd End'))
+    // (the deletion ends at a paragraph it did not find there, as before)
+    await race(MORE, 'Bob', remove(at(0, 1, 4, 1)), bob, (_a, _b, check) => check('OXwo Ynd Two End'))
+  }, 30_000)
+
+  test('a look given to text that goes puts none of it back', async () => {
+    const [b, none] = [(pa: number, o: number, p: number) => bold(at(pa, o, pa, p)), '']
+    for (const first of ['Ann', 'Bob'] as const)
+      for (const [act, left] of [[b(0, 0, 3), 'O'], [b(0, 1, 3), none], [b(1, 0, 3), none], [b(4, 0, 3), 'wo'], [bold(at(3, 0, 4, 3)), first === 'Bob' ? 'wo' : none]] as [Act, string][])
+        await race(MORE, first, remove(at(0, 1, 4, 1)), act, async (x, y, check) => {
+          await check('Owo End')
+          expect([boldText(x), boldText(y)]).toEqual([left, left])
+        })
+  }, 30_000)
+
   test('equal characters next to the cut: the text is where it was typed', async () => {
     const body = para('The cat') + table([['a']]) + para('The dog') + para('End')
     for (const first of ['Ann', 'Bob'] as const) {
       // (`T` + `he dog`: read from the texts, the cut was before `dog`)
       await race(body, first, remove(at(0, 1, 2, 1)), type(2, 2, 'X'), (_a, _b, check) => check('ThXe dog End'))
       await race(body, first, remove(at(0, 1, 2, 1)), remove(at(2, 1, 2, 3)), (_a, _b, check) => check('T dog End'))
-      await race(body, first, remove(at(0, 1, 2, 1)), type(0, 3, 'X'), (_a, _b, check) => check('The dog End'))
+      await race(body, first, remove(at(0, 1, 2, 1)), type(0, 3, 'X'), (_a, _b, check) => check('TXhe dog End'))
     }
   }, 30_000)
 
@@ -249,8 +297,21 @@ describe('collab docx: typing under a change of blocks', () => {
     for (const first of ['Ann', 'Bob'] as const) {
       await race(BODY, first, undo, all(keys(4, 2, 'XYZ'), type(2, 0, 'V')), (_a, _b, check) => check('One [a|b;c|d] VTwoXYZ End'), paste(2, 1))
       await race(BODY, first, undo, all(keys(0, 3, 'XYZ'), type(0, 0, 'V')), (_a, _b, check) => check('VOne [a|b;c|d] TwoXYZ End', false), remove(at(0, 1, 2, 1)))
+      // (the paragraph typed in goes again: with a half of the text in it, or empty)
+      await race(BODY, first, undo, keys(4, 0, 'XYZ'), (_a, _b, check) => check('One [a|b;c|d] TXYZwo End'), paste(2, 1))
+      await race(BODY, first, undo, keys(4, 0, 'XYZ'), (_a, _b, check) => check('One [a|b;c|d] TwoXYZ End'), paste(2, 3))
       await race(BODY, first, undo, keys('1.0.0.0', 1, 'XYZ'), (_a, _b, check) => check('One [aXYZ|b;c|d] Two End'), tableOp('1.0.0.0', 'rowBelow'))
     }
+  }, 30_000)
+
+  test('typed in what goes at the same moment as the redo of a deletion', async () => {
+    const [twice, redo]: [Act, Act] = [(c) => (remove(at(0, 1, 4, 1))(c), c.ed.undo()), (c) => c.ed.redo()]
+    for (const first of ['Ann', 'Bob'] as const) await race(MORE, first, redo, all(keys(1, 1, 'XYZ'), type(0, 3, 'V')), (_a, _b, check) => check('OVXYZwo End'), twice)
+  }, 30_000)
+
+  test('Enter in the paragraph, sequenced after the paste or the deletion: no text is there twice, none is lost', async () => {
+    await race(BODY, 'Ann', paste(2, 1), all(enter(2, 2), type(3, 0, 'X')), (_a, _b, check) => check('One [a|b;c|d] T X [t] wo End'))
+    await race(BODY, 'Ann', remove(at(0, 1, 2, 1)), all(enter(0, 3), type(1, 0, 'X')), (_a, _b, check) => check('Owo X End'))
   }, 30_000)
 
   test('Enter in the paragraph, sequenced before the paste or the deletion: no text is there twice, none is lost', async () => {
@@ -280,7 +341,7 @@ describe('collab docx: typing under a change of blocks', () => {
     const old: DocxOp = { t: 'blocks', before: [{ p: 1 }], prev: null, next: [p(1, 'T'), p(9, 'wo')], set: [1] }
     expect(t.transform(old, typed)).toBe(old)
     expect(t.transform(typed, old)).toBe(typed)
-    for (const moved of [5, [5], [[1, 0, 'x', 1, 0]], [[1, -1, 4, 1, 0]], [[1, 0, 9e15, 77, 0]], [[1, 0, 1, 1]]]) {
+    for (const moved of [5, [[1, 0, 0, 1, 7]], [[1, 3, 3, 1, 7], [1, 2, 2, 1, 0]], [5], [[1, 0, 'x', 1, 0]], [[1, -1, 4, 1, 0]], [[1, 0, 9e15, 77, 0]], [[1, 0, 1, 1]]]) {
       const bad = { ...old, moved, into: moved, cells: true } as unknown as DocxOp
       expect(() => t.transform(bad, typed)).not.toThrow()
       expect(() => t.transform(typed, bad)).not.toThrow()

@@ -266,10 +266,11 @@ export interface Moved {
 }
 
 /**
- * a model change: contiguous paragraphs replaced (`over`: more of them than their texts tell, see `replacedAlike`), or
- * top-level blocks replaced (`moved`: with text that went from one paragraph to another)
+ * a model change: contiguous paragraphs replaced (`over`: more of them than their texts tell, see `replacedAlike`;
+ * `head`: how many characters stand before what it put, see `ReplaceOpts.keep`), or top-level blocks replaced (`moved`:
+ * with text that went from one paragraph to another)
  */
-export type DocxCommit = { kind: 'paras'; before: Paragraph[]; next: Paragraph[]; over?: boolean } | { kind: 'blocks'; bi: number; before: Block[]; next: Block[]; moved?: Moved }
+export type DocxCommit = { kind: 'paras'; before: Paragraph[]; next: Paragraph[]; over?: boolean; head?: number } | { kind: 'blocks'; bi: number; before: Block[]; next: Block[]; moved?: Moved }
 
 /**
  * The list a paragraph is in: what the last edit of it asks for (`pd.list`) while the worker has not said yet what the
@@ -419,7 +420,8 @@ export class DocxEditor implements RichHost<Paragraph> {
     // parts of a paragraph split around a page break share its pid: the worker regenerates whole paragraphs only
     const part = (i: number, p: Paragraph) => this.st.blocks[i]?.t === 'p' && (this.st.blocks[i] as Paragraph).pid === p.pid
     if (part(a[0] - 1, first) || part(b[0] + 1, last)) return null
-    this.movesText([first, last], [[first.pid!, linesOf([first]).slice(0, s.o) + linesOf([last]).slice(e.o)]], s.o)
+    const between = this.st.blocks.slice(a[0] + 1, b[0]).filter((x): x is Paragraph => x.t === 'p' && x.pid !== undefined)
+    this.movesText([first, ...between, last], [[first.pid!, linesOf([first]).slice(0, s.o) + linesOf([last]).slice(e.o)]], s.o)
     const runs = normalize([...splitRuns(first.runs as RRun[], s.o)[0], ...splitRuns(last.runs as RRun[], e.o)[1]])
     const keep = this.st.blocks.slice(a[0] + 1, b[0]).filter((x) => x.t === 'sect')
     this.replaceBlocks(a[0], b[0] - a[0] + 1, [this.join(first, last, runs), ...keep], { a: s, f: s })
@@ -570,7 +572,7 @@ export class DocxEditor implements RichHost<Paragraph> {
     this.commit(pas[0], before, next, opts.want)
     // (with the parts that went to another paragraph, as they were and are: what puts the edit back, a collaboration
     // rebase, puts them back as they were, not with the id they took)
-    this.onCommit?.({ kind: 'paras', before: [...before, ...moved.map((m) => m[0])], next: [...next, ...moved.map((m) => m[1])], over: overAlike(before, next, opts.keep) })
+    this.onCommit?.({ kind: 'paras', before: [...before, ...moved.map((m) => m[0])], next: [...next, ...moved.map((m) => m[1])], over: overAlike(before, next, opts.keep), head: opts.keep?.[0] })
     // a collaborator's paragraphs may come with the look a style had before it changed
     if (opts.label === 'collab') this.catchUp()
     this.pendingSel = sel
@@ -1668,7 +1670,7 @@ export class DocxEditor implements RichHost<Paragraph> {
   /** … the text of `from` cut at `at`, and what is made of it: paragraphs and their text */
   private movesText(from: Paragraph[], to: [pid: number, text: string][], at: number) {
     const cut = textDiff(linesOf(from), to.map(([, text]) => text).join('\n'))
-    this.moving = { from: from.map((p) => p.pid!), to: to.map(([pid]) => pid), slack: (cut?.at ?? at) - at }
+    this.moving = { from: [...new Set(from.map((p) => p.pid!))], to: to.map(([pid]) => pid), slack: (cut?.at ?? at) - at }
   }
 
   /**
