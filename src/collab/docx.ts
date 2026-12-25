@@ -134,6 +134,20 @@ export function isSharedCall(method: unknown, args: unknown): method is keyof Me
   return !!check && Array.isArray(args) && check(args)
 }
 
+const count = (x: unknown) => Number.isSafeInteger(x) && (x as number) >= 0
+const runList = (x: unknown) => Array.isArray(x) && x.every((r) => isObj(r) && (r.t !== 'text' || typeof r.text === 'string'))
+
+const isPara = (p: unknown) => isObj(p) && p.t === 'p' && typeof p.pid === 'number' && runList(p.runs)
+
+/** whether a change of the document's blocks is of the shape an editor gives it (see `Adapter.takes`) */
+function isChange(op: { t?: unknown } & Record<string, unknown>): boolean {
+  const list = (x: unknown, is: (x: unknown) => boolean) => Array.isArray(x) && x.every(is)
+  if (op.t === 'text') return typeof op.pid === 'number' && count(op.at) && count(op.del) && runList(op.ins)
+  if (op.t === 'paras') return list(op.before, (p) => typeof p === 'number') && (op.before as unknown[]).length > 0 && (op.base == null || list(op.base, (t) => typeof t === 'string')) && list(op.next, isPara)
+  if (op.t === 'blocks') return list(op.before, isObj) && list(op.next, (b) => isObj(b) && (b.t === 'p' ? runList(b.runs) : b.t !== 'tbl' || list(b.rows, (row) => isObj(row) && list(row.cells, (c) => isObj(c) && Array.isArray(c.blocks)))))
+  return true
+}
+
 const IMAGE_EXT = /^[a-z0-9]{1,8}$/i
 
 /** throws for a resource / call op that is not of the shape `fetchRes` hands to the worker */
@@ -691,6 +705,10 @@ export class DocxCollab implements Adapter<DocxOp> {
 
   // ---------------------------------------------------------------- adapter
 
+  takes(op: DocxOp): boolean {
+    return isObj(op) && isChange(op)
+  }
+
   transform(op: DocxOp, prior: DocxOp, seen = false): DocxOp | null {
     if (op.t === 'paras' && prior.t === 'text') return parasOverText(op, prior)
     if (op.t === 'paras' && prior.t === 'paras') return parasOverParas(op, prior, seen)
@@ -847,20 +865,25 @@ export class DocxCollab implements Adapter<DocxOp> {
   }
 
   /** what a collaborator's ops replaced, told to the editor for the undo of its steps: see `DocxEditor.remoteCuts` */
-  landed(ops: (DocxOp | null)[], were: DocxOp[]) {
+  landed(ops: (DocxOp | null)[], were: DocxOp[], sent: DocxOp[]) {
     if (!this.host) return
     const gone = (op: DocxOp) => (op.t === 'text' ? op.del : op.t === 'paras' ? (editOf(op)?.cuts.reduce((n, [, del]) => n + del, 0) ?? NaN) : 0)
     this.ed.remoteCuts(
-      ops.flatMap((op, i): { pids: number[]; edit?: Theirs | null }[] => {
-        const x = op ?? were[i]
-        const pids = this.touched(x.t === 'blocks' ? { ...x, prev: null } : x).flatMap((k) => (k[0] === 'p' ? [Number(k.slice(1))] : []))
-        if (!pids.length) return []
+      ops.flatMap((op, i): { pids: number[]; edit?: Theirs | null; shared?: boolean; past?: true }[] => {
+        const was = were[i]
+        const of = (x: DocxOp) => this.touched(x.t === 'blocks' ? { ...x, prev: null } : x).flatMap((k) => (k[0] === 'p' ? [Number(k.slice(1))] : []))
+        const pids = of(op ?? was)
+        // (the paragraphs it is not of any more, a step here having taken them away: when that is undone they are there as it left them)
+        const older = op && op !== was ? of(was).filter((pid) => !pids.includes(pid)) : []
+        if (!pids.length && !older.length) return []
         // (some of what they deleted a step here had deleted too: what that one gives back is not told from the step)
-        if (!op || gone(were[i]) !== gone(op)) return [{ pids, edit: null }]
-        if (op.t === 'text') return [{ pids, edit: Array.isArray(op.ins) ? op : null }]
+        if (!op || gone(was) !== gone(op)) return [{ pids: [...pids, ...older], edit: null }]
+        const shared = gone(sent[i]) !== gone(op)
+        const past = shared && older.length ? [{ pids: older, shared, past: true as const }] : []
+        if (op.t === 'text') return [{ pids, edit: op, shared }, ...past]
         const edit = op.t === 'paras' ? editOf(op) : undefined
-        const was = op !== were[i] && were[i].t === 'paras' ? editOf(were[i]) : undefined
-        return [{ pids, edit: edit && { ...edit, ...(was ? { was: putAt(was) ?? [0, 0] } : {}) } }]
+        const first = op !== was && was.t === 'paras' ? editOf(was) : undefined
+        return [{ pids, shared, edit: edit && { ...edit, ...(first ? { was: putAt(first) ?? [0, 0] } : {}) } }, ...past]
       }),
     )
   }

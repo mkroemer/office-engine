@@ -14,7 +14,7 @@ import { htmlToParas, type PastedCell, type PastedPara } from '../../core/html'
 import { docxBodyHtml, docxToText } from '../file/text'
 import { cellsIn, deleteCol, deleteRow, distributeCols, gridOf, insertCol, insertRow, mergeCells, newTable, notElsewhere, patchCells, rectOf, sameBlock, setBorders, tableFromRows, unmergeCell, type BorderPreset, type CellRect } from './tables'
 import { changeSpans, hasChanges, resolveRuns, trackEdit } from './track'
-import { fits, mergeStep, spread, type Theirs } from './merge'
+import { fits, headOf, mergeStep, spread, type Theirs } from './merge'
 import type { Lines } from './paginate'
 import { collapsed, deleteRange, formatRange, linkSpan, markRange, normalize, placeAfter, plen, rebaseRuns, replacedAlike, rlen, runAt, runsText, shiftPa, splitRuns, stillIn, textDiff, type Pos, type RRun, type Sel } from '../edit/rich'
 
@@ -957,8 +957,8 @@ export class DocxEditor implements RichHost<Paragraph> {
   private remoteLast = 0
   /** paragraph → when it was last changed here */
   private ownAt = new Map<number, number>()
-  /** the changes collaborators made of paragraphs, in order; no `edit`: what it did to those is not known; null: it deleted text a step here had deleted too */
-  private theirs: { t: number; pids: number[]; edit?: Theirs | null }[] = []
+  /** the changes collaborators made of paragraphs, in order; no `edit`: what it did to those is not known; null: it deleted text the last step here had deleted too (`shared`: one before that); `past`: paragraphs the last step here had taken away from under it */
+  private theirs: { t: number; pids: number[]; edit?: Theirs | null; shared?: boolean; past?: true }[] = []
   /** when `theirs` was last added to, and until when it has not all */
   private told = 0
   private untold = 0
@@ -993,7 +993,7 @@ export class DocxEditor implements RichHost<Paragraph> {
   }
 
   /** what a collaborator's edits replaced (collaboration hook), as changes of the document with all edits made here in it */
-  remoteCuts(edits: { pids: number[]; edit?: Theirs | null }[]) {
+  remoteCuts(edits: { pids: number[]; edit?: Theirs | null; shared?: boolean; past?: true }[]) {
     const t = ++this.tick
     for (const x of edits) {
       this.theirs.push({ t, ...x })
@@ -1100,7 +1100,10 @@ export class DocxEditor implements RichHost<Paragraph> {
   private asLeft(pas: string[], list: Paragraph[], to: Paragraph[]): boolean {
     const alike = to.length === list.length && to.every((p, i) => p.pid === list[i].pid)
     return pas.every((pa, i) => {
-      const now = runsText(this.para(pa)!.runs as RRun[])
+      const p = this.para(pa)!
+      const now = runsText(p.runs as RRun[])
+      // (a part after a page break that is a paragraph of its own by now, or the other way round)
+      if (!p.pb !== !list[i].pb) return false
       return now === runsText(list[i].runs as RRun[]) || (alike && now === runsText(to[i].runs as RRun[]))
     })
   }
@@ -1308,8 +1311,11 @@ export class DocxEditor implements RichHost<Paragraph> {
     // (they deleted some of the same text; or the step puts text back, and where it goes is not told from the text)
     const theirs = this.theirs.filter((x) => x.t > (e.at ?? 0) && x.pids.includes(from[0].pid!))
     const puts = cur?.runs.length && textDiff(runsText(from[0].runs as RRun[]), runsText(to[0].runs as RRun[]))?.ins
-    if (theirs.some((x) => x.edit === null) || (puts && spread(theirs.flatMap((x) => x.edit ?? []), from[0].pid!))) return undefined
-    if (!cur || !this.holds(e, from[0], to[0])) return undefined
+    const last = (this.ownAt.get(from[0].pid!) ?? 0) <= (e.at ?? 0)
+    if (theirs.some((x) => x.edit === null || (x.shared && !last)) || (puts && spread(theirs.flatMap((x) => x.edit ?? []), from[0].pid!))) return undefined
+    // (the step's part after a page break is in this one only when they took out the break, and made none)
+    const longer = theirs.map(({ edit: x }) => (x && 'next' in x ? x.next.length - x.before.length : 0))
+    if (!cur || (!cur.pb !== !from[0].pb && !(Math.min(...longer) < 0 && Math.max(...longer) <= 0)) || !this.holds(e, from[0], to[0])) return undefined
     const r = rebaseRuns(cur.runs as RRun[], from[0].runs as RRun[], to[0].runs as RRun[])
     if (!r) return undefined
     const next: Paragraph = { ...cur, runs: r.runs as Paragraph['runs'], edited: true }
@@ -1324,31 +1330,39 @@ export class DocxEditor implements RichHost<Paragraph> {
     const since = e.at ?? 0
     if (since < this.untold) return undefined
     const theirs = this.theirs.filter((x) => x.t > since)
-    const hit = (pids: number[]) => theirs.filter((x) => !x.edit && x.pids.some((pid) => pids.includes(pid)))
+    // (changed here too since: theirs are not of what the step left)
+    const later = (pids: number[]) => pids.some((pid) => (this.ownAt.get(pid) ?? 0) > since)
+    const hit = (pids: number[]) => theirs.filter((x) => !x.edit && !x.past && x.pids.some((pid) => pids.includes(pid)))
     // (what one of theirs did is not known: the step is made if all is as it left it, see `fits`)
-    const unknown = hit([...from, ...to].map((p) => p.pid!)).length > 0
-    const m = e.keep && mergeStep(from, to, unknown ? [] : theirs.flatMap((x) => x.edit ?? []), e.keep)
+    const all = [...from, ...to].map((p) => p.pid!)
+    const unknown = later(all) || hit(all).length > 0
+    const edits = unknown ? [] : theirs.flatMap((x) => x.edit ?? [])
+    // (of a part after a page break: theirs are of the paragraph from its start)
+    const head = from[0].pb && to[0]?.pb && e.part ? headOf(edits, from[0].pid!, e.part) : []
+    const m = e.keep && mergeStep([...head, ...from], [...head, ...to], edits, [head.reduce((n, p) => n + plen(p.runs as RRun[]) + 1, e.keep[0]), e.keep[1]])
     if (!m) return undefined
     const { before, next, base, cuts } = m.edit
-    // (changed here too since: theirs are not of what the step left)
+    const moved = m.moved || head.length > 0
     const pids = [...from, ...next].map((p) => p.pid!).concat(before)
-    if (pids.some((pid) => (this.ownAt.get(pid) ?? 0) > since) || hit(pids).some((x) => x.edit === null || !unknown)) return undefined
+    if ((!unknown && later(pids)) || hit(pids).some((x) => x.edit === null || !unknown)) return undefined
     // (the same text, but it may be another's by now, see `holds`)
     if (unknown && cuts.some(([, del]) => del) && from.some((p) => this.lostSince(p.pid, since))) return undefined
     // (one it brings back is there already: a collaborator's edit brought it back)
     if (this.standing(next.filter((p) => !before.includes(p.pid!))).size) return undefined
     // (theirs are of all the parts of a paragraph a page break cuts)
-    const pa = m.moved ? this.locate(before[0])[0]?.pa : where
-    if (pa === undefined || (m.moved && this.para(shiftPa(pa, before.length))?.pid === before[before.length - 1])) return undefined
+    const pa = moved ? this.locate(before[0])[0]?.pa : where
+    if (pa === undefined || (moved && this.para(shiftPa(pa, before.length))?.pid === before[before.length - 1])) return undefined
     const at = before.map((_, i) => shiftPa(pa, i))
     const cur = at.map((x) => this.para(x))
+    // (what was a part after a page break is a paragraph of its own by now, or the other way round)
+    if (cur.some((p, i) => !p?.pb !== (moved ? !i || before[i] !== before[i - 1] : !from[i].pb)) || !cur[0]!.pb !== !next[0].pb) return undefined
     if (!fits(m.edit, cur)) return undefined
     const caret = { pa: shiftPa(pa, m.at.j), o: m.at.o }
     const sel = { a: caret, f: caret }
     const [x, del] = cuts[0]
     const keep: [number, number] | undefined = cuts.length === 1 ? [x, base.reduce((n, t) => n + t.length + 1, -1) - x - del] : undefined
     this.replace(at, next, sel, { history: false, label: 'undo', want: true, keep })
-    return { ...e, pas: at, before: next, after: cur, selBefore: sel, selAfter: sel, at: ++this.tick, keep, ...(m.moved ? { part: undefined } : {}) }
+    return { ...e, pas: at, before: next, after: cur, selBefore: sel, selAfter: sel, at: ++this.tick, keep, ...(moved ? { part: undefined } : {}) }
   }
 
   // the state published while an entry is applied comes before its move to the other stack: publish again after

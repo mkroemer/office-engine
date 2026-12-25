@@ -380,6 +380,67 @@ describe('collab docx: an undo that takes nothing of the other person along, or 
       })
   })
 
+  test('two steps up to and over a page break, all of it deleted by the other: the file is what the editor shows', async () => {
+    for (const first of orders)
+      await room(para('ab') + CUT('cd', 'ef') + para('g'), 2, async (cs, hub, src) => {
+        await race(cs, first, [all(del(2, 0, 2, 2), back(1)), del(1, 0, 2, 2)])
+        for (const k of ['undo', 'undo', 'redo', 'redo'] as const) {
+          cs[0].ed[k]()
+          await settle(cs)
+          const now = said(cs[0].st.blocks)
+          expect(now.join('')).toBe('abg')
+          await same(cs, now, hub, src)
+        }
+      })
+  })
+
+  test('a join undone after the other took the part after the page break, or split it off: not back in the file', async () => {
+    for (const [b, want] of [[del(0, 2, 1, 2), ['ab', 'cd', 'g']], [enter(0, 2), ['ab', 'cd', '', '^ef', 'g']]] as const)
+      await room(para('ab') + CUT('cd', 'ef') + para('g'), 2, async (cs, hub, src) => {
+        del(0, 2, 1, 2)(cs[0])
+        await settle(cs)
+        b(cs[1])
+        await settle(cs)
+        cs[0].ed.undo()
+        await settle(cs)
+        await same(cs, [...want], hub, src)
+      })
+  })
+
+  test('one undoes a join, the other a deletion there: the text goes to its own paragraph, or the step is left out', async () => {
+    const undo = (who: number) => [who, (c: Copy) => c.ed.undo()] as const
+    const DOC = body('ab', 'cd', 'ef', 'gh')
+    for (const [doc, steps, want] of [
+      [DOC, [[0, back(2)], [1, del(1, 2, 2, 1)], undo(0), undo(1)], ['ab', 'cd', 'h']],
+      [DOC, [[0, back(1)], [1, del(0, 2, 0, 3)], undo(1), undo(0)], ['ab', 'cd', 'ef', 'gh']],
+      [para('ab') + CUT('cd', 'ef') + para('gh'), [[0, back(2)], [1, del(1, 2, 2, 1)], undo(0), undo(1)], ['ab', 'cd', '^h']],
+    ] as [string, [number, Step][], string[]][])
+      await room(doc, 2, async (cs, hub, src) => {
+        for (const [who, step] of steps) {
+          step(cs[who])
+          await settle(cs)
+        }
+        await same(cs, want, hub, src)
+      })
+  })
+
+  test('two steps, and an Enter of the other at the end of what they are of: both are undone', async () => {
+    for (const [doc, a, b, want] of [
+      [body('ab', 'cdef', 'gh'), all(enter(1, 3), del(0, 0, 2, 0)), enter(1, 4), ['ab', 'cdef', '', 'gh']],
+      [para('ab') + CUT('cd', 'ef') + para('gh'), all(enter(2, 1), del(0, 0, 3, 0)), enter(2, 2), ['ab', 'cd', '^ef', '', 'gh']],
+    ] as const)
+      for (const first of orders)
+        await room(doc, 2, async (cs, hub, src) => {
+          await race(cs, first, [a, b])
+          await same(cs, ['f', '', 'gh'], hub, src)
+          for (const _ of 'aa') {
+            cs[0].ed.undo()
+            await settle(cs)
+          }
+          await same(cs, [...want], hub, src)
+        })
+  })
+
   test('a paragraph made a list item, and Enter at its end: both are items', async () => {
     for (const first of orders)
       for (const [step, want] of [[enter(0, 5), ['Alpha', '']], [all(enter(0, 5), type(1, 0, 'X')), ['Alpha', 'X']], [enter(0, 0), ['', 'Alpha']]] as const)
@@ -397,9 +458,10 @@ describe('collab docx: an undo that takes nothing of the other person along, or 
  * the other or at the same moment, then undo and redo by either. (Of all these the tests take one in `every`.)
  */
 describe('collab docx: a step of each at any place, then undo and redo', () => {
-  /** [x, y) of the text deleted, `|` being the start of a paragraph, or a split at x */
+  /** [x, y) of the text deleted, `|` being the start of a paragraph and `^` a page break, or a split at x */
   type Edit = [x: number, y?: number]
   const TEXT = 'ab|cd|ef|gh'
+  const isStart = (c: string) => c === '|' || c === '^'
   const place = (c: Copy, g: number): [number, number] => {
     for (const [i, b] of c.st.blocks.entries()) {
       if (b.t !== 'p') continue
@@ -410,7 +472,7 @@ describe('collab docx: a step of each at any place, then undo and redo', () => {
     throw new Error('no such place')
   }
   const edit = (c: Copy, [x, y]: Edit) => (y === undefined ? enter(...place(c, x))(c) : del(...place(c, x), ...place(c, y))(c))
-  const textOf = (blocks: Block[]) => said(blocks).filter((t) => t !== '[sect]').join('|')
+  const textOf = (blocks: Block[]) => said(blocks).filter((t) => t !== '[sect]').join('|').replaceAll('|^', '^')
   const tick = () => new Promise<void>((r) => setImmediate(r))
   const quiet = async (cs: Copy[]) => {
     for (let i = 0; i < 3000; i++) {
@@ -422,16 +484,23 @@ describe('collab docx: a step of each at any place, then undo and redo', () => {
     throw new Error('did not settle')
   }
 
-  async function run(src: Blob, mode: 'settled' | 'A first' | 'B first', edits: [Edit, Edit], order: number[]) {
+  /** steps of A (the first ones) and one of B (the last), then an undo or redo by each of `order`; how many were left out */
+  async function run(src: Blob, doc: string, mode: 'settled' | 'A first' | 'B first', edits: Edit[], order: number[]) {
     const hub = new CollabHub()
     const cs = [await join(hub, 'A', src), await join(hub, 'B', src)]
     for (const c of cs) c.wire.ms = 0
     await quiet(cs)
     // all there ever was, in order: `by` the split that made it, `gone` the deletions it was in; and the steps in force
-    const all: { c: string; by?: number; gone: number[] }[] = [...TEXT].map((c) => ({ c, gone: [] }))
-    const on = [true, true]
-    const there = () => all.filter((e) => (e.by === undefined || on[e.by]) && !e.gone.some((w) => on[w]))
-    const step = (w: number, [x, y]: Edit, seen: typeof all) => {
+    const all: { c: string; by?: number; gone: number[] }[] = [...doc].map((c) => ({ c, gone: [] }))
+    const on = edits.map(() => false)
+    const there = (but?: number) => all.filter((e) => (e.by === undefined || (on[e.by] && e.by !== but)) && !e.gone.some((w) => on[w] && w !== but))
+    const last = edits.length - 1
+    /** step `w`, of the text as its author sees it */
+    const step = (w: number, seen: typeof all) => {
+      const [x, y] = edits[w].map((g) => Math.min(g!, seen.length)) as Edit
+      if (x === y) return
+      edit(cs[w < last ? 0 : 1], [x, y] as Edit)
+      on[w] = true
       if (y === undefined) all.splice(x < seen.length ? all.indexOf(seen[x]) : all.length, 0, { c: '|', by: w, gone: [] })
       else for (const e of seen.slice(x, y)) e.gone.push(w)
     }
@@ -440,63 +509,75 @@ describe('collab docx: a step of each at any place, then undo and redo', () => {
       expect([what, texts[1]]).toEqual([what, texts[0]])
       return texts[0]
     }
-    const what = `${mode} ${JSON.stringify(edits)}`
-    if (mode === 'settled') {
-      edit(cs[0], edits[0])
-      step(0, edits[0], there())
+    const files = async (what: string) => {
+      const late = await join(hub, 'C', src)
+      late.wire.ms = 0
+      await quiet([...cs, late])
+      for (const c of [...cs, late]) {
+        const again = await load(await c.client.call('save'))
+        expect([what, said(c.st.blocks), said(again.st.blocks)]).toEqual([what, said(cs[0].st.blocks), said(cs[0].st.blocks)])
+        again.client.destroy()
+      }
+      late.collab.close()
+      late.client.destroy()
       await quiet(cs)
-      // (what the first deleted is not there for the second)
-      const seen = there()
-      const second = edits[1].map((g) => Math.min(g!, seen.length)) as Edit
-      if (second[0] !== second[1]) {
-        edit(cs[1], second)
-        step(1, second, seen)
-      } else on[1] = false
-    } else {
-      const seen = there()
-      for (const w of mode === 'A first' ? [0, 1] : [1, 0]) edit(cs[w], edits[w])
-      for (const w of [0, 1]) step(w, edits[w], seen)
     }
+    const what = `${mode} ${JSON.stringify(edits)}`
+    const seen = there()
+    if (mode === 'B first') step(last, seen)
+    for (let w = 0; w < last; w++) step(w, there(last))
+    if (mode === 'settled') await quiet(cs)
+    if (mode !== 'B first') step(last, mode === 'settled' ? there() : seen)
     await quiet(cs)
     let text = await now(what)
     expect([what, text]).toEqual([what, there().map((e) => e.c).join('')])
     let did = ''
     let left = 0
-    const idle = !on[1]
-    for (const w of order) {
-      if (w && idle) continue
+    const [done, undone] = [[edits.map((_, w) => w).filter((w) => w < last && on[w]), on[last] ? [last] : []], [[], []] as number[][]]
+    for (const who of order) {
+      const undo = done[who].length > 0
+      const w = (undo ? done : undone)[who].pop()
+      if (w === undefined) continue
       const was = text
-      cs[w].ed[on[w] ? 'undo' : 'redo']()
-      did += ` ${on[w] ? 'undo' : 'redo'} ${'AB'[w]}`
-      on[w] = !on[w]
+      const { ed } = cs[who]
+      const stack = (ed as unknown as { history: object[]; future: object[] })[undo ? 'future' : 'history']
+      const had = stack.length
+      ed[undo ? 'undo' : 'redo']()
+      const out = stack.length === had
+      did += ` ${undo ? 'undo' : 'redo'} ${'AB'[who]}`
+      on[w] = !undo
       await quiet(cs)
       text = await now(what + did)
+      if (doc.includes('^')) await files(what + did)
       const want = there()
-      const chars = text.replaceAll('|', '')
-      const exact = chars === want.map((e) => e.c).join('').replaceAll('|', '') && text.split('|').length === want.filter((e) => e.c === '|').length + 1
-      if (!exact && text === was) {
-        on[w] = !on[w]
+      const chars = text.replace(/[|^]/g, '')
+      const exact = chars === want.filter((e) => !isStart(e.c)).map((e) => e.c).join('') && text.split(/[|^]/).length === want.filter((e) => isStart(e.c)).length + 1
+      if (text === was && (out || !exact)) {
+        on[w] = undo
         left++
         continue
       }
-      if (mode === 'settled') expect([what + did, text, exact]).toEqual([what + did, text, true])
+      ;(undo ? undone : done)[who].push(w)
+      if (mode === 'settled') expect([what + did, `${text} for ${want.map((e) => e.c).join("")}`, exact]).toEqual([what + did, `${text} for ${want.map((e) => e.c).join("")}`, true])
       // (what both deleted comes back with the undo of one: nothing is lost that neither has deleted now, or there twice)
-      expect([what + did, chars]).toEqual([what + did, [...TEXT].filter((c) => c !== '|' && chars.includes(c)).join('')])
-      for (const e of want) if (e.c !== '|') expect([what + did, chars]).toEqual([what + did, expect.stringContaining(e.c)])
+      expect([what + did, chars]).toEqual([what + did, [...doc].filter((c) => !isStart(c) && chars.includes(c)).join('')])
+      for (const e of want) if (!isStart(e.c)) expect([what + did, chars]).toEqual([what + did, expect.stringContaining(e.c)])
     }
+    await files(what + did)
     for (const c of cs) {
-      const again = await load(await c.client.call('save'))
-      expect([what + did, said(again.st.blocks)]).toEqual([what + did, said(c.st.blocks)])
-      again.client.destroy()
       c.collab.close()
       c.client.destroy()
     }
     return left
   }
 
-  const places = Array.from({ length: TEXT.length + 1 }, (_, i) => i)
-  const edits = places.flatMap((x): Edit[] => [[x], ...places.slice(x + 1).map((y): Edit => [x, y])])
+  const editsOf = (n: number) => {
+    const places = Array.from({ length: n + 1 }, (_, i) => i)
+    return places.flatMap((x): Edit[] => [[x], ...places.slice(x + 1).map((y): Edit => [x, y])])
+  }
+  const edits = editsOf(TEXT.length)
   const orders = [0, 1, 2, 3, 4, 5, 6, 7].map((n) => [n & 1, (n >> 1) & 1, n >> 2])
+  const modes = ['settled', 'A first', 'B first'] as const
   const SECT = '<w:sectPr><w:type w:val="continuous"/><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>'
   for (const [name, sect, of, every] of [
     ['four paragraphs', '', edits, 41],
@@ -506,9 +587,18 @@ describe('collab docx: a step of each at any place, then undo and redo', () => {
     test(name, async () => {
       const src = await bareDocx([...TEXT.split('|')].map((t, i) => para(t, i === 1 ? sect : '')).join(''))
       let n = 0
-      for (const a of of)
-        for (const b of of)
-          if (n++ % every === 0) for (const mode of ['settled', 'A first', 'B first'] as const) await run(src, mode, [a, b], orders[Math.floor(n / every) % 8])
+      for (const a of of) for (const b of of) if (n++ % every === 0) for (const mode of modes) await run(src, TEXT, mode, [a, b], orders[Math.floor(n / every) % 8])
+    }, 60_000)
+
+  const CUTS = 'ab|cd^ef|gh'
+  for (const [name, steps, every] of [
+    ['a page break in the second paragraph', edits.map((a) => [a]), 83],
+    ['… and two steps of the one before it is sent', edits.flatMap((a) => editsOf(CUTS.length + (a[1] === undefined ? 1 : a[0] - a[1])).map((then) => [a, then])), 4999],
+  ] as const)
+    test(name, async () => {
+      const src = await bareDocx(para('ab') + CUT('cd', 'ef') + para('gh'))
+      let n = 0
+      for (const as of steps) for (const b of edits) if (n++ % every === 0) for (const mode of modes) await run(src, CUTS, mode, [...as, b], [...orders[Math.floor(n / every) % 8], 0])
     }, 60_000)
 })
 
@@ -542,23 +632,42 @@ describe('collab docx: ops of other editors', () => {
     }
   })
 
-  test('an odd op after a step here: its undo and what comes later go on', async () => {
+  test('an odd op, after a step here or at the same moment: its undo and what comes later go on', async () => {
     const log = console.error
     console.error = () => {}
+    const run = (r: unknown) => [{ t: 'p', pid: 1, ps: {}, runs: [r] }]
+    const odd: ({ t: string } & Record<string, unknown>)[] = [
+      { t: 'paras', before: [1], base: {}, next: null },
+      { t: 'paras', before: [1], base: ['Aeta'], next: run(null) },
+      { t: 'paras', before: [1], base: ['Aeta'], next: run({ t: 'text' }) },
+      { t: 'paras', before: null, next: run({ t: 'text', text: 'x' }) },
+      { t: 'text', pid: 1, at: 1, del: 1 },
+      { t: 'text', pid: 1, at: 1, del: 0, ins: [null] },
+      { t: 'text', pid: 1, at: 1, del: 0, ins: [{ t: 'text' }] },
+      { t: 'text', pid: 1, at: 'x', del: 1, ins: [{ t: 'text', text: 'X' }] },
+      { t: 'blocks', before: [], next: [null] },
+    ]
     try {
-      for (const odd of [{ t: 'paras', before: [1], base: {}, next: null }, { t: 'text', pid: 1, at: 1, del: 1 }, { t: 'blocks', before: [], next: [null] }])
-        await room(FOUR, 2, async (cs) => {
-          del(0, 1, 1, 1)(cs[0])
-          await settle(cs)
-          const { buffer } = cs[1].collab.session as unknown as { buffer: object[] }
-          buffer.push({ op: odd, applied: true })
-          type(1, 0, 'Z')(cs[1])
-          await settle(cs)
-          expect(said(cs[0].st.blocks)).toEqual(['Aeta', 'ZGamma', 'End'])
-          cs[0].ed.undo()
-          await settle(cs)
-          expect(said(cs[0].st.blocks).slice(-2)).toEqual(['ZGamma', 'End'])
-        })
+      for (const op of odd)
+        for (const later of [true, false])
+          await room(FOUR, 2, async (cs) => {
+            del(0, 1, 1, 1)(cs[0])
+            if (later) await settle(cs)
+            // (sent by B, whose editor does not know of it)
+            const { transport } = cs[1].collab.session as unknown as { transport: MemoryTransport }
+            const send = transport.send.bind(transport)
+            transport.send = (m) => send(m.t === 'ops' ? { ...m, ops: [op, ...m.ops] } : m)
+            type(later ? 1 : 2, 0, 'Z')(cs[1])
+            await settle(cs)
+            transport.send = send
+            expect([op, said(cs[0].st.blocks)]).toEqual([op, ['Aeta', 'ZGamma', 'End']])
+            cs[0].ed.undo()
+            await settle(cs)
+            expect([op, said(cs[0].st.blocks)]).toEqual([op, ['Alpha', 'Beta', 'ZGamma', 'End']])
+            type(0, 0, 'Y')(cs[0])
+            await settle(cs)
+            expect(said(cs[0].st.blocks)[0]).toStartWith('YA')
+          })
     } finally {
       console.error = log
     }

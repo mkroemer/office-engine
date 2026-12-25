@@ -37,6 +37,11 @@ export interface Adapter<Op> {
    */
   transform(op: Op, prior: Op, seen?: boolean): Op | null
   /**
+   * Whether an op another client sent is of a shape this adapter knows (default: any is). One that is not is left out of
+   * its batch before anything is done with it, by every client alike.
+   */
+  takes?(op: Op): boolean
+  /**
    * Async work before ops get applied (fetching resources, waiting for IME composition to end…),
    * so that `revert` / `apply` during a rebase can run without yielding to user input.
    */
@@ -62,10 +67,11 @@ export interface Adapter<Op> {
    */
   merged?(ops: Op[], prior: Op[], sent: Op[]): void
   /**
-   * A batch of another client is in the document: `ops` as they changed it with the pending local ops in it, `were` as
-   * each was before it was moved past the last local op that changed it (null: nothing of it was left to do)
+   * Ops of another client are in the document: `ops` as they changed it with the pending local ops in it (null: nothing
+   * was left to do), `were` as each was before it was moved past the last local op that changed it, `sent` as it came. Not
+   * those that failed.
    */
-  landed?(ops: (Op | null)[], were: Op[]): void
+  landed?(ops: (Op | null)[], were: Op[], sent: Op[]): void
   /** after a remote batch / rebase was applied (views refresh here) */
   settled?(): void
   /**
@@ -173,8 +179,6 @@ export class CollabSession<Op = unknown> {
   private hubDigests = false
   /** the last `rev` whose fingerprint was reported */
   private digested = -1
-  /** an op moved past a local one → as it was before the last such: see `Adapter.landed` */
-  private before = new WeakMap<object, Op>()
 
   constructor(
     private transport: Transport,
@@ -501,9 +505,10 @@ export class CollabSession<Op = unknown> {
     if (b.seq !== this.rev + 1) return this.fail(`Missed operations (${this.rev + 1}…${b.seq - 1})`)
     if (this.inflight && b.id === this.inflight.id) await this.ack(b)
     else {
-      const ops = this.canonical(b)
-      if (ops === null) return
-      await this.remote(ops)
+      const c = this.canonical(b)
+      if (c === null) return
+      const { ops } = c
+      await this.remote(ops, c.were, c.sent)
       this.log.push({ seq: b.seq, site: b.site, ops, id: b.id })
     }
     this.rev = b.seq
@@ -515,28 +520,33 @@ export class CollabSession<Op = unknown> {
     this.scheduleDigest()
   }
 
-  /** batch ops transformed against the concurrent batches sequenced before it */
-  private canonical(b: Batch): Op[] | null {
+  /** batch ops transformed against the concurrent batches sequenced before it; `were`: see `Adapter.landed` */
+  private canonical(b: Batch): { ops: Op[]; were: Op[]; sent: Op[] } | null {
     // (a batch of a hub that does not check what it relays: no list of ops is no ops)
-    const sent = Array.isArray(b.ops) ? (b.ops as Op[]) : []
+    const all = Array.isArray(b.ops) ? (b.ops as Op[]) : []
+    const sent = all.filter((op) => this.adapter.takes?.(op) ?? true)
+    if (sent.length < all.length) this.dropped(new Error('Collaboration: operation refused'), all)
     let ops = sent.map((o) => o as Op | null)
     if (b.base < b.seq - 1 && (this.log[0]?.seq ?? Infinity) > b.base + 1 && this.rev > b.base) {
       this.fail('Operation is too old to merge; reopen the document')
       return null
     }
     const prior: Op[] = []
+    const were = [...sent]
+    const gone: number[] = []
     for (const e of this.log) {
       if (e.seq <= b.base || e.site === b.site) continue
-      const were = ops
-      ops = this.over(ops, e.ops, e.site === this.site)
+      const ours = e.site === this.site && !!this.adapter.landed
+      const next = this.over(ops, e.ops, ours ? were : undefined)
+      if (ours) next.forEach((o, i) => o === null && ops[i] !== null && gone.push(i))
+      ops = next
       prior.push(...e.ops)
-      if (e.site !== this.site) continue
-      const gone = were.filter((o, i): o is NonNullable<typeof o> => o !== null && ops[i] === null)
-      if (gone.length) this.landed(gone, gone.map(() => null))
     }
-    const out = ops.filter(notNull)
-    if (prior.length) this.adapter.merged?.(out, prior, sent.filter((_, i) => ops[i] !== null))
-    return out
+    this.landed(gone.map(() => null), gone.map((i) => were[i]), gone.map((i) => sent[i]))
+    const left = <T>(list: T[]) => list.filter((_, i) => ops[i] !== null)
+    const out = left(ops) as Op[]
+    if (prior.length) this.adapter.merged?.(out, prior, left(sent))
+    return { ops: out, were: left(were), sent: left(sent) }
   }
 
   /**
@@ -544,38 +554,33 @@ export class CollabSession<Op = unknown> {
    * prior op goes through the ops of the batch one by one, as the later ones see it: two keys typed one after the
    * other, and another site's key typed between the two places, gave the second key after it. The sender (`remote`)
    * and every other client (`canonical`) compute the same: the room agrees.
-   * `ours`: one of the two is this client's, for `before`; `as`: gets each prior op as it is after `ops`.
+   * `opsWere`, `priorWere`: get each op of the one or the other as it was before the last one that changed it; `priorNow`:
+   * gets each prior op as it is after `ops`.
    */
-  private over(ops: (Op | null)[], prior: Op[], ours: boolean, as?: (Op | null)[]): (Op | null)[] {
+  private over(ops: (Op | null)[], prior: Op[], opsWere?: Op[], priorWere?: Op[], priorNow?: (Op | null)[]): (Op | null)[] {
     let out = ops
-    // `was` moved past an op is `now`
-    const moved = (was: Op, now: Op | null, own: boolean) => {
-      if (now === null || now === was) return
-      const old = own ? was : this.before.get(was as object)
-      if (old !== undefined) this.before.set(now as object, old)
-    }
-    for (const r of prior) {
+    prior.forEach((r, k) => {
       let seen: Op | null = r
-      out = out.map((o) => {
+      out = out.map((o, i) => {
         if (o === null || seen === null) return o
         const next = this.adapter.transform(o, seen)
         const after = this.adapter.transform(seen, o, true)
-        if (as) moved(seen, after, true)
-        else moved(o, next, ours)
+        if (opsWere && next !== o) opsWere[i] = o
+        if (priorWere && after !== seen) priorWere[k] = seen
         seen = after
         return next
       })
-      as?.push(seen)
-    }
+      priorNow?.push(seen)
+    })
     return out
   }
 
-  /** `ops`, of which `now` is left, are in the document */
-  private landed(ops: Op[], now: (Op | null)[]) {
+  /** see `Adapter.landed` */
+  private landed(ops: (Op | null)[], were: Op[], sent: Op[]) {
+    if (!ops.length) return
     try {
-      this.adapter.landed?.(now, now.map((o, i) => (o && this.before.get(o as object)) ?? ops[i]))
+      this.adapter.landed?.(ops, were, sent)
     } catch (e) {
-      // (an op of an odd shape: it was not applied either)
       console.error('[office-engine collab] remote op not followed', e)
     }
   }
@@ -626,27 +631,27 @@ export class CollabSession<Op = unknown> {
     }
   }
 
-  private async remote(ops: Op[]) {
+  private async remote(ops: Op[], were = ops, sent = ops) {
     await this.prepare(ops)
     const pending = [...(this.inflight?.items ?? []), ...this.buffer]
-    if (!pending.length) {
-      for (const op of ops) await this.applyRemote(op)
-      this.landed(ops, ops)
-      return
-    }
-    const as: (Op | null)[] = []
+    // each op as it changes the document with the pending ones in it, and as it was before it was moved past them
+    const now: (Op | null)[] = []
+    const was = [...were]
     const next = this.over(
       pending.map((it) => it.op),
       ops,
-      true,
-      as,
+      undefined,
+      this.adapter.landed && was,
+      now,
     )
     const applied = pending.filter((it) => it.applied && it.op).map((it) => it.op as Op)
     const rebase = next.some((o, i) => o !== pending[i].op) || (applied.length > 0 && (this.adapter.conflicts?.(applied, ops) ?? true))
     if (rebase) await this.revertAll(pending)
-    for (const op of ops) await this.applyRemote(op)
+    const done: boolean[] = []
+    for (const op of ops) done.push(await this.applyRemote(op))
     pending.forEach((it, i) => (it.op = next[i]))
-    this.landed(ops, as)
+    const took = <T>(list: T[]) => list.filter((_, i) => done[i])
+    this.landed(took(now), took(was), took(sent))
     if (!rebase) return
     for (const it of pending) {
       if (!it.op || (this.adapter.pessimistic?.(it.op) && !it.applied && it.done)) continue
@@ -654,13 +659,19 @@ export class CollabSession<Op = unknown> {
     }
   }
 
-  private async applyRemote(op: Op) {
+  /** whether it changed anything here */
+  private async applyRemote(op: Op): Promise<boolean> {
     try {
-      await this.adapter.apply(op, 'remote')
+      return (await this.adapter.apply(op, 'remote'))?.undo !== null
     } catch (e) {
-      console.error('[office-engine collab] remote op failed', e, op)
-      this.emit('error', e as Error)
+      this.dropped(e, op)
+      return false
     }
+  }
+
+  private dropped(e: unknown, op: unknown) {
+    console.error('[office-engine collab] remote op failed', e, op)
+    this.emit('error', e as Error)
   }
 
   /** our in-flight batch was sequenced */
