@@ -58,8 +58,11 @@ interface Entry {
   pas: string[]
   before: Paragraph[]
   after: Paragraph[]
-  /** top-level block replacement (tables) */
-  blocks?: { bi: number; before: Block[]; after: Block[] }
+  /**
+   * top-level block replacement (tables). `held`: those the last undo (redo) would have brought back and found in the
+   * document, as they stood: another editor's edit holds them (see `DocxEditor.applyBlocks`)
+   */
+  blocks?: { bi: number; before: Block[]; after: Block[]; held?: Block[] }
   /** its last undo (or redo) changed nothing: nor does the redo (undo) of that, which gives this entry again */
   idle?: Entry
   selBefore: Sel
@@ -989,11 +992,16 @@ export class DocxEditor implements RichHost<Paragraph> {
    * Undo (`side` before) or redo (after) of an entry of blocks. The entry for the other stack has what was found and what
    * was put there, with what others changed in it: the other way round it is the same again, and none of their text is
    * taken for the entry's. Undefined: a collaborator removed the blocks, nothing left to do.
+   *
+   * A block it would bring back may be in the document: the step had taken it away, but another editor's edit made at the
+   * same time holds it (they joined it with the one after it, say). It is not the step's then, whatever its text: it stays
+   * where it is, and the other way round it stays too, unless it has become what the entry has (they took their edit back).
    */
   private applyBlocks(e: Entry, side: 'before' | 'after', sel: Sel): Entry | undefined {
     if (e.idle) return e.idle
     const other = side === 'before' ? 'after' : 'before'
-    const { [side]: all, [other]: from, bi } = e.blocks!
+    const { [side]: all, [other]: left, bi, held } = e.blocks!
+    const from = held ? left.filter((b) => !this.stillHeld(b, held, left)) : left
     const at = this.placeOf(from, bi)
     if (!at) return undefined
     const now = this.st.blocks.slice(at.bi, at.bi + at.n)
@@ -1017,11 +1025,23 @@ export class DocxEditor implements RichHost<Paragraph> {
       })
       return out
     }
-    const blocks = { bi: at.bi, before: [] as Block[], after: [] as Block[], [side]: withHeld(back, list), [other]: withHeld(now, from) }
+    const ours = holds(from)
+    const theirs = holds(list.filter((b) => !ours(b) && outside(b)))
+    const blocks = { bi: at.bi, before: [] as Block[], after: [] as Block[], [side]: withHeld(back, list), [other]: withHeld(now, left), held: this.st.blocks.filter(theirs) }
     // (converted again, as a paragraph's undo is, and as a collaborator's copy converts what the undo brings: the
     // paragraphs the step held may never have been, a paste's runs as the clipboard gave them)
     this.replaceBlocks(at.bi, at.n, back, sel, false, true)
     return { ...e, blocks, at: ++this.tick }
+  }
+
+  /** whether another editor's edit still holds block `b` of `list`, an entry's: it stood as in `held` (see `applyBlocks`) */
+  private stillHeld(b: Block, held: Block[], list: Block[]): boolean {
+    const of = (l: Block[]) => l.filter((x) => sameBlock(x, b))
+    const was = of(held)
+    if (!was.length) return false
+    const now = of(this.st.blocks)
+    const same = (l: Block[]) => l.length === now.length && l.every((x, i) => x.t !== 'p' || sameContent(x, now[i] as Paragraph))
+    return same(was) || !same(of(list))
   }
 
   /** paragraph → the text a collaborator's change of blocks last gave it, and when */

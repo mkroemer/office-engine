@@ -398,9 +398,26 @@ describe('section breaks of joined paragraphs, several editors', () => {
       late.client.destroy()
       joined.client.destroy()
     }
+    /**
+     * every copy, its file, and one made from a snapshot shows `want`. (Not `agree`: one who joins by a snapshot has a
+     * table of the file that came back in another form.)
+     */
+    const alike = async (want: string) => {
+      await quiet()
+      for (const x of all) expect(shows(x).join(' ')).toBe(want)
+      const xml = await same(all[0])
+      for (const x of all.slice(1)) expect(await same(x)).toBe(xml)
+      const [late, joined] = [await load(src), await load(src)]
+      for (const x of [late, joined]) registerHost(x.client, 'docx', { editor: x.ed, st: x.st })
+      const snap = await compact(late.client, { batches: hub.rooms.get('d')!.log })
+      await compact(joined.client, { from: structuredClone(snap), batches: [] })
+      expect(shows(joined).join(' ')).toBe(want)
+      late.client.destroy()
+      joined.client.destroy()
+    }
     const close = () => all.forEach((x) => (x.collab.close(), x.client.destroy()))
     await quiet()
-    return { all, quiet, agree, close }
+    return { all, quiet, agree, alike, close }
   }
 
   for (const { name, src = doc, steps, done, oneWay } of CASES)
@@ -659,28 +676,76 @@ describe('section breaks of joined paragraphs, several editors', () => {
     for (const [o, typed] of [[0, 'YOUTwo'], [3, 'TwoYOU']] as const) {
       const r = await room(await bareDocx(para('One') + table([['t']]) + para('Two') + para('End')))
       const [a, b] = r.all
-      // (not `agree`: one who joins by a snapshot has a table of the file that came back in another form)
-      const both = async (want: string[]) => {
-        await r.quiet()
-        expect(shows(a)).toEqual(want)
-        expect(shows(b)).toEqual(want)
-        expect(await same(b)).toBe(await same(a))
-      }
       opDelete(a.ed, at(0, 1, 2, 1))
-      await both(['Owo', 'End'])
+      await r.alike('Owo End')
       a.ed.undo()
-      await both(['One', '[t]', 'Two', 'End'])
+      await r.alike('One [t] Two End')
       opInsert(b.ed, at(2, o), 'YOU')
-      await both(['One', '[t]', typed, 'End'])
+      await r.alike(`One [t] ${typed} End`)
       for (let i = 0; i < 2; i++) {
         a.ed.redo()
         // (what they typed is no part of what was deleted: it is what is left of the paragraph)
-        await both(['Owo', 'YOU', 'End'])
+        await r.alike('Owo YOU End')
         a.ed.undo()
-        await both(['One', '[t]', typed, 'End'])
+        await r.alike(`One [t] ${typed} End`)
       }
       r.close()
     }
+  })
+
+  // At the same moment A deletes from Alpha over the table (or the section break) and B from what A deletes to the
+  // paragraph after it: B's edit holds a paragraph A's step has taken away. It is not A's when A takes the step back and
+  // makes it again, whatever its text reads like.
+  const T = table([['t']])
+  const end = para('End')
+  for (const [name, src, mine, theirs, both, undone, opened] of [
+    ['a text that is a part of the deleted one', para('Alpha') + T + para('Subtotal') + para('total') + end, at(0, 5, 2, 8), at(2, 0, 3, 0), 'Alpha total End', 'Alpha [t] total End', 'Alpha Subtotal total End'],
+    ['a text without a letter of it', para('Alpha') + T + para('Bbbb') + para('ccc') + end, at(0, 5, 2, 4), at(2, 0, 3, 0), 'Alpha ccc End', 'Alpha [t] ccc End', 'Alpha Bbbb ccc End'],
+    ['the same text', para('Alpha') + T + para('total') + para('total') + end, at(0, 5, 2, 5), at(2, 0, 3, 0), 'Alpha total End', 'Alpha [t] total End', 'Alpha total total End'],
+    ['a part of each', para('Alpha') + T + para('Subtotal') + para('total') + end, at(0, 2, 2, 3), at(2, 2, 3, 2), 'Altotal Sutal End', 'Alpha [t] Sutal End', 'Altotal Subtotal total End'],
+    ['paragraphs and a table between', para('Alpha') + para('x') + T + para('y') + para('Subtotal') + para('total') + end, at(0, 5, 4, 8), at(4, 0, 5, 0), 'Alpha total End', 'Alpha x [t] y total End', 'Alpha Subtotal total End'],
+    ['more than A deletes', para('Alpha') + T + para('Subtotal') + para('mid') + para('total') + end, at(0, 5, 2, 8), at(2, 0, 4, 0), 'Alpha total End', 'Alpha [t] total End', 'Alpha Subtotal mid total End'],
+    ['a section break for the table', para('Alpha', A) + para('Subtotal') + para('total') + end, at(0, 2, 2, 3), at(2, 2, 3, 2), 'Altotal §10000 Sutal End', 'Alpha §10000 Sutal End', 'Altotal §10000 Subtotal total End'],
+    ['a deleted paragraph with a page break', para('Alpha') + T + cut('Sub', 'total') + para('total') + end, at(0, 5, 3, 5), at(2, 0, 4, 0), 'Alpha total End', 'Alpha [t] total End', 'Alpha Sub ^total total End'],
+    ['a page break in what stays', para('Alpha') + T + para('Subtotal') + cut('to', 'tal') + end, at(0, 5, 2, 8), at(2, 0, 4, 0), 'Alpha tal End', 'Alpha [t] tal End', 'Alpha Subtotal to ^tal End'],
+  ] as const)
+    test(`two overlapping deletions at once, ${name}: undo and redo of one leave the paragraph of the other`, async () => {
+      const r = await room(await bareDocx(src, HEADERS))
+      const [a, b] = r.all
+      opDelete(a.ed, mine)
+      opDelete(b.ed, theirs)
+      await r.alike(both)
+      for (let i = 0; i < 2; i++) {
+        a.ed.undo()
+        await r.alike(undone)
+        a.ed.redo()
+        await r.alike(both)
+      }
+      // (and it can still be taken back)
+      b.ed.undo()
+      await r.alike(opened)
+      // so it stays now, with the text that B has given it back
+      a.ed.undo()
+      a.ed.redo()
+      await r.alike(opened)
+      r.close()
+    })
+
+  test('two overlapping deletions at once: a paragraph the other has given back in between goes with the redo', async () => {
+    const r = await room(await bareDocx(para('Alpha') + T + para('Subtotal') + para('total') + end))
+    const [a, b] = r.all
+    opDelete(a.ed, at(0, 5, 2, 8))
+    opDelete(b.ed, at(2, 0, 3, 0))
+    await r.quiet()
+    a.ed.undo()
+    await r.quiet()
+    b.ed.undo()
+    await r.alike('Alpha [t] Subtotal total End')
+    a.ed.redo()
+    await r.alike('Alpha total End')
+    a.ed.undo()
+    await r.alike('Alpha [t] Subtotal total End')
+    r.close()
   })
 
   test('the undo of typing before a page break does not bring back what another deleted after it', async () => {
