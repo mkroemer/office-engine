@@ -32,9 +32,10 @@ export interface Adapter<Op> {
   ready?(): Promise<void>
   /**
    * `op` adjusted to apply after `prior`, a concurrent op of another site that was sequenced first.
-   * Must be deterministic; return `op` itself when unaffected, null to drop it.
+   * Must be deterministic; return `op` itself when unaffected, null to drop it. `seen`: it is the other way round, `op`
+   * was sequenced before `prior` and is adjusted for the ops made after `prior` (where the last one wins, that is `prior`).
    */
-  transform(op: Op, prior: Op): Op | null
+  transform(op: Op, prior: Op, seen?: boolean): Op | null
   /**
    * Async work before ops get applied (fetching resources, waiting for IME composition to end…),
    * so that `revert` / `apply` during a rebase can run without yielding to user input.
@@ -540,7 +541,7 @@ export class CollabSession<Op = unknown> {
       out = out.map((o) => {
         if (o === null || seen === null) return o
         const next = this.adapter.transform(o, seen)
-        seen = this.adapter.transform(seen, o)
+        seen = this.adapter.transform(seen, o, true)
         return next
       })
     }
