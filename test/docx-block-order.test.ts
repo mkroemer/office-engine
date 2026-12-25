@@ -11,10 +11,10 @@ import type { DocxOp } from '../src/collab/docx'
 import { CollabHub } from '../src/collab/hub'
 import { MemoryTransport } from '../src/collab/transport'
 import { DocxEditor, type DocState } from '../src/react/docx/DocxEditor'
-import { opDelete, opEnter } from '../src/react/edit/input'
+import { opDelete, opEnter, opInsert } from '../src/react/edit/input'
 import { plen, runsText, type RRun, type Sel } from '../src/react/edit/rich'
 import { bareDocx, para, table } from './docx-builder'
-import { unbound } from './xml-names'
+import { OTHER, unbound } from './xml-names'
 
 /**
  * The paragraphs and tables of a saved file stand in the editor's order, whatever was edited, undone and redone (#132),
@@ -59,7 +59,7 @@ const partOf = async (saved: Blob) => new TextDecoder().decode(await (await ZipA
 
 /** the body as saved, each table as its text alone (one brought back is written anew); `w:` for the prefixes `prefixed` gives */
 async function body(saved: Blob): Promise<string> {
-  const xml = (await partOf(saved)).replace(/ xmlns(:z)?="[^"]*"(?=[^<]*>)/g, '').replace(/(<\/?)(z:)?(?=\w+[ />])/g, '$1w:')
+  const xml = (await partOf(saved)).replace(/ xmlns(:[wz])?="[^"]*"(?=[^<]*>)/g, '').replace(/(<\/?)(z:)?(?=\w+[ />])/g, '$1w:')
   return xml.replace(/^[^]*<w:body>/, '').replace(/<w:tbl>[^]*?<\/w:tbl>/g, (t) => `[${[...t.matchAll(/<w:t [^>]*>([^<]*)/g)].map((m) => m[1]).join('|')}]`)
 }
 
@@ -101,6 +101,8 @@ const control = (xml: string) => `<w:sdt><w:sdtPr><w:tag w:val="c"/></w:sdtPr><w
 const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
 /** `element` with what it holds under another prefix, or none, which it declares */
 const prefixed = (element: string, z: 'z:' | '' = 'z:') => element.replace(/^(<[\w:]+)([^>]*>)([^]*)(<\/[\w:]+>)$/, (_, q, rest, xml: string, close) => `${q} xmlns${z ? ':z' : ''}="${W_NS}"${rest}${z ? xml.replaceAll('w:', 'z:') : xml.replace(/(<\/?)w:/g, '$1')}${close}`)
+/** `element` with `z:` for `w:`, which is something else in it */
+const otherW = (element: string) => element.replaceAll('w:', 'z:').replace(/^<[\w:]+/, `$& xmlns:z="${W_NS}" xmlns:w="${OTHER}"`)
 /** content for a program that knows more, and what is read here: several blocks of one body item */
 const alternate = (xml: string) => `<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:zz="urn:x"><mc:Choice Requires="zz"><w:p/></mc:Choice><mc:Fallback>${xml}</mc:Fallback></mc:AlternateContent>`
 const SECT = '<w:sectPr><w:type w:val="continuous"/><w:pgSz w:w="12240" w:h="15840"/></w:sectPr>'
@@ -270,7 +272,7 @@ describe('what is written elsewhere than the file has it has the namespaces it u
     const xml = holding(await saved(x), 'held')
     expect(xml.startsWith('<w:p>')).toBe(true)
     expect(xml).toContain(`<${z}bookmarkStart xmlns${z ? ':z' : ''}="${W_NS}"`)
-    expect(xml.match(/\btag |bookmark(Start|End) |<(z:)?object|<b\/>|<z:b\/>/g)).toHaveLength(5)
+    expect(xml.match(/\btag |bookmark(Start|End) |<(z:)?object|<(z:)?b[ /]/g)).toHaveLength(5)
     if (z) expect(xml).toMatch(/<z:hyperlink xmlns:z="[^"]*" z:anchor="b5" z:tooltip="q">.*<\/z:hyperlink>/)
     undo(x)
     expect(await saved(x)).not.toContain(z ? '<z:p xmlns' : '<p xmlns')
@@ -289,6 +291,46 @@ describe('what is written elsewhere than the file has it has the namespaces it u
     const x = await editor(await bareDocx(para('One') + other + para('End')))
     pasteTable(x, 2, 0, 'v')
     expect(await saved(x)).toContain(`<w:tbl xmlns:w="${W_NS}">`)
+  })
+
+  test('what is written with the prefix of its new place, from one where that prefix is something else', async () => {
+    const src = `<z:p xmlns:z="${W_NS}" xmlns:w="urn:other"><z:r><z:rPr><z:b/><z:lang z:val="de" w:x="1"/></z:rPr><z:t>Two</z:t></z:r><z:hyperlink z:anchor="b" w:x="1"><z:r><z:t>link</z:t></z:r></z:hyperlink><z:sdt><z:sdtPr><w:x/></z:sdtPr><z:sdtContent><z:r><z:t>held</z:t></z:r></z:sdtContent></z:sdt></z:p>`
+    const x = await editor(await bareDocx(para('One').replace('<w:p>', `<w:p xmlns:z="${W_NS}">`) + src))
+    x.ed.deleteAcross({ pa: '0', o: 2 }, { pa: '1', o: 1 })
+    const xml = holding(await saved(x), 'held')
+    expect(xml).toContain('<w:rPr><z:b/><z:lang xmlns:w="urn:other" z:val="de" w:x="1"/></w:rPr>')
+    expect(xml).toMatch(/<z:hyperlink xmlns:(\w+)="urn:other" z:anchor="b" \1:x="1"><w:r>/)
+    expect(xml).toContain('<z:sdt><z:sdtPr xmlns:w="urn:other"><w:x/></z:sdtPr><z:sdtContent><w:r>')
+  })
+
+  test.each<[string, (row: string) => string]>([
+    ['its control', (row) => otherW(`<w:sdt><w:sdtPr/><w:sdtContent>${row}</w:sdtContent></w:sdt>`)],
+    ['itself', otherW],
+  ])('a row and its cells, where %s declares the prefix of the table as something else', async (_, wrap) => {
+    const row = '<w:tr w:rsidR="00AA00AA" x="1"><w:trPr><w:cantSplit/></w:trPr><w:tc><w:tcPr><w:tcW w:w="100" w:type="dxa"/><w:noWrap/></w:tcPr><w:p><w:r><w:t>a</w:t></w:r></w:p></w:tc></w:tr>'
+    const x = await editor(await bareDocx(para('One') + `<w:tbl xmlns:z="${W_NS}"><w:tblPr/><w:tblGrid><w:gridCol w:w="100"/></w:tblGrid>${wrap(row).replace(' x="1"', ' w:x="1"')}</w:tbl>` + para('End')))
+    x.ed.input.sel = () => ({ a: { pa: '1.0.0.0', o: 0 }, f: { pa: '1.0.0.0', o: 0 } })
+    x.ed.tableOp('rowBelow')
+    const rows = [...(await saved(x)).matchAll(/<w:tr[ >][^]*?<\/w:tr>/g)].map((m) => m[0])
+    expect(rows).toHaveLength(2)
+    expect(rows[0]).toMatch(/^<w:tr(?=[^>]* xmlns:(\w+)="urn:other")(?=[^>]* z:rsidR="00AA00AA")[^>]* \1:x="1">/)
+    for (const r of rows) expect(r).toContain('<z:noWrap/></w:tcPr>')
+  })
+
+  test('only what is declared on the elements open around the body counts, not a comment or an element closed before it', async () => {
+    const x = await editor(await bareDocx(`<!-- xmlns:z="${W_NS}" --><?x xmlns:z="${W_NS}"?>` + para('One') + prefixed(control(para('Two') + para('Three')))))
+    // (what is closed again before the body: w:background)
+    x.doc.prefix = x.doc.prefix.replace('<w:body>', `<w:background xmlns:z="${W_NS}"/><w:background xmlns:z="${W_NS}"></w:background><w:body>`)
+    expect(x.doc.prefix.match(/xmlns:z=/g)).toHaveLength(4)
+    x.ed.deleteAcross({ pa: '0', o: 2 }, { pa: '1', o: 0 })
+    const xml = holding(await saved(x), 'Two')
+    expect(xml.startsWith('<w:p>')).toBe(true)
+  })
+
+  test('text typed in an empty paragraph, whose mark has properties with a prefix declared around them', async () => {
+    const x = await editor(await bareDocx(para('One') + `<w:p><w:pPr xmlns:z="${W_NS}"><w:rPr><z:b/></w:rPr></w:pPr></w:p>`))
+    opInsert(x.ed, at(1, 0), 'new')
+    expect(await saved(x)).toContain(`<w:r><w:rPr><z:b xmlns:z="${W_NS}"/></w:rPr>`)
   })
 
   test('cells, rows and the tables in cells, each declaring its own', async () => {
@@ -326,6 +368,10 @@ function randomBody(rnd: () => number, rich = false, sections = rich): string {
   const name = (kind: string) => kind + String.fromCharCode(65 + c++)
   const p = () => para(name('P'), sections && rnd() < 0.15 ? SECT : '')
   const t = () => table([[name('T')]])
+  const declaring = (xml: string) => {
+    const k = rnd()
+    return k < 0.2 ? otherW(control(xml)) : prefixed(control(xml), k < 0.7 ? 'z:' : '')
+  }
   let xml = p()
   let open = 0
   for (let i = 2 + Math.floor(rnd() * 7); i > 0; i--) {
@@ -336,7 +382,7 @@ function randomBody(rnd: () => number, rich = false, sections = rich): string {
     const r = rnd()
     if (r < 0.4) xml += p()
     else if (r < 0.75) xml += t()
-    else if (r < 0.9) xml += (rich && rnd() < 0.3 ? alternate : rnd() < 0.5 ? control : (xml: string) => prefixed(control(xml), rnd() < 0.7 ? 'z:' : ''))(rich ? Array.from({ length: 1 + Math.floor(rnd() * 4) }, () => (rnd() < 0.5 ? p() : t())).join('') : p() + (rnd() < 0.5 ? p() : ''))
+    else if (r < 0.9) xml += (rich && rnd() < 0.3 ? alternate : rnd() < 0.5 ? control : declaring)(rich ? Array.from({ length: 1 + Math.floor(rnd() * 4) }, () => (rnd() < 0.5 ? p() : t())).join('') : p() + (rnd() < 0.5 ? p() : ''))
     else xml += mark(100 + i)
   }
   return xml + (open ? end(open) : '')

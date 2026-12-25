@@ -1,8 +1,9 @@
 /**
  * The names in XML whose prefix is not declared where they stand (elements, attributes, and the prefixes that
- * mc:Ignorable and Requires list), and those under a prefix of WordprocessingML that is declared as something else.
+ * mc:Ignorable and Requires list), and those in another namespace than they are meant to be: `x` stands for a name of
+ * someone else's (`OTHER`), all others with the prefix `w` or `z` are of WordprocessingML.
  */
-export function unbound(xml: string, prefixes: Record<string, string> = { w: WML, z: WML }): string[] {
+export function unbound(xml: string): string[] {
   const out: string[] = []
   const stack: { q: string; ns: Map<string, string> }[] = [{ q: '', ns: new Map([['xml', 'xml']]) }]
   for (const [, close, q, attrs, self] of xml.replace(/<!--[^]*?-->|<\?[^]*?\?>/g, '').matchAll(/<(\/?)([^\s/>]+)((?:"[^"]*"|'[^']*'|[^"'>])*?)(\/?)>/g)) {
@@ -17,7 +18,8 @@ export function unbound(xml: string, prefixes: Record<string, string> = { w: WML
     for (const [n, v] of names) if (/^xmlns(:|$)/.test(n)) ns.set(n.slice(6), v)
     const see = (prefix: string, name: string) => {
       const uri = ns.get(prefix)
-      if (uri === undefined || (prefixes[prefix] ?? uri) !== uri) out.push(name)
+      const meant = /(^|:)x$/.test(name) ? OTHER : /^[wz]$/.test(prefix) ? WML : uri
+      if (uri === undefined || meant !== uri) out.push(name)
     }
     see(q.includes(':') ? q.split(':')[0] : '', q)
     for (const [n, v] of names) {
@@ -29,4 +31,5 @@ export function unbound(xml: string, prefixes: Record<string, string> = { w: WML
   return stack.length > 1 ? [...out, `<${stack[stack.length - 1].q}> not closed`] : out
 }
 
+export const OTHER = 'urn:other'
 const WML = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
