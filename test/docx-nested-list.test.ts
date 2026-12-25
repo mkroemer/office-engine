@@ -8,7 +8,7 @@ import { registerHost } from '../src/collab/hosts'
 import { CollabHub } from '../src/collab/hub'
 import { MemoryTransport } from '../src/collab/transport'
 import { DocxEditor, type DocState } from '../src/react/docx/DocxEditor'
-import { opInsert } from '../src/react/edit/input'
+import { opDelete, opEnter, opInsert } from '../src/react/edit/input'
 import { runsText, type RRun, type Sel } from '../src/react/edit/rich'
 import { wordDocx } from './comments-builder'
 import { bareDocx, para } from './docx-builder'
@@ -49,12 +49,23 @@ const words = (b: Block): string =>
       : ''
 const shown = (x: Open) => x.st.blocks.map(words).join(' ')
 
+/** the ids of all paragraphs, those in tables and text boxes too, as the blocks hold them */
+const idsOf = (blocks: Block[]): (number | undefined)[] =>
+  blocks.flatMap((b) => (b.t === 'tbl' ? b.rows.flatMap((r) => r.cells.flatMap((c) => idsOf(c.blocks))) : b.t === 'p' ? [b.pid, ...b.runs.flatMap((r) => (r.t === 'box' ? idsOf(r.blocks) : []))] : []))
+
 const bodyOf = async (saved: Blob) =>
   new TextDecoder().decode(await (await ZipArchive.open(new BlobSource(saved))).bytes('word/document.xml')).replace(/^[^]*<w:body>|<\/w:body>[^]*$/g, '')
 
-/** saves, twice the same; the file opened again must show what the editor shows, which is returned */
+function unique(x: Open) {
+  const ids = idsOf(x.st.blocks)
+  expect(ids).not.toContain(undefined)
+  expect(ids.length).toBe(new Set(ids).size)
+}
+
+/** saves, twice the same; the file opened again must show what the editor shows, which is returned. An id stands for one paragraph */
 async function check(x: Open): Promise<string> {
   await settle(x.ed)
+  unique(x)
   const saved = await x.client.call('save')
   const again = await editor(saved)
   expect(shown(x)).toBe(shown(again))
@@ -236,6 +247,80 @@ describe('a table in a cell counts in the lists', () => {
     x.ed.undo()
     expect(await check(x)).toBe(steps[2])
   })
+
+  // (two boxes in one run: that a paragraph converted twice has them twice is another matter, #152 is their numbers and ids)
+  const two = (text: string, a: string, b: string) => `<w:p><w:r><w:t>${text}</w:t></w:r>${(box(a) + box(b)).replace('</w:r><w:r>', '')}</w:p>`
+
+  test('two text boxes in one run, split off by Enter, joined by Backspace: one id for each paragraph', async () => {
+    const x = await editor(await doc(li('one') + T([two('abc', li('A'), li('B'))]) + li('last')))
+    expect(await check(x)).toBe('1.one [abc(2.A)(3.B)] 4.last')
+    op(x, '1.0.0', 'rowBelow')
+    await check(x)
+    opEnter(x.ed, select(x, '1.0.0.0', undefined, 1))
+    expect(await check(x)).toMatch(/^1\.one \[a\/bc\(2\.A\)\(3\.B\)/)
+    opDelete(x.ed, { a: { pa: '1.0.0.0', o: 1 }, f: { pa: '1.0.0.1', o: 0 } })
+    expect(await check(x)).toMatch(/^1\.one \[abc\(2\.A\)\(3\.B\)/)
+    x.ed.undo()
+    await check(x)
+    x.ed.undo()
+    await check(x)
+    x.ed.redo()
+    await check(x)
+  })
+
+  test('the same in the body, and typing beside two boxes of one run in a table', async () => {
+    const x = await editor(await doc(li('one') + two('abc', li('A'), li('B')) + T([two('t', li('C'), li('D'))]) + li('last')))
+    opEnter(x.ed, select(x, '1', undefined, 1))
+    expect(await check(x)).toBe('1.one a bc(2.A)(3.B) [t(4.C)(5.D)] 6.last')
+    // (numbers that change later reach the boxes split off)
+    x.ed.setPara({ list: 'none' }, {}, select(x, '0'))
+    expect(await check(x)).toBe('one a bc(1.A)(2.B) [t(3.C)(4.D)] 5.last')
+    opInsert(x.ed, select(x, '3.0.0.0'), 'x')
+    expect(await check(x)).toBe('one a bc(1.A)(2.B) [xt(3.C)(4.D)] 5.last')
+    x.ed.undo()
+    x.ed.undo()
+    x.ed.undo()
+    expect(await check(x)).toBe('1.one abc(2.A)(3.B) [t(4.C)(5.D)] 6.last')
+  })
+
+  test('two boxes of one run that the editor has twice, but the file once: ids for all, numbers as the file has them', async () => {
+    const x = await editor(await doc(li('one') + T([two('abc', li('A'), li('B')) + li('in')]) + li('last')))
+    op(x, '1.0.0', 'rowBelow')
+    await check(x)
+    for (let i = 0; i < 3; i++) {
+      x.ed.setPara({ list: 'none' }, {}, select(x, '1.0.0.0'))
+      await settle(x.ed)
+      unique(x)
+      const last = shown(x).match(/\d+\.last/)
+      expect(last).toEqual(shown(await editor(await x.client.call('save'))).match(/\d+\.last/))
+    }
+  })
+
+  test('a box deleted before another in a paragraph split off: the other keeps its number, typing goes on meanwhile', async () => {
+    for (const cell of [true, false]) {
+      const p = `<w:p><w:r><w:t>ab</w:t></w:r>${box(li('A'))}${box(li('B'))}</w:p>`
+      const x = await editor(await doc(li('one') + (cell ? T([p]) : p) + li('last')))
+      if (cell) op(x, '1.0.0', 'rowBelow')
+      opEnter(x.ed, select(x, cell ? '1.0.0.0' : '1', undefined, 1))
+      expect(await check(x)).toContain('a' + (cell ? '/' : ' ') + 'b(2.A)(3.B)')
+      const pa = cell ? '1.0.0.1' : '2'
+      opDelete(x.ed, { a: { pa, o: 1 }, f: { pa, o: 2 } })
+      opInsert(x.ed, select(x, pa), 'x')
+      opInsert(x.ed, select(x, pa), 'y')
+      if (cell) {
+        expect(await check(x)).toContain('yxb(2.B)')
+        x.ed.setPara({ list: 'none' }, {}, select(x, '0'))
+        expect(await check(x)).toContain('yxb(1.B)')
+      } else {
+        // (outside a table the engine goes on counting a box that was deleted: another matter)
+        await settle(x.ed)
+        unique(x)
+        expect(shown(x)).toMatch(/yxb\(\d\.B\)/)
+      }
+      while (x.ed.canUndo) x.ed.undo()
+      expect(await check(x)).toContain('ab(2.A)(3.B)')
+    }
+  })
 })
 
 test('a comment range around an inner table keeps its marks, and the inner table is written once', async () => {
@@ -372,6 +457,7 @@ describe('shared', () => {
     const xml = await bodyOf(await copies[0].client.call('save'))
     for (const c of copies.slice(1)) {
       expect(await check(c)).toBe(now)
+      expect(idsOf(c.st.blocks)).toEqual(idsOf(copies[0].st.blocks))
       expect(await c.client.call('collab.digest')).toBe(digest)
       expect(await bodyOf(await c.client.call('save'))).toBe(xml)
     }
@@ -428,6 +514,38 @@ describe('shared', () => {
     await next('one 1.two [x/[2.inner]/y;] z(3.box) 4.after', 'd')
     op(b, '2.0.0', 'delRow')
     await next('one 1.two [] z(2.box) 3.after', 'e')
+  })
+
+  test('a paragraph with a text box split by two at once: an id for each box, the same for all', async () => {
+    const p = `<w:p><w:r><w:t>abc</w:t></w:r>${box(li('in'))}</w:p>`
+    for (const cell of [true, false])
+      for (const first of [0, 1]) {
+        const src = await doc(li('one') + (cell ? T([p]) : p) + li('last'))
+        const hub = new CollabHub()
+        const [a, b] = [await join(hub, src, 'a', () => (first ? 6 : 0)), await join(hub, src, 'b', () => (first ? 0 : 6))]
+        await idle(a, b)
+        if (cell) op(a, '1.0.0', 'rowBelow')
+        await same([a, b])
+        const pa = cell ? '1.0.0.0' : '1'
+        opEnter(a.ed, select(a, pa, undefined, 1))
+        opEnter(b.ed, select(b, pa, undefined, 2))
+        await idle(a, b)
+        const c = await join(hub, src, 'c')
+        // (in the body the engine counts the box once, wherever and however often it stands: as before)
+        if (!cell) {
+          await idle(a, b, c)
+          for (const x of [a, b, c]) expect(idsOf(x.st.blocks)).toEqual([...new Set(idsOf(a.st.blocks))])
+        } else {
+          expect((await same([a, b, c])).match(/\d\.in/g)).toEqual(['2.in', '3.in'])
+          a.ed.undo()
+          await same([a, b, c])
+          b.ed.undo()
+          await same([a, b, c])
+          a.ed.redo()
+          await same([a, b, c, await join(hub, src, 'd')])
+        }
+        for (const r of rooms.splice(0)) r.close()
+      }
   })
 
   test('random edits of two at once: the same document and numbers for both, and one who joins later', async () => {

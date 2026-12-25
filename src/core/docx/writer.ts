@@ -1105,7 +1105,9 @@ export async function convertParas(doc: DocxDocument, specs: ParaSpec[], bare = 
   const out: Block[][] = []
   for (const spec of specs) {
     const { xml, map, file } = await paraXml(doc, spec)
-    const { blocks, rec } = doc.reconvert(spec.pid, xml, map, bare ? undefined : doc.info.get(spec.from)?.layer, undefined, file)
+    const inBoxes = boxParas(doc, spec, file)
+    const { blocks, rec } = doc.reconvert(spec.pid, xml, map, bare ? undefined : doc.info.get(spec.from)?.layer, undefined, file, inBoxes.map((b) => b.id))
+    markBoxes(doc, blocks, inBoxes)
     const paras = blocks.filter((b): b is Paragraph => b.t === 'p')
     for (const p of paras) {
       delete p.marker
@@ -1188,7 +1190,9 @@ export async function applyEdit(doc: DocxDocument, op: EditOp): Promise<EditResu
     const prev = doc.info.get(spec.pid)
     const x = await paraXml(doc, spec)
     keepPara(doc, spec.pid, x)
-    const { blocks: bl, rec } = doc.reconvert(spec.pid, x.xml, x.map, tplInfo.layer, prev?.marker, x.file, op.want ? boxParas(doc, spec, x.read) : [])
+    const inBoxes = boxParas(doc, spec, x.file)
+    const { blocks: bl, rec } = doc.reconvert(spec.pid, x.xml, x.map, tplInfo.layer, prev?.marker, x.file, inBoxes.map((b) => b.id))
+    if (convertsBoxes(doc, spec.pid, inBoxes, !!op.want)) blocks[spec.pid] = bl
     doc.info.set(spec.pid, { ...rec, item, ord, marker: prev?.marker, lst: prev?.lst })
     if (op.want) blocks[spec.pid] = bl
   }
@@ -1201,19 +1205,13 @@ function editResult(doc: DocxDocument, blocks: Record<number, Block[]>, listy: b
   for (const pid of also) if (doc.info.get(pid)?.num) changed.set(pid, doc.info.get(pid)!)
   const markers: EditResult['markers'] = {}
   for (const [pid, inf] of changed) markers[pid] = inf.marker ? { ...inf.marker, lst: inf.lst } : null
+  // (a paragraph in a box that is not counted by an id of its own, outside the tables written again: as the file's)
+  for (const list of doc.boxParas.values())
+    for (const { id, of } of list) if (id !== undefined && id !== of && !doc.info.has(id) && markers[of!] !== undefined) markers[id] = markers[of!]
   // returned blocks carry the final markers, and what is in their text boxes too
-  const mark = (inside: Block[]) => {
-    for (const b of inside) {
-      if (b.t === 'tbl') for (const r of b.rows) for (const c of r.cells) mark(c.blocks)
-      if (b.t !== 'p') continue
-      const inf = b.pid !== undefined ? doc.info.get(b.pid) : undefined
-      if (inf && b.marker) b.marker = inf.marker
-      for (const r of b.runs) if (r.t === 'box') mark(r.blocks)
-    }
-  }
   for (const [pid, bl] of Object.entries(blocks)) {
     const inf = doc.info.get(Number(pid))
-    for (const b of bl) if (b.t === 'p') for (const r of b.runs) if (r.t === 'box') mark(r.blocks)
+    markBoxes(doc, bl, doc.boxParas.get(Number(pid)) ?? [])
     bl.filter((b): b is Paragraph => b.t === 'p').forEach((p, i) => {
       delete p.marker
       delete p.lst
@@ -1429,29 +1427,105 @@ function rawTables(nodes: RChild[]): ParaLoc[] {
 /** a number of columns as a file or a peer gives it: whole, and no more than Word reads, so that sums of them stay exact */
 const count = (v: unknown) => Math.min(0x7fffffff, Math.trunc(Number(v)) || 0)
 
-/**
- * The ids of the paragraphs in the text boxes of a paragraph, in the order they are written in (undefined: one the reader
- * left out): all that the file's has when it is written `whole` as read, else those of the runs copied.
- */
-function boxParas(doc: DocxDocument, spec: ParaSpec, whole: boolean): (number | undefined)[] {
-  const out: (number | undefined)[] = []
-  const add = (from: number, node: RNode | undefined) => {
-    const loc = doc.origLoc.get(from)
-    const p = origPara(doc, from)
-    if (!loc || !p || !node) return
-    const inside = collectParasRaw([node]).filter((x) => x.node !== p)
-    if (!inside.length) return
-    // (they come right after the paragraph in the item)
-    const ords = new Map(collectParasRaw([p]).map((x, i) => [x.node, loc.ord + i]))
-    for (const x of inside) out.push(doc.ordPid.get(`${loc.item}:${ords.get(x.node)}`))
-  }
-  if (whole) add(spec.pid, origPara(doc, spec.pid))
-  else for (const part of spec.parts) for (const run of part) if ('obj' in run && run.obj === 'copy') add(run.src[0], origRun(doc, run.src))
+/** a paragraph in a text box of a paragraph: the file's one it is (undefined: one the reader left out), and its id */
+interface BoxPara {
+  of?: number
+  id?: number
+}
+
+/** of the `n` paragraphs in a source run, those in each of its objects (`objectRun` gives copies): from, up to */
+const objectCache = new WeakMap<RNode, [number, number][]>()
+function objectParas(run: RNode, n: number): [number, number][] {
+  let out = objectCache.get(run)
+  if (out) return out
+  objectCache.set(run, (out = []))
+  for (let at = 0; at < n && out.length < 10_000; at = out[out.length - 1][1]) out.push([at, at + collectParasRaw([objectRun(run, out.length)]).length])
   return out
 }
 
+/** how many of the paragraphs in a paragraph's text boxes get ids (see `boxParas`) */
+const BOX_PARAS = 4096
+
+/**
+ * The paragraphs in the text boxes of a paragraph, in the order they are in its XML: all that the file's has when it is
+ * the file's (`whole`), else those of the runs copied.
+ *
+ * A box can be in the document more than once (written twice by a paragraph, or split off by two people at once), and an
+ * id stands for one paragraph. So the file's id is that of the first time in the file's own paragraph; any other is named
+ * by the paragraph it is in and its place there: the same on every copy of a shared document, whatever came first.
+ */
+function boxParas(doc: DocxDocument, spec: ParaSpec, whole: boolean): BoxPara[] {
+  const out: BoxPara[] = []
+  const had = new Set<number>()
+  const add = (from: number, src?: SrcRef) => {
+    const loc = doc.origLoc.get(from)
+    const p = origPara(doc, from)
+    const k = src?.[2]
+    const node = src ? origRun(doc, k === undefined ? src : [src[0], src[1]]) : p
+    if (!loc || !p || !node) return
+    let inside = collectParasRaw([node]).filter((x) => x.node !== p)
+    if (!inside.length) return
+    if (k !== undefined) inside = inside.slice(...(objectParas(node, inside.length)[k] ?? [0, 0]))
+    // (they come right after the paragraph in the item)
+    const ords = new Map(collectParasRaw([p]).map((x, i) => [x.node, loc.ord + i]))
+    for (const x of inside) {
+      const of = doc.ordPid.get(`${loc.item}:${ords.get(x.node)}`)
+      const own = of !== undefined && from === spec.pid && !had.has(of)
+      if (own) had.add(of)
+      const id = own ? of : -1 - (spec.pid * BOX_PARAS + out.length)
+      out.push(of === undefined ? {} : own || (out.length < BOX_PARAS && Number.isSafeInteger(id)) ? { of, id } : { of })
+    }
+  }
+  if (whole) add(spec.pid)
+  else for (const part of spec.parts) for (const run of part) if ('obj' in run && run.obj === 'copy') add(run.src[0], run.src)
+  return out
+}
+
+/**
+ * Whether paragraph `pid` is converted for the editor: it asks (`want`), or the ids it has for those in the boxes, `now`,
+ * name others, a box before them gone. That goes on until it asks: an answer it has written over since is not taken in.
+ * (Not when there are more than before: what is written twice would grow each time.)
+ */
+function convertsBoxes(doc: DocxDocument, pid: number, now: BoxPara[], want: boolean): boolean {
+  const was = doc.boxParas.get(pid)
+  if (want) doc.boxesMoved.delete(pid)
+  else if (was && now.length <= was.length && was.some((b) => b.id !== b.of) && now.some((b, i) => b.of !== was[i].of || now.length < was.length)) doc.boxesMoved.add(pid)
+  else if (!doc.boxesMoved.has(pid)) return false
+  if (was || now.length) doc.boxParas.set(pid, now)
+  return true
+}
+
+/** gives the paragraphs in the text boxes of converted `blocks` the list markers they have in the document */
+function markBoxes(doc: DocxDocument, blocks: Block[], boxes: BoxPara[]) {
+  if (!boxes.length) return
+  const infos = new Map(boxes.flatMap((b) => (b.id !== undefined ? [[b.id, doc.info.get(b.id) ?? doc.info.get(b.of!)]] : [])))
+  const mark = (list: Block[], inBox: boolean) => {
+    for (const b of list) {
+      if (b.t === 'tbl') for (const r of b.rows) for (const c of r.cells) mark(c.blocks, inBox)
+      if (b.t !== 'p') continue
+      const inf = inBox && b.pid !== undefined ? infos.get(b.pid) : undefined
+      if (inf && b.marker) b.marker = inf.marker
+      for (const r of b.runs) if (r.t === 'box') mark(r.blocks, true)
+    }
+  }
+  mark(blocks, false)
+}
+
 /** a paragraph of a regenerated table, as `paraXml` gives it; `inBoxes`: those in its text boxes */
-type CellPara = { spec: ParaSpec; xml: string; map: GenRun[]; file: boolean; inBoxes: (number | undefined)[] }
+type CellPara = { spec: ParaSpec; xml: string; map: GenRun[]; file: boolean; inBoxes: BoxPara[] }
+
+/** gives the ids of the paragraphs of a table in a cell of a table of the file, `orig`, copied as the file has it */
+function idsWithin(doc: DocxDocument, at: number | undefined, orig: () => RNode | undefined): (table: RNode | undefined) => number[] {
+  let ords: Map<RNode, number> | undefined
+  return (table) => {
+    const root = orig()
+    if (at === undefined || !root || !table) return []
+    const { item, nth } = placeOfTable(at)
+    const from = doc.tables.get(item)?.[nth]?.from
+    ords ??= new Map(collectParasRaw([root]).map((x, i) => [x.node, from! + i]))
+    return collectParasRaw([table]).flatMap((x) => doc.ordPid.get(`${item}:${ords!.get(x.node)}`) ?? [])
+  }
+}
 
 /**
  * Regenerates a whole table from the editor model, reusing original row/cell properties. Each paragraph of its cells
@@ -1460,17 +1534,10 @@ type CellPara = { spec: ParaSpec; xml: string; map: GenRun[]; file: boolean; inB
  */
 async function genTable(doc: DocxDocument, spec: TableSpec, paras: CellPara[], all: number[]): Promise<string> {
   let orig: RNode | undefined
-  /** the ids of the paragraphs of a table in a cell, copied as the file has it */
-  let idsIn = (_table: RNode): number[] => []
+  const idsIn = idsWithin(doc, spec.item, () => orig)
   if (spec.item !== undefined) {
     const { item, nth } = placeOfTable(spec.item)
     orig = rawTables(parseRaw(doc.items[item] ?? ''))[nth]?.node
-    const from = doc.tables.get(item)?.[nth]?.from
-    let ords: Map<RNode, number> | undefined
-    idsIn = (table) => {
-      ords ??= new Map(collectParasRaw([orig!]).map((x, i) => [x.node, from! + i]))
-      return collectParasRaw([table]).flatMap((x) => doc.ordPid.get(`${item}:${ords!.get(x.node)}`) ?? [])
-    }
   }
   const W = orig ? prefixOf(orig.q) || 'w:' : 'w:'
   const val = W + 'val'
@@ -1557,20 +1624,29 @@ async function genTable(doc: DocxDocument, spec: TableSpec, paras: CellPara[], a
             const tc = rawCells(rows[t.src[0]] ?? ({ c: [] } as unknown as RNode))[t.src[1]]
             read.set(key, (held = { tables: rawTables(tc?.c ?? []), parents: parentsOf(tc ? [tc] : []) }))
           }
+          all.push(...idsIn(held.tables[t.src[2]]?.node))
           const node = held.tables[t.src[2]]?.node
-          if (!node) continue
-          all.push(...idsIn(node))
-          xml += withControls(node, held.parents)
+          if (node) xml += withControls(node, held.parents)
         }
         return xml
       }
       for (const [k, p] of cell.paras.entries()) {
         const x = await paraXml(doc, p)
-        const inBoxes = boxParas(doc, p, x.read)
+        const inBoxes = boxParas(doc, p, x.file)
+        // (saved as the file's paragraph, it counts what that holds: the editor may have a box twice that is there once)
+        const counted = x.read && !x.file ? boxParas(doc, p, true) : inBoxes
+        if (counted !== inBoxes) for (const { id, of } of inBoxes) if (id !== of) doc.info.delete(id!)
         paras.push({ spec: p, ...x, inBoxes })
         keepPara(doc, p.pid, x)
         content += kept(k) + slot(p.pid)
-        all.push(p.pid, ...inBoxes.filter((pid) => pid !== undefined))
+        all.push(p.pid)
+        for (const { id, of } of counted) {
+          const inf = doc.info.get(of!)
+          if (id === undefined || !inf) continue
+          all.push(id)
+          // (each is counted for itself, as the paragraph of the file it is)
+          if (id !== of) doc.info.set(id, { ...inf, marker: doc.info.get(id)?.marker, lst: doc.info.get(id)?.lst })
+        }
       }
       const after = kept(cell.paras.length, true)
       // (a cell ends with a paragraph: Word does not open a file where one ends with a table)
@@ -1632,8 +1708,10 @@ export async function applyTable(doc: DocxDocument, op: TableOp): Promise<EditRe
   for (const { spec, xml, map, file } of paras) {
     const prev = doc.info.get(spec.pid)
     const tpl = doc.info.get(spec.from) ?? prev
+    const inBoxes = boxes.get(spec.pid)!
+    if (convertsBoxes(doc, spec.pid, inBoxes, want.has(spec.pid))) want.add(spec.pid)
     if (!tpl || (prev?.xml === xml && !want.has(spec.pid))) continue
-    const { blocks: bl, rec } = doc.reconvert(spec.pid, xml, map, tpl.layer, prev?.marker, file, boxes.get(spec.pid))
+    const { blocks: bl, rec } = doc.reconvert(spec.pid, xml, map, tpl.layer, prev?.marker, file, inBoxes.map((b) => b.id))
     // (never an edit's anchor: the place kept is only there to have one)
     const { item, ord } = prev ?? tpl
     doc.info.set(spec.pid, { ...rec, item, ord, marker: prev?.marker, lst: prev?.lst, xml })

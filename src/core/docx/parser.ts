@@ -1337,6 +1337,13 @@ export class DocxDocument {
   newTables = new Map<number, number[]>()
   /** the paragraphs of tables and text boxes in the cells of those tables: written with what they are in, as the file has it */
   within = new Set<number>()
+  /**
+   * The paragraphs in the text boxes of each paragraph that was converted again, as the editor has them since: the
+   * paragraph of the file each is, and its id (another than that one's when the box was copied or moved).
+   */
+  boxParas = new Map<number, { of?: number; id?: number }[]>()
+  /** those among them that lost a box since the editor last asked for their conversion (see `convertsBoxes`) */
+  boxesMoved = new Set<number>()
   /** styles the editor changed → their definition in the file as opened (parsed, and as source) */
   styleOrig = new Map<string, { x: XEl; raw: RNode }>()
   /** page setup of the final section as opened, and the changes made to it (written to every section on save) */
@@ -1723,8 +1730,14 @@ export class DocxDocument {
     const hooks: ConvHooks = { forced, note: this.noteText, chart: (target) => this.charts.get(target) }
     if (inBoxes.length) {
       const ords = collectParas([root])
-      // (the first is the paragraph itself)
-      hooks.para = (el) => inBoxes[ords.get(el)! - 1]
+      // (the first is the paragraph itself; a box in a box is read twice: an id is given once)
+      const given = new Set<number>()
+      hooks.para = (el) => {
+        const id = inBoxes[ords.get(el)! - 1]
+        if (id === undefined || given.has(id)) return undefined
+        given.add(id)
+        return id
+      }
     }
     if (asRead) {
       forced.asRead = { open: this.cmFile.get(pid)?.open ?? [], before: (id) => (this.cmSeen.get(id) ?? Infinity) <= pid }
