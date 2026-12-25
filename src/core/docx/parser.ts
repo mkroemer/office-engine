@@ -1329,11 +1329,14 @@ export class DocxDocument {
   /** tables of the file replaced by the editor, by what names them (regenerated; '' = deleted): each in its place in its item */
   itemXml = new Map<number, string>()
   /**
-   * The paragraphs of the tables the editor regenerates, in document order (list numbering counts them there): a table
-   * of the file by what names it (none once deleted), a new one by its id (placed in a paragraph group).
+   * The paragraphs of the tables the editor regenerates, in document order (list numbering counts them there; those
+   * `within` them too): a table of the file by what names it (none once deleted), a new one by its id (placed in a
+   * paragraph group).
    */
   itemTables = new Map<number, number[]>()
   newTables = new Map<number, number[]>()
+  /** the paragraphs of tables and text boxes in the cells of those tables: written with what they are in, as the file has it */
+  within = new Set<number>()
   /** styles the editor changed → their definition in the file as opened (parsed, and as source) */
   styleOrig = new Map<string, { x: XEl; raw: RNode }>()
   /** page setup of the final section as opened, and the changes made to it (written to every section on save) */
@@ -1711,12 +1714,18 @@ export class DocxDocument {
 
   /**
    * Re-converts generated paragraph XML into blocks (styles, list levels resolved by the engine). `asRead`: the XML is
-   * the file's own paragraph `pid`, which has the comment threads it had when the file was read.
+   * the file's own paragraph `pid`, which has the comment threads it had when the file was read. `inBoxes`: the
+   * paragraphs in its text boxes.
    */
-  reconvert(pid: number, xml: string, map: GenRun[], layer: Layer | undefined, marker?: ListMarker, asRead = false): { blocks: Block[]; rec: ParaRecord } {
+  reconvert(pid: number, xml: string, map: GenRun[], layer: Layer | undefined, marker?: ListMarker, asRead = false, inBoxes: (number | undefined)[] = []): { blocks: Block[]; rec: ParaRecord } {
     const root = parseXml(xml, undefined, DOCX_UNDERSTOOD)
     const forced: NonNullable<ConvHooks['forced']> = { pid, root, map, layer, marker }
     const hooks: ConvHooks = { forced, note: this.noteText, chart: (target) => this.charts.get(target) }
+    if (inBoxes.length) {
+      const ords = collectParas([root])
+      // (the first is the paragraph itself)
+      hooks.para = (el) => inBoxes[ords.get(el)! - 1]
+    }
     if (asRead) {
       forced.asRead = { open: this.cmFile.get(pid)?.open ?? [], before: (id) => (this.cmSeen.get(id) ?? Infinity) <= pid }
       hooks.comment = (num) => this.comments.rootOfNum(num)

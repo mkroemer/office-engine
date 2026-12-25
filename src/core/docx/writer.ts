@@ -1017,8 +1017,8 @@ function keepPara(doc: DocxDocument, pid: number, x: { xml: string; read: boolea
 /** the comment threads generated XML marks (it marks every thread whose text it holds, start and end) */
 const markedIn = (xml: string): Set<string> => new Set([...xml.matchAll(/<(?:\w+:)?commentRangeStart\b[^>]*?\s(?:\w+:)?id="cm:([^"]*)"/g)].map((m) => m[1]))
 
-/** the paragraphs of the body as they stand (see `DocxDocument.order`) */
-export const bodyOrder = (doc: DocxDocument): number[] => doc.order()
+/** the paragraphs of the body as they stand (see `DocxDocument.order`), but for those written with what they are in (`DocxDocument.within`) */
+export const bodyOrder = (doc: DocxDocument): number[] => (doc.within.size ? doc.order().filter((pid) => !doc.within.has(pid)) : doc.order())
 
 /**
  * The paragraphs whose content is the file's as read (see `paraXml`) that are written from that content, generated,
@@ -1188,21 +1188,32 @@ export async function applyEdit(doc: DocxDocument, op: EditOp): Promise<EditResu
     const prev = doc.info.get(spec.pid)
     const x = await paraXml(doc, spec)
     keepPara(doc, spec.pid, x)
-    const { blocks: bl, rec } = doc.reconvert(spec.pid, x.xml, x.map, tplInfo.layer, prev?.marker, x.file)
+    const { blocks: bl, rec } = doc.reconvert(spec.pid, x.xml, x.map, tplInfo.layer, prev?.marker, x.file, op.want ? boxParas(doc, spec, x.read) : [])
     doc.info.set(spec.pid, { ...rec, item, ord, marker: prev?.marker, lst: prev?.lst })
     if (op.want) blocks[spec.pid] = bl
   }
   return editResult(doc, blocks, listy || op.list.some((x) => doc.info.get(x.pid)?.num))
 }
 
-/** The answer to an edit: the blocks converted, and the list markers it changed anywhere (`listy`: it may have). */
-function editResult(doc: DocxDocument, blocks: Record<number, Block[]>, listy: boolean): EditResult {
+/** The answer to an edit: the blocks converted, and the list markers it changed anywhere (`listy`: it may have), those of `also` in any case. */
+function editResult(doc: DocxDocument, blocks: Record<number, Block[]>, listy: boolean, also: number[] = []): EditResult {
   const changed = listy ? doc.recomputeMarkers() : new Map()
+  for (const pid of also) if (doc.info.get(pid)?.num) changed.set(pid, doc.info.get(pid)!)
   const markers: EditResult['markers'] = {}
   for (const [pid, inf] of changed) markers[pid] = inf.marker ? { ...inf.marker, lst: inf.lst } : null
-  // returned blocks carry the final markers
+  // returned blocks carry the final markers, and what is in their text boxes too
+  const mark = (inside: Block[]) => {
+    for (const b of inside) {
+      if (b.t === 'tbl') for (const r of b.rows) for (const c of r.cells) mark(c.blocks)
+      if (b.t !== 'p') continue
+      const inf = b.pid !== undefined ? doc.info.get(b.pid) : undefined
+      if (inf && b.marker) b.marker = inf.marker
+      for (const r of b.runs) if (r.t === 'box') mark(r.blocks)
+    }
+  }
   for (const [pid, bl] of Object.entries(blocks)) {
     const inf = doc.info.get(Number(pid))
+    for (const b of bl) if (b.t === 'p') for (const r of b.runs) if (r.t === 'box') mark(r.blocks)
     bl.filter((b): b is Paragraph => b.t === 'p').forEach((p, i) => {
       delete p.marker
       delete p.lst
@@ -1419,15 +1430,47 @@ function rawTables(nodes: RChild[]): ParaLoc[] {
 const count = (v: unknown) => Math.min(0x7fffffff, Math.trunc(Number(v)) || 0)
 
 /**
- * Regenerates a whole table from the editor model, reusing original row/cell properties. Each paragraph of its cells
- * has its place in it (`slot`): the XML it is written as is put there at the save. `paras` receives them, as
- * `paraXml` gives them, in document order.
+ * The ids of the paragraphs in the text boxes of a paragraph, in the order they are written in (undefined: one the reader
+ * left out): all that the file's has when it is written `whole` as read, else those of the runs copied.
  */
-async function genTable(doc: DocxDocument, spec: TableSpec, paras: { spec: ParaSpec; xml: string; map: GenRun[]; file: boolean }[]): Promise<string> {
+function boxParas(doc: DocxDocument, spec: ParaSpec, whole: boolean): (number | undefined)[] {
+  const out: (number | undefined)[] = []
+  const add = (from: number, node: RNode | undefined) => {
+    const loc = doc.origLoc.get(from)
+    const p = origPara(doc, from)
+    if (!loc || !p || !node) return
+    const inside = collectParasRaw([node]).filter((x) => x.node !== p)
+    if (!inside.length) return
+    // (they come right after the paragraph in the item)
+    const ords = new Map(collectParasRaw([p]).map((x, i) => [x.node, loc.ord + i]))
+    for (const x of inside) out.push(doc.ordPid.get(`${loc.item}:${ords.get(x.node)}`))
+  }
+  if (whole) add(spec.pid, origPara(doc, spec.pid))
+  else for (const part of spec.parts) for (const run of part) if ('obj' in run && run.obj === 'copy') add(run.src[0], origRun(doc, run.src))
+  return out
+}
+
+/** a paragraph of a regenerated table, as `paraXml` gives it; `inBoxes`: those in its text boxes */
+type CellPara = { spec: ParaSpec; xml: string; map: GenRun[]; file: boolean; inBoxes: (number | undefined)[] }
+
+/**
+ * Regenerates a whole table from the editor model, reusing original row/cell properties. Each paragraph of its cells
+ * has its place in it (`slot`): the XML it is written as is put there at the save. `paras` receives them, in document
+ * order, and `all` their ids with those of the paragraphs in the tables and text boxes among them, as they stand.
+ */
+async function genTable(doc: DocxDocument, spec: TableSpec, paras: CellPara[], all: number[]): Promise<string> {
   let orig: RNode | undefined
+  /** the ids of the paragraphs of a table in a cell, copied as the file has it */
+  let idsIn = (_table: RNode): number[] => []
   if (spec.item !== undefined) {
     const { item, nth } = placeOfTable(spec.item)
     orig = rawTables(parseRaw(doc.items[item] ?? ''))[nth]?.node
+    const from = doc.tables.get(item)?.[nth]?.from
+    let ords: Map<RNode, number> | undefined
+    idsIn = (table) => {
+      ords ??= new Map(collectParasRaw([orig!]).map((x, i) => [x.node, from! + i]))
+      return collectParasRaw([table]).flatMap((x) => doc.ordPid.get(`${item}:${ords!.get(x.node)}`) ?? [])
+    }
   }
   const W = orig ? prefixOf(orig.q) || 'w:' : 'w:'
   const val = W + 'val'
@@ -1515,15 +1558,19 @@ async function genTable(doc: DocxDocument, spec: TableSpec, paras: { spec: ParaS
             read.set(key, (held = { tables: rawTables(tc?.c ?? []), parents: parentsOf(tc ? [tc] : []) }))
           }
           const node = held.tables[t.src[2]]?.node
-          if (node) xml += withControls(node, held.parents)
+          if (!node) continue
+          all.push(...idsIn(node))
+          xml += withControls(node, held.parents)
         }
         return xml
       }
       for (const [k, p] of cell.paras.entries()) {
         const x = await paraXml(doc, p)
-        paras.push({ spec: p, ...x })
+        const inBoxes = boxParas(doc, p, x.read)
+        paras.push({ spec: p, ...x, inBoxes })
         keepPara(doc, p.pid, x)
         content += kept(k) + slot(p.pid)
+        all.push(p.pid, ...inBoxes.filter((pid) => pid !== undefined))
       }
       const after = kept(cell.paras.length, true)
       // (a cell ends with a paragraph: Word does not open a file where one ends with a table)
@@ -1544,9 +1591,12 @@ async function genTable(doc: DocxDocument, spec: TableSpec, paras: { spec: ParaS
 export async function applyTable(doc: DocxDocument, op: TableOp): Promise<EditResult> {
   if (!doc.ready) throw new Error('Document is still loading')
   doc.markEdited()
-  const paras: { spec: ParaSpec; xml: string; map: GenRun[]; file: boolean }[] = []
-  const xml = op.spec ? await genTable(doc, op.spec, paras) : ''
-  const pids = paras.map((p) => p.spec.pid)
+  const paras: CellPara[] = []
+  const pids: number[] = []
+  const xml = op.spec ? await genTable(doc, op.spec, paras, pids) : ''
+  const boxes = new Map(paras.map((p) => [p.spec.pid, p.inBoxes]))
+  const within = pids.filter((pid) => !boxes.has(pid))
+  for (const pid of within) doc.within.add(pid)
   // the paragraphs it held: a list among them numbered the lists after it
   const was = (op.item !== undefined ? (doc.itemTables.get(op.item) ?? doc.itemParas.get(placeOfTable(op.item).item)) : doc.newTables.get(op.tid)) ?? []
   const listy = paras.some((p) => p.spec.pd) || was.some((pid) => doc.info.get(pid)?.num)
@@ -1583,13 +1633,15 @@ export async function applyTable(doc: DocxDocument, op: TableOp): Promise<EditRe
     const prev = doc.info.get(spec.pid)
     const tpl = doc.info.get(spec.from) ?? prev
     if (!tpl || (prev?.xml === xml && !want.has(spec.pid))) continue
-    const { blocks: bl, rec } = doc.reconvert(spec.pid, xml, map, tpl.layer, prev?.marker, file)
+    const { blocks: bl, rec } = doc.reconvert(spec.pid, xml, map, tpl.layer, prev?.marker, file, boxes.get(spec.pid))
     // (never an edit's anchor: the place kept is only there to have one)
     const { item, ord } = prev ?? tpl
     doc.info.set(spec.pid, { ...rec, item, ord, marker: prev?.marker, lst: prev?.lst, xml })
     if (want.has(spec.pid)) blocks[spec.pid] = bl
   }
-  return editResult(doc, blocks, listy || pids.some((pid) => doc.info.get(pid)?.num))
+  // (a table brought in, from the history or a collaborator, may show the paragraphs it is not asked about by id with the
+  // numbers they had then)
+  return editResult(doc, blocks, listy || pids.some((pid) => doc.info.get(pid)?.num), want.size ? within : [])
 }
 
 // ---------------------------------------------------------------- page setup
