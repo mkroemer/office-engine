@@ -71,9 +71,9 @@ export interface Adapter<Op> {
    * was left to do), `were` as each was before it was moved past the last local op that changed it, `sent` as it came,
    * `alike` as `Adapter.alike` tells of the local ops it was made without. Not those that failed.
    */
-  landed?(ops: (Op | null)[], were: Op[], sent: Op[], alike: Op[][]): void
-  /** of each of `ops`, made one after the other: those of `prior`, made meanwhile (of the same document), that replaced some of the same */
-  alike?(ops: Op[], prior: Op[]): Op[][]
+  landed?(ops: (Op | null)[], were: Op[], sent: Op[], alike: (Op[] | null)[]): void
+  /** of each of `ops`, made one after the other: those of `prior`, made meanwhile (of the same document), that replaced some of the same (null: that cannot be told) */
+  alike?(ops: Op[], prior: Op[]): (Op[] | null)[]
   /** after a remote batch / rebase was applied (views refresh here) */
   settled?(): void
   /**
@@ -523,7 +523,7 @@ export class CollabSession<Op = unknown> {
   }
 
   /** batch ops transformed against the concurrent batches sequenced before it; `were`, `alike`: see `Adapter.landed` */
-  private canonical(b: Batch): { ops: Op[]; were: Op[]; sent: Op[]; alike: Op[][] } | null {
+  private canonical(b: Batch): { ops: Op[]; were: Op[]; sent: Op[]; alike: (Op[] | null)[] } | null {
     // (a batch of a hub that does not check what it relays: no list of ops is no ops)
     const all = Array.isArray(b.ops) ? (b.ops as Op[]) : []
     const sent = all.filter((op) => this.adapter.takes?.(op) ?? true)
@@ -578,19 +578,19 @@ export class CollabSession<Op = unknown> {
     return out
   }
 
-  /** see `Adapter.alike` (all of `prior`, when that cannot be told) */
-  private alike(ops: Op[], prior: Op[]): Op[][] {
+  /** see `Adapter.alike` */
+  private alike(ops: Op[], prior: Op[]): (Op[] | null)[] {
     try {
       if (prior.length && this.adapter.alike) return this.adapter.alike(ops, prior)
     } catch (e) {
       console.error('[office-engine collab] remote op not followed', e)
-      return ops.map(() => prior)
+      return ops.map(() => null)
     }
     return ops.map(() => [])
   }
 
   /** see `Adapter.landed` */
-  private landed(ops: (Op | null)[], were: Op[], sent: Op[], alike: Op[][]) {
+  private landed(ops: (Op | null)[], were: Op[], sent: Op[], alike: (Op[] | null)[]) {
     if (!ops.length) return
     try {
       this.adapter.landed?.(ops, were, sent, alike)
@@ -645,13 +645,13 @@ export class CollabSession<Op = unknown> {
     }
   }
 
-  private async remote(ops: Op[], were = ops, sent = ops, before = ops.map((): Op[] => [])) {
+  private async remote(ops: Op[], were = ops, sent = ops, before: (Op[] | null)[] = ops.map(() => [])) {
     await this.prepare(ops)
     const pending = [...(this.inflight?.items ?? []), ...this.buffer]
     // each op as it changes the document with the pending ones in it, and as it was before it was moved past them
     const now: (Op | null)[] = []
     const was = [...were]
-    const alike = this.alike(ops, pending.flatMap((it) => it.op ?? [])).map((x, i) => [...before[i], ...x])
+    const alike = this.alike(ops, pending.flatMap((it) => it.op ?? [])).map((x, i) => x && (before[i]?.concat(x) ?? null))
     const next = this.over(
       pending.map((it) => it.op),
       ops,

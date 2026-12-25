@@ -15,6 +15,7 @@ import { BlobSource } from '../src/core/source'
 import { DocumentClient } from '../src/core/worker/client'
 import { ZipArchive } from '../src/core/zip'
 import { DocxEditor, type DocState } from '../src/react/docx/DocxEditor'
+import { relooked, type Theirs } from '../src/react/docx/merge'
 import { opBackspace, opDelete, opDeleteForward, opEnter, opInsert, opInsertRuns } from '../src/react/edit/input'
 import { runsText, type RRun, type Sel } from '../src/react/edit/rich'
 import { idsTwice } from './collab-fuzz-docx'
@@ -663,6 +664,80 @@ describe('collab docx: an undo that takes nothing of the other person along, or 
         })
   })
 
+  test('one or two steps of each at the same moment, over several paragraphs: all the steps of one are undone and redone', async () => {
+    // `+1p`: p typed at 1, `^1` Enter, `<3` Backspace after 3, `-1,3`: that deleted, `=0,2u`: u typed over it, `*0,2`: that made bold; places in all of the text
+    const moves = (l: string): Step => (c) => {
+      const place = (g: number): [number, number] => {
+        const row = c.st.blocks.findIndex((b) => (g -= runsText((b as Paragraph).runs as RRun[]).length + 1) < 0)
+        return [row, g + 1 + runsText((c.st.blocks[row] as Paragraph).runs as RRun[]).length]
+      }
+      for (const [, k, x, y, t] of l.matchAll(/([-+=*^<])(\d+)(?:,(\d+))?(\S*)/g)) {
+        const [p, o] = place(Number(x))
+        const [q, e] = place(Number(y ?? x))
+        if (k === '^') enter(p, o)(c)
+        else if (k === '<') back(p + 1)(c)
+        else if (k === '-') del(p, o, q, e)(c)
+        else if (k !== '*') opInsert(c.ed, at(p, o, q, e), t)
+        else {
+          c.ed.input.lastSel = at(p, o, q, e)
+          c.ed.toggle('b')
+        }
+        for (const x of c.ed['history']) x.t = 0
+      }
+    }
+    for (const [doc, a, b, firsts, ...want] of [
+      ['abcd|efg', '^4 -5,9', '^4', [0, 1], 'abcd||', 'abcd|||efg', 'abcd||efg'],
+      // (the look of what is around it does not matter for where it goes)
+      ['abc', '*2,3 -2,3', '*0,2 ^1', [0, 1], 'a|b', 'a|bc'],
+      ['abc', '*0,3 -2,3', '*0,2 ^1', [0, 1], 'a|b', 'a|bc'],
+      // (typed next to what a step of one's own took out: before that)
+      ['abc|de|f', '-0,5 -0,1', '+1Q', [0], 'Q|f', 'Qe|f'],
+      ['aab|ab|a', '-0,1', '-2,4 +0R', [0], 'Raab|a', 'Raaab|a'],
+      // (… unless a step before that took out what was around it: theirs was before what came after)
+      ['abc', '-1,3 +1T -1,2', '=1,2Q', [0], 'aQ', 'aQT'],
+      // (they only took out other text; or theirs is all after what the step is of)
+      ['abc|de|f', '=0,4T -2,3', '-6,8', [1], 'Td', 'Tde', 'abc|de'],
+      ['abc|de|f', '=1,2T -0,2', '-3,5', [1], 'ce|f', 'aTce|f', 'abce|f'],
+      // (they deleted it too: it does not come back)
+      ['abc|de|f', '-3,6 <3', '^3 -4,9', [0], 'abc|', 'abc|', 'abc|'],
+      // (the place at the end of a part they joined to the next is not known after a step of one's own that is still there)
+      ['ab|cd^ef|gh', '-4,5 -5,8', '-5,8', [0, 1], 'ab|cgh', 'ab|cgh', 'ab|cgh'],
+    ] as [string, string, string, number[], ...string[]][])
+      for (const first of firsts)
+        // (someone else looks on; or A was away meanwhile, and once more before the undo)
+        for (const mode of ['', 'three', 'away'])
+          await room(doc.split('|').map((t) => (t.includes('^') ? CUT(t.split('^')[0], t.split('^')[1]) : para(t))).join(''), mode === 'three' ? 3 : 2, async (cs, hub, src) => {
+            const { transport } = cs[0].collab.session as unknown as { transport: MemoryTransport }
+            const now = (i: number) => cs.forEach((c) => expect([a, b, first, mode, i, said(c.st.blocks).join('|')].join(' ; ')).toEqual([a, b, first, mode, i, want[i]].join(' ; ')))
+            if (mode === 'away' && first) {
+              transport.drop()
+              moves(b)(cs[1])
+              await settle([cs[1]])
+              moves(a)(cs[0])
+              transport.connect()
+              await settle(cs)
+            } else await race(cs, first ? [1, 0] : [0, 1], [moves(a), moves(b), () => {}])
+            if (mode === 'away') {
+              transport.drop()
+              transport.connect()
+              await settle(cs)
+            }
+            now(0)
+            for (let i = 1; i < want.length; i++) {
+              cs[0].ed.undo()
+              await settle(cs)
+              now(i)
+            }
+            if (want[0] === want[1]) return
+            await same(cs, want[want.length - 1].split('|'), hub, src)
+            for (let i = want.length - 2; i >= 0; i--) {
+              cs[0].ed.redo()
+              await settle(cs)
+              now(i)
+            }
+          })
+  }, 30_000)
+
   test('a paragraph made a list item, and Enter at its end: both are items', async () => {
     for (const first of orders)
       for (const [step, want] of [[enter(0, 5), ['Alpha', '']], [all(enter(0, 5), type(1, 0, 'X')), ['Alpha', 'X']], [enter(0, 0), ['', 'Alpha']]] as const)
@@ -872,7 +947,7 @@ describe('collab docx: ops of other editors', () => {
 
   test('which ops deleted some of the same text is told by what they were made of', () => {
     const op = (pid: number, at: number, del: number, t = ''): DocxOp => ({ t: 'text', pid, at, del, ins: t ? line(t) : [] })
-    const alike = (ops: DocxOp[], prior: DocxOp[]) => adapter.alike(ops, prior).map((l) => l.map((x) => prior.indexOf(x)))
+    const alike = (ops: DocxOp[], prior: DocxOp[]) => adapter.alike(ops, prior).map((l) => l!.map((x) => prior.indexOf(x)))
     // (the second of each is of the text the first left)
     expect(alike([op(1, 0, 1), op(1, 0, 1)], [op(1, 2, 1), op(1, 1, 1, 'xy'), op(1, 1, 2)])).toEqual([[], [1]])
     expect(alike([op(1, 0, 4)], [op(1, 1, 0, 'x'), op(1, 1, 1)])).toEqual([[]])
@@ -889,6 +964,71 @@ describe('collab docx: ops of other editors', () => {
     const t = performance.now()
     expect(alike([many], [many])).toEqual([[0]])
     expect(performance.now() - t).toBeLessThan(3000)
+  })
+
+  test('places no text has, and very many ops: no more than a moment', () => {
+    const op = (pid: number, at: number, del: number, t = '', more: object = {}): DocxOp => ({ t: 'text', pid, at, del, ins: t ? line(t) : [], ...more })
+    const [far, split] = [Number.MAX_SAFE_INTEGER, paras([1], ['abcd'], [p(1, 'ab'), p(9, 'cd', 1)])]
+    const quick = (f: () => void) => {
+      const t = performance.now()
+      f()
+      expect(performance.now() - t).toBeLessThan(4000)
+    }
+    quick(() => expect(adapter.alike([op(1, 0, far - 1), op(1, 2, 1)], [op(2, 0, 1)])).toEqual([[], []]))
+    const places = [0, 1, 3, 2 ** 31, far - 2, far - 1, far]
+    quick(() => {
+      for (const a of places)
+        for (const b of places)
+          for (const c of places)
+            for (const look of [{}, { look: true }]) {
+              const [x, y] = [op(1, a, b, 'xy', look), op(1, c, b)]
+              adapter.alike([x, y, split, x], [y, x, y])
+              for (const [one, two] of [[x, y], [y, x], [x, split], [split, x]]) for (const seen of [false, true]) adapter.transform(one, two, seen)
+            }
+    })
+    const n = 20_000
+    const many = (f: (i: number) => DocxOp) => Array.from({ length: n }, (_, i) => f(i))
+    for (const ops of [many((i) => op(1, i, 0, 'a')), many(() => op(1, 0, 1)), many((i) => op(1, i, 1)), many(() => op(1, 0, n, 'a', { look: true })), many((i) => op(i, 0, 2))])
+      // (too many to tell: the session says so of each)
+      quick(() => {
+        try {
+          expect(adapter.alike(ops, ops)).toHaveLength(n)
+        } catch (e) {
+          expect(String(e)).toContain('too many')
+        }
+      })
+    // (a paragraph with very many places replaced, and as many looks)
+    const cuts = Array.from({ length: n }, (_, i) => [i * 2, 1, 0])
+    const looks = cuts.map((_, i) => ({ t: 'text', text: 'b', s: { b: i % 2 > 0 } }))
+    const odd = paras([1], ['ab'.repeat(n)], [{ ...p(1, ''), runs: looks } as unknown as Paragraph], { cuts })
+    quick(() => adapter.transform(odd, op(1, 5, 1, 'x')))
+    quick(() => adapter.transform(op(1, 5, n, 'x'), odd))
+  })
+
+  test('a step that is none is not taken for one, and the editor is told all the same', () => {
+    const told: { edit?: Theirs | null; shared: unknown[] }[] = []
+    const collab = new DocxCollab(null as never)
+    Object.assign(collab, { site: 3, host: { editor: { remoteCuts: (x: typeof told) => told.push(...x) } } })
+    const op = (more: object): DocxOp => ({ t: 'text', pid: 1, at: 0, del: 1, ins: [], ...more }) as DocxOp
+    const landed = (x: DocxOp, own: DocxOp[] | null) => {
+      told.length = 0
+      collab.landed([x], [x], [x], [own])
+      return told
+    }
+    for (const step of [1, 0, {}, [], true, '', '3', '3.x', 'x3.4', null]) {
+      const [text] = landed(op({ step, back: 1, was: { pid: 1 } }), [op({ step })])
+      expect([step, text]).toEqual([step, { pids: [1], edit: { pid: 1, at: 0, del: 1, ins: [] }, shared: [undefined] } as never])
+      const [changed] = landed(paras([1], ['ab'], [p(1, 'b')], { step }), [])
+      expect([step, 'step' in (changed.edit ?? { step })]).toEqual([step, false])
+    }
+    expect(landed(op({ step: '4.7', back: true }), [op({ step: '3.5' }), op({ step: '4.6' })])[0]).toMatchObject({ edit: { step: '4.7', back: true }, shared: [5] })
+    expect(landed(op({}), null)[0].shared).toEqual([undefined])
+  })
+
+  test('the order the keys of a look were set in is no other look', () => {
+    const [a, b] = [{ b: true, color: 'red' }, { color: 'red', b: true }].map((s) => ({ ...p(1, ''), runs: [{ t: 'text', text: 'ab', s }] }) as unknown as Paragraph)
+    expect(relooked([a], [b], [])).toBe(false)
+    expect(relooked([a], [p(1, 'ab')], [])).toBe(true)
   })
 
   test('ops of an odd shape are no reason to stop', () => {
