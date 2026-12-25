@@ -91,7 +91,7 @@ interface Entry {
   made?: number
   /** see `ReplaceOpts.keep` (typing gone on with: of all of it) */
   keep?: [head: number, tail: number]
-  /** the text `takeOut` took out, and where it was (then, and when it was put in): for the redo */
+  /** the text `takeOut` took out, and where it was (when it was put in, and then): for the redo */
   text?: { runs: RRun[]; by: Hunk[] }
   /** what the edit did, in a document others edit too: which characters and paragraphs came and went (see `Trace`) */
   did?: Hunk[][]
@@ -584,6 +584,7 @@ export class DocxEditor implements RichHost<Paragraph> {
         last.selAfter = sel
         last.t = now
         last.at = ++this.tick
+        last.text = undefined
         if (hunks !== step) last.did = last.did && did && [...last.did, ...did]
         last.keep = last.keep && opts.keep && [Math.min(last.keep[0], opts.keep[0]), Math.min(last.keep[1], opts.keep[1])]
       } else {
@@ -1603,7 +1604,7 @@ export class DocxEditor implements RichHost<Paragraph> {
     const at = { pa: String(i), o: spot.at + n }
     const sel = { a: at, f: at }
     this.replace([at.pa], [next], sel, { history: false, label: 'redo', want: true, keep })
-    this.history.push({ ...e, pas: [at.pa], before: [p], after: [next], selBefore: sel, selAfter: sel, at: ++this.tick, keep, part: undefined, text: undefined, did: [this.trace.last] })
+    this.history.push({ ...e, pas: [at.pa], before: [p], after: [next], selBefore: sel, selAfter: sel, at: ++this.tick, keep, part: undefined, did: [this.trace.last] })
     return true
   }
 
@@ -1620,6 +1621,7 @@ export class DocxEditor implements RichHost<Paragraph> {
     const find = this.trace.finder(texts)
     const found = blocks.map((_, i) => find(this.wholeAt(i)?.pid ?? -1))
     const size = new Map(texts.map((x) => [x.id, x.n]))
+    const from = new Map(hunks.flatMap((h) => h.put.flatMap((x) => (typeof x === 'object' ? [[x.id, h] as const] : []))))
     if (found.some((l) => l.some((x) => size.get(x.id) !== x.n))) return
     const starts = new Set(put.filter((x) => typeof x === 'string'))
     const parts: Entry[] = []
@@ -1634,7 +1636,7 @@ export class DocxEditor implements RichHost<Paragraph> {
     for (let i = blocks.length - 1; i >= 0; i--) {
       for (const { id, n, at } of found[i].reverse()) {
         const p = blocks[i] as Paragraph
-        swap(i, [p], this.withRuns(p, deleteRange(p.runs as RRun[], at, at + n)), [at, plen(p.runs as RRun[]) - at - n], { id, n }, { runs: sliceRuns(p.runs as RRun[], at, at + n), by: [this.trace.about(p.pid!, at, n), ...hunks.filter((h) => h.put.some((x) => typeof x === 'object' && x.id === id))] })
+        swap(i, [p], this.withRuns(p, deleteRange(p.runs as RRun[], at, at + n)), [at, plen(p.runs as RRun[]) - at - n], { id, n }, { runs: sliceRuns(p.runs as RRun[], at, at + n), by: [from.get(id)!, this.trace.about(p.pid!, at, n)] })
       }
       const [a, b] = [this.wholeAt(i - 1), this.wholeAt(i)]
       if (a && b && starts.has('p' + b.pid)) swap(i - 1, [a, b], this.join(a, b, normalize([...a.runs, ...b.runs] as RRun[])), [plen(a.runs as RRun[]), plen(b.runs as RRun[])], 'p' + b.pid)
