@@ -258,6 +258,9 @@ describe('undo and redo take and give each what it put in itself, not what was t
     ['redone where it was put, not where it was taken out', three, [(r) => opInsert(r.a.ed, at(2, 1), 'X'), (r) => opDelete(r.b.ed, at(0, 1, 2, 1)), (r) => r.a.ed.undo(), (r) => r.b.ed.undo(), (r) => r.a.ed.redo()], 'abc | [t] | dXef | ghi'],
     ['undone and redone more than once', three, [(r) => opInsert(r.a.ed, at(2, 2), 'X'), (r) => opDelete(r.b.ed, at(0, 1, 2, 1)), (r) => r.a.ed.undo(), (r) => r.a.ed.redo(), (r) => r.a.ed.undo(), (r) => r.b.ed.undo(), (r) => r.a.ed.redo()], 'abc | [t] | deXf | ghi'],
     ['typed on after a redo', three, [(r) => opInsert(r.a.ed, at(2, 2), 'X'), (r) => opDelete(r.b.ed, at(0, 1, 2, 1)), (r) => r.a.ed.undo(), (r) => r.a.ed.redo(), (r) => opInsert(r.a.ed, at(0, 3), 'Y'), (r) => r.a.ed.undo(), (r) => r.a.ed.redo()], 'aeXYf | ghi'],
+    ['redone before what another typed after it', doc('ab'), [(r) => opInsert(r.a.ed, at(0, 0), 'aa'), (r) => opInsert(r.b.ed, at(0, 2), 'bb'), (r) => r.a.ed.undo(), (r) => r.a.ed.redo()], 'aabbab'],
+    ['redone where it was, the paragraph split after it', three, [(r) => opInsert(r.a.ed, at(2, 2), 'X'), (r) => opDelete(r.b.ed, at(0, 1, 2, 2)), (r) => opEnter(r.b.ed, at(0, 2)), (r) => r.a.ed.undo(), (r) => r.a.ed.redo()], 'aX | f | ghi'],
+    ['pieces of one step, each before the last one', three, [...['X', 'Y', 'Z'].map((t): Move => (r) => opInsert(r.a.ed, at(2, 2), t)), (r) => opDelete(r.b.ed, at(0, 1, 2, 1)), (r) => r.a.ed.undo(), (r) => r.a.ed.redo()], 'aeZYXf | ghi'],
     ['the same letters taken out by a third, elsewhere', doc('abc', '[t]', 'dxy', 'ghi'), [(r) => opDelete(r.a.ed, at(0, 1, 2, 1)), (r) => r.a.ed.undo(), (r) => opInsert(r.b.ed, at(2, 3), 'bc'), (r) => opDelete(r.b.ed, at(2, 3, 2, 5)), (r) => opDelete(r.c.ed, at(0, 1, 0, 3)), (r) => r.b.ed.undo(), (r) => r.a.ed.redo()], 'axybc | ghi'],
   ]
   for (const [name, src, moves, want] of cases)
@@ -270,6 +273,18 @@ describe('undo and redo take and give each what it put in itself, not what was t
       expect(await r.shown()).toBe(want)
       r.close()
     })
+})
+
+test('text redone more than once keeps the look another gave it', async () => {
+  const r = await two(await bareDocx(doc('abc', '[t]', 'def')))
+  const steps = [() => opInsert(r.a.ed, at(2, 2), 'X'), () => opDelete(r.b.ed, at(0, 1, 2, 1)), () => r.a.ed.undo(), () => r.a.ed.redo(), () => ((r.b.ed.input.lastSel = at(0, 2, 0, 3)), r.b.ed.toggle('b')), () => r.a.ed.undo(), () => r.a.ed.redo()]
+  for (const step of steps) {
+    step()
+    await r.quiet()
+  }
+  expect(await r.shown()).toBe('aeXf')
+  for (const { st } of [r.a, r.b]) expect((st.blocks[0] as unknown as { runs: { text: string; s: { b?: boolean } }[] }).runs.filter((x) => x.s.b).map((x) => x.text)).toEqual(['X'])
+  r.close()
 })
 
 test('long typing is one piece, and a paragraph nothing kept has to do with is not followed on', async () => {

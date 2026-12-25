@@ -202,19 +202,36 @@ export class Trace {
     return this.log[this.log.length - 1] ?? []
   }
 
+  /** the last edit put `x` back at `at` in paragraph `pid`: those very characters, if it could not tell */
+  again(pid: number, at: number, x: Span) {
+    if (this.present([x])) return
+    const spans = this.peek(pid)
+    this.now.set(pid, [...cut(spans, 0, at), x, ...cut(spans, at + x.n, Infinity)])
+    for (const h of this.last) h.put = [x]
+  }
+
   /** the characters before and after `n` of them at `at` in paragraph `pid` */
   about(pid: number, at: number, n: number): Hunk {
     const spans = this.peek(pid)
     return { prev: cut(spans, at - 1, 1)[0]?.id, next: cut(spans, at + n, 1)[0]?.id, out: [], put: [] }
   }
 
-  /** where text goes that stood at one of `places`: next to the first character about them that is there */
-  spot(places: Hunk[]): { pid: number; at: number } | undefined {
-    for (const [mark, after] of places.flatMap((h) => [[h.prev, 1], [h.next, 0]] as const)) {
-      if (typeof mark !== 'number') continue
-      const find = this.finder([{ id: mark, n: 1 }])
-      for (const pid of this.now.keys()) for (const s of find(pid)) return { pid, at: s.at + after }
-    }
+  /**
+   * Where text goes that was put in at `put` and taken out at `taken`: there if the characters about it are still next to
+   * each other, else by one that is there of those it was put in at
+   */
+  spot(put: Hunk, taken: Hunk): { pid: number; at: number } | undefined {
+    for (const [{ prev, next }, same] of [[taken, true], [put, false], [taken, false]] as const)
+      for (const [mark, after] of [[prev, 1], [next, 0]] as const) {
+        if (typeof mark !== 'number') continue
+        const find = this.finder([{ id: mark, n: 1 }])
+        for (const pid of this.now.keys())
+          for (const s of find(pid)) {
+            const at = s.at + after
+            const now = this.about(pid, at, 0)
+            if (!same || (now.prev === prev && now.next === next)) return { pid, at }
+          }
+      }
     return undefined
   }
 
