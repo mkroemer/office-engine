@@ -23,6 +23,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
 const style = (id: string, pPr = '', next = '') =>
   `<w:style w:type="paragraph" w:styleId="${id}"><w:name w:val="${id}"/><w:basedOn w:val="Normal"/>${next && `<w:next w:val="${next}"/>`}<w:pPr>${pPr}</w:pPr></w:style>`
+const HEADING = (next = '') => `<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/>${next && `<w:next w:val="${next}"/>`}<w:pPr><w:pageBreakBefore/></w:pPr></w:style>`
 const STYLES = style('Chapter', '<w:pageBreakBefore/>') + style('Part', '<w:pageBreakBefore/>', 'Plain') + style('Lead', '', 'Chapter') + style('Plain')
 const DIRECT = '<w:pageBreakBefore/>'
 const STYLED = '<w:pStyle w:val="Chapter"/>'
@@ -277,6 +278,154 @@ describe('docx: a paragraph made from one with "page break before"', () => {
   })
 })
 
+describe('docx: Enter before the engine has said what a style picked does', () => {
+  /** `run` with and without waiting for the engine after each step; the same is shown and written */
+  const both = async (src: Blob, run: (c: Opened, step: () => Promise<void>) => Promise<unknown>) => {
+    const files: string[] = []
+    for (const waits of [true, false])
+      await solo(src, async (c) => {
+        await run(c, async () => void (waits && (await idle(c))))
+        await idle(c)
+        files.push(await xmlOf(await c.client.call('save')))
+      })
+    expect(files[1]).toBe(files[0])
+  }
+  const cellDoc = () =>
+    bareDocx(para('One') + `<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:tcPr/>${para('Chapter')}</w:tc></w:tr></w:tbl>` + para('End'), { styles: STYLES })
+
+  test('a style with the break, Enter once and twice, taken back', async () => {
+    await both(await doc(''), async (c, step) => {
+      c.ed.setPara({ style: 'Chapter' }, {}, at(1, 0))
+      await step()
+      opEnter(c.ed, at(1, 4))
+      await step()
+      if (!c.ed.busy) await shows(c, ['One', '^Chap', 'ter', 'End'])
+      opEnter(c.ed, at(2, 1))
+      await shows(c, ['One', '^Chap', 't', 'er', 'End'])
+      for (let i = 0; i < 3; i++) {
+        c.ed.undo()
+        await step()
+      }
+      expect(await shows(c, ['One', 'Chapter', 'End'])).toBe(await xmlOf(await doc('')))
+    })
+  })
+
+  test('a style picked and at once undone, then Enter: nothing is written of it', async () => {
+    await both(await doc(''), async (c, step) => {
+      c.ed.setPara({ style: 'Chapter' }, {}, at(1, 0))
+      await step()
+      c.ed.undo()
+      await step()
+      opEnter(c.ed, at(1, 4))
+      expect(await shows(c, ['One', 'Chap', 'ter', 'End'])).not.toMatch(/pageBreakBefore|pStyle/)
+      c.ed.setPara({ style: 'Chapter' }, {}, at(2, 0))
+      await shows(c, ['One', 'Chap', '^ter', 'End'])
+    })
+  })
+
+  test('the style it had given back, and the property turned off, at once', async () => {
+    await both(await doc(STYLED), async (c, step) => {
+      c.ed.setPara({ style: 'Plain' }, {}, at(1, 0))
+      await step()
+      opEnter(c.ed, at(1, 4))
+      await step()
+      c.ed.setPara({ style: 'Chapter' }, {}, at(1, 0))
+      await step()
+      opEnter(c.ed, at(1, 2))
+      expect(await shows(c, ['One', '^Ch', 'ap', 'ter', 'End'])).toContain(OFF)
+    })
+    await both(await doc(DIRECT), async (c, step) => {
+      c.ed.setPara({ pageBreak: false }, {}, at(1, 0))
+      await step()
+      c.ed.setPara({ pageBreak: true }, {}, at(1, 0))
+      await step()
+      opEnter(c.ed, at(1, 4))
+      await shows(c, ['One', '^Chap', 'ter', 'End'])
+    })
+  })
+
+  test('at the end, where the style says which one follows', async () => {
+    for (const [picked, want, off] of [['Chapter', '', true], ['Part', '', false], ['Lead', '^', false]] as const)
+      await both(await doc(''), async (c, step) => {
+        c.ed.setPara({ style: picked }, {}, at(1, 0))
+        await step()
+        opEnter(c.ed, at(1, 7))
+        const xml = await shows(c, ['One', (picked === 'Lead' ? '' : '^') + 'Chapter', want, 'End'])
+        expect(xml.includes(OFF)).toBe(off)
+      })
+  })
+
+  test('in a table cell', async () => {
+    await both(await cellDoc(), async (c, step) => {
+      c.ed.setPara({ style: 'Chapter' }, {}, at('1.0.0.0', 0))
+      await step()
+      opEnter(c.ed, at('1.0.0.0', 4))
+      await step()
+      opEnter(c.ed, at('1.0.0.1', 1))
+      await step()
+      caret(c, at('1.0.0.0', 0))
+      c.ed.tableOp('rowBelow')
+      await shows(c, ['One', '[^Chap/t/er;]', 'End'])
+    })
+  })
+
+  test('a style made from the text, then Enter', async () => {
+    // (the built-in heading is not in the file: it is added, then given to the paragraph; the second one has the break)
+    for (const [target, src, want] of [['@h1', await doc(''), 'Chap'], ['Chapter', await doc(''), '^Chap']] as const)
+      await solo(src, async (c) => {
+        caret(c, at(1, 2))
+        await c.ed.updateStyle(target)
+        opEnter(c.ed, at(1, 4))
+        await shows(c, ['One', want, 'ter', 'End'])
+      })
+  })
+
+  test('a heading pasted, with paragraphs after it', async () => {
+    const h1 = (c: Opened, next?: string) => {
+      c.ed.styles = [{ id: 'Heading1', name: 'heading 1', next }] as StyleInfo[]
+    }
+    const sids = (c: Opened) => c.st.blocks.map((b) => (b as Paragraph).sid)
+    for (const next of [undefined, 'Normal'])
+      for (const [into, pPr] of [['Normal', ''], ['Sub', '<w:pStyle w:val="Sub"/>']] as const) {
+        const src = await bareDocx(para('One') + para('Chapter', pPr) + para('End'), { styles: HEADING(next) + style('Sub') })
+        await solo(src, async (c, was) => {
+          h1(c, next)
+          await paste(c, at(1, 4), '<h1>A</h1><p>B</p>')
+          expect(await shows(c, ['One', '^ChapA', 'Bter', 'End'])).not.toContain(OFF)
+          expect(sids(c)).toEqual(['Normal', 'Heading1', into, 'Normal'])
+          c.ed.undo()
+          expect(await shows(c, ['One', 'Chapter', 'End'])).toBe(was)
+          await paste(c, at(1, 4), '<h1>A</h1><p>B</p><p>C</p>')
+          await shows(c, ['One', '^ChapA', 'B', 'Cter', 'End'])
+          expect(sids(c)).toEqual(['Normal', 'Heading1', next ?? into, next ?? into, 'Normal'])
+        })
+      }
+    // each heading pasted is one of its own, a list item after one is not a heading
+    await solo(await bareDocx(para('One') + para('End'), { styles: HEADING() }), async (c) => {
+      h1(c)
+      await paste(c, at(0, 3), '<p>x</p><h1>A</h1><h1>B</h1><ul><li>l</li></ul><p>z</p>')
+      await shows(c, ['Onex', '^A', '^B', 'l', 'z', 'End'])
+      expect(sids(c)).toEqual(['Normal', 'Heading1', 'Heading1', 'Normal', 'Normal', 'Normal'])
+    })
+    // into a paragraph whose own style has the break: what is left of it after the paste does not start a page
+    await solo(await bareDocx(para('One') + para('Chapter', STYLED) + para('End'), { styles: STYLES + HEADING() }), async (c) => {
+      h1(c)
+      await paste(c, at(1, 4), '<h1>A</h1><p>B</p>')
+      await shows(c, ['One', '^ChapA', 'Bter', 'End'])
+    })
+  })
+
+  test('a document without a page break says nothing of one', async () => {
+    await solo(await doc(''), async (c) => {
+      opEnter(c.ed, at(1, 4))
+      opInsert(c.ed, at(2, 0), 'a\nb')
+      caret(c, at(2, 0))
+      c.ed.insertTable(1, 1)
+      expect(await xmlOf(await c.client.call('save'))).not.toContain('pageBreakBefore')
+    })
+  })
+})
+
 describe('collab docx: a paragraph made from one with "page break before"', () => {
   async function join(hub: CollabHub, name: string, src: Blob) {
     const x = await load(src)
@@ -340,6 +489,24 @@ describe('collab docx: a paragraph made from one with "page break before"', () =
         for (const c of [taken, fresh]) c.destroy()
       })
     }
+  })
+
+  test('a style picked and Enter at once, a heading pasted: every copy has the same', async () => {
+    await room(await doc(''), async (cs, hub) => {
+      cs[0].ed.setPara({ style: 'Chapter' }, {}, at(1, 0))
+      opEnter(cs[0].ed, at(1, 4))
+      await same(cs, ['One', '^Chap', 'ter', 'End'])
+      cs[1].ed.setPara({ style: 'Plain' }, {}, at(2, 0))
+      cs[1].ed.setPara({ style: 'Chapter' }, {}, at(2, 0))
+      opEnter(cs[1].ed, at(2, 1))
+      await same(cs, ['One', '^Chap', '^t', 'er', 'End'])
+      cs[0].ed.styles = [{ id: 'Chapter', name: 'heading 1' }] as StyleInfo[]
+      await paste(cs[0], at(0, 3), '<h1>A</h1><p>B</p>')
+      const want = ['^OneA', 'B', '^Chap', '^t', 'er', 'End']
+      await same(cs, want)
+      cs.push(await join(hub, 'Cy', await doc('')))
+      await same(cs, want)
+    })
   })
 
   test('Enter while the other types in the paragraph, whoever the hub has first', async () => {

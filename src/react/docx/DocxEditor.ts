@@ -451,8 +451,9 @@ export class DocxEditor implements RichHost<Paragraph> {
     }
     // The page break before the paragraph stays with its first half, at the start of a paragraph too: what is on its page
     // stays there. The second half is written from the same paragraph of the file, or has the style that sets the break.
-    // (A part after a page break in the text: whether the paragraph has the property is with its first part.)
-    if (p.pb || p.pd?.pageBreak || p.ps.pageBreakBefore) b.pd = { ...b.pd, pageBreak: false }
+    // (Said of every one: whether there is a break to keep away is the engine's to know. A style picked a moment ago
+    // has not been answered yet, and of a paragraph a page break in its text cuts, the first part has the property.)
+    b.pd = { ...b.pd, pageBreak: false }
     if (atEnd) {
       const next = this.styles.find((s) => s.id === p.sid)?.next
       if (next && next !== p.sid) {
@@ -2067,20 +2068,27 @@ export class DocxEditor implements RichHost<Paragraph> {
 
   private pasteParas(sel: Sel, paras: PastedPara[]) {
     const lines = paras.map((p) => p.runs as RRun[])
-    const headingId = (n: number) => this.styles.find((s) => s.name.toLowerCase() === `heading ${n}`)?.id
+    const headingOf = (p: PastedPara | undefined) => (p?.heading ? this.styles.find((s) => s.name.toLowerCase() === `heading ${p.heading}`)?.id : undefined)
+    const into = this.para(ordered(this, sel)[0].pa)?.sid
     const props = paras.map((p, i) => {
       // a paragraph after a list item is split from it and would stay an item
       const leaves = !p.list && i > 0 && !!paras[i - 1].list
-      if (!p.heading && !p.list && !leaves) return undefined
+      const h = headingOf(p)
+      // one after a heading is split from it too, and would be one: it has the style of the paragraph pasted into, unless
+      // the heading's style says which one follows
+      const over = h || i === 0 ? undefined : headingOf(paras[i - 1])
+      if (!h && !p.list && !leaves && !over) return undefined
       return (q: Paragraph) => {
-        const h = p.heading ? headingId(p.heading) : undefined
-        const pd: ParaDirty = h ? restyled(q, h) : { ...q.pd }
+        const plain = over !== undefined && q.sid === over
+        const pd: ParaDirty = h ? restyled(q, h) : plain ? { ...q.pd, style: into ?? '', pageBreak: false } : { ...q.pd }
+        // (a heading after a heading is not the second half of it: its style says whether it starts a page)
+        if (h && i > 0) pd.pageBreak = null
         if (p.list) {
           pd.list = p.list
           if (p.level) pd.ilvl = p.level
           else delete pd.ilvl
         } else if (leaves) pd.list = 'none'
-        return { ...q, pd, sid: h ?? q.sid, edited: true }
+        return { ...q, pd, sid: plain ? into : (h ?? q.sid), edited: true }
       }
     })
     opInsertRuns(this, sel, lines, { label: 'paste' }, props as unknown as ((p: RichParaLike) => RichParaLike)[])
