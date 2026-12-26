@@ -1,9 +1,11 @@
 /**
- * Two people change the same paragraphs at the same time: one's edit takes a paragraph away (joins it to the one before
- * it), the other's, sequenced after it, brings it back (joins the next one to it). The first one's undo then has the
- * paragraph as it was before their edit, and the document has it as the other left it. Whether the text of the first is
- * all accounted for in the second cannot be told by comparing them: the same characters may stand in both for another
- * reason. It is told from the ops: which characters of the paragraph the other's edit was made from.
+ * Two people change the same paragraphs at the same time: one's edit takes a paragraph away, the other's, sequenced after
+ * it, brings it back. Two changes of paragraphs do not do that (`mergeParas` makes one of them); a deletion across a table
+ * and a join to the paragraph it ends in do, and changes of an older editor, which do not say what text they found. The
+ * first one's undo then has the paragraph as it was before their edit, and the document has it as the other left it.
+ * Whether the text of the first is all accounted for in the second cannot be told by comparing them: the same characters
+ * may stand in both for another reason. It is told from the ops: which characters of the paragraph the other's edit was
+ * made from.
  */
 import { runsText, textDiff, type RRun } from '../react/edit/rich'
 import type { Known } from '../react/docx/DocxEditor'

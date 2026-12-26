@@ -9,6 +9,7 @@ import type { Block, Inline, Paragraph } from '../core/docx/types'
 import { normalize, plen, runsText, sliceRuns, splitRuns, textDiff, type RRun } from '../react/edit/rich'
 import type { Moved } from '../react/docx/DocxEditor'
 import type { DocxOp } from './docx'
+import { asOne, largest, parts as partsOf } from './docx-text'
 
 type BlocksOp = Extract<DocxOp, { t: 'blocks' }>
 type TextOp = Extract<DocxOp, { t: 'text' }>
@@ -233,24 +234,44 @@ export function textOverBlocks(op: TextOp, prior: BlocksOp): TextOp | null | und
   return to(i, x, y - x, look ? (sliceRuns(op.ins as RRun[], x - op.at, y - op.at) as Inline[]) : [])
 }
 
+/** The same for one that keeps text in the middle of it, which `prior` took some of: each of its parts goes where its place is now */
+export function partsOverBlocks(op: TextOp, prior: BlocksOp): TextOp | null {
+  let now = prior
+  const did = partsOf(op).flatMap((p) => {
+    const t = textOverBlocks(p, now)
+    now = blocksOverText(now, p)
+    return t && (t.del || t.ins.length) ? [t] : []
+  })
+  if (did.length < 2) return did[0] ?? null
+  const p = now.next.find((b): b is Paragraph => isPara(b) && b.pid === did[0].pid)
+  // (in several paragraphs, a table was pasted between: one op is of one of them)
+  if (!p || did.some((t) => t.pid !== p.pid)) return textOverBlocks(largest(op), prior) ?? null
+  const last = did[did.length - 1]
+  return { ...asOne(op, did, sliceRuns(p.runs as RRun[], did[0].at, last.at + plen(last.ins as RRun[])) as Inline[]), pid: did[0].pid }
+}
+
 /**
  * A change of paragraphs `op` and one of blocks sequenced first (`prior`) that took apart or joined paragraphs of it.
- * `cut`: what that did to the text those that are still there keep; else, when none of them is, what the op put in them
- * (`text`), or the paragraph their text was joined to (`to`): what the op made of them goes after it.
+ * `cut`: what that did to the text those that are still there keep, and all the text of the others (`gone`; not told when
+ * the op joins paragraphs). When none of them is still there: what the op put in them (`text`), or the paragraph their
+ * text was joined to (`to`): what the op made of them goes after it.
  */
-export function parasInBlocks(op: ParasOp, prior: BlocksOp): { cut: TextOp[]; text?: TextOp | null; to?: number } {
+export function parasInBlocks(op: ParasOp, prior: BlocksOp): { cut: TextOp[]; gone?: number[]; text?: TextOp | null; to?: number } {
   const spans = toldBy(prior).moved
   const of = (pid: number) => spans.find(([from]) => from === pid)
   const now = (pid: number) => prior.next.find((b): b is Paragraph => isPara(b) && b.pid === pid)
   const pids = [...new Set(op.before)]
-  if (pids.length && pids.every((pid) => of(pid) && !now(pid))) {
+  const gone = pids.filter((pid) => of(pid) && !now(pid))
+  if (pids.length && gone.length === pids.length) {
     const typed = pids.length === 1 ? textIn(op, pids[0]) : undefined
     return { cut: [], to: of(pids[pids.length - 1])![3], ...(typed ? { text: textOverBlocks(typed, prior) } : {}) }
   }
+  const joins = pids.some((pid) => !op.next.some((p) => p.pid === pid))
   const cut = pids.flatMap((pid): TextOp[] => {
     const [i, p] = [op.before.indexOf(pid), of(pid) && now(pid)]
+    if (op.base?.[i] && !joins && gone.includes(pid)) return [{ t: 'text', pid, at: 0, del: op.base[i].length, ins: [] }]
     const d = p && op.base && textDiff(op.base[i], textOf(p))
     return d ? [{ t: 'text', pid, at: d.at, del: d.del, ins: sliceRuns(p.runs as RRun[], d.at, d.at + d.ins) as Inline[] }] : []
   })
-  return { cut }
+  return { cut, gone: joins ? [] : gone }
 }

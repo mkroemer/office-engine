@@ -32,9 +32,14 @@ export interface Adapter<Op> {
   ready?(): Promise<void>
   /**
    * `op` adjusted to apply after `prior`, a concurrent op of another site that was sequenced first.
-   * Must be deterministic; return `op` itself when unaffected, null to drop it.
+   * Must be deterministic; return `op` itself when unaffected, null to drop it. `seen`: it is the other way round, `op`
+   * was sequenced before `prior` and is adjusted for the ops made after `prior` (where the last one wins, that is `prior`).
    */
-  transform(op: Op, prior: Op): Op | null
+  transform(op: Op, prior: Op, seen?: boolean): Op | null
+  /** ops of another client as they were sent, now merged here: also those of which nothing was left to do */
+  arrived?(sent: Op[]): void
+  /** what is sent in place of a local op that is not sequenced yet when nothing of it is left to do; null: nothing */
+  nothing?(op: Op): Op | null
   /**
    * Async work before ops get applied (fetching resources, waiting for IME composition to end…),
    * so that `revert` / `apply` during a rebase can run without yielding to user input.
@@ -496,6 +501,7 @@ export class CollabSession<Op = unknown> {
       const ops = this.canonical(b)
       if (ops === null) return
       await this.remote(ops)
+      this.adapter.arrived?.(Array.isArray(b.ops) ? (b.ops as Op[]) : [])
       this.log.push({ seq: b.seq, site: b.site, ops, id: b.id })
     }
     this.rev = b.seq
@@ -540,7 +546,7 @@ export class CollabSession<Op = unknown> {
       out = out.map((o) => {
         if (o === null || seen === null) return o
         const next = this.adapter.transform(o, seen)
-        seen = this.adapter.transform(seen, o)
+        seen = this.adapter.transform(seen, o, true)
         return next
       })
     }
@@ -608,7 +614,7 @@ export class CollabSession<Op = unknown> {
     const rebase = next.some((o, i) => o !== pending[i].op) || (applied.length > 0 && (this.adapter.conflicts?.(applied, ops) ?? true))
     if (rebase) await this.revertAll(pending)
     for (const op of ops) await this.applyRemote(op)
-    pending.forEach((it, i) => (it.op = next[i]))
+    pending.forEach((it, i) => (it.op = next[i] ?? (it.op && (this.adapter.nothing?.(it.op) ?? null))))
     if (!rebase) return
     for (const it of pending) {
       if (!it.op || (this.adapter.pessimistic?.(it.op) && !it.applied && it.done)) continue

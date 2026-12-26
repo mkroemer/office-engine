@@ -110,16 +110,25 @@ export function sliceRuns<R extends RRun>(runs: R[], a: number, b: number): R[] 
   return splitRuns(splitRuns(runs, b)[0], a)[1]
 }
 
+/** how many characters `a` and `b` both start with. (Two emoji may share a UTF-16 unit: one is counted whole, never by half) */
+function startAlike(a: string, b: string): number {
+  let n = 0
+  while (n < a.length && n < b.length && a[n] === b[n]) n++
+  return /[\uD800-\uDBFF]/.test(a.charAt(n - 1)) ? n - 1 : n
+}
+
+/** how many they both end with, `most` of them */
+export function endAlike(a: string, b: string, most = Math.min(a.length, b.length)): number {
+  let n = 0
+  while (n < most && a[a.length - 1 - n] === b[b.length - 1 - n]) n++
+  return /[\uDC00-\uDFFF]/.test(a.charAt(a.length - n)) ? n - 1 : n
+}
+
 /** the one range of `a` replaced to give `b` (what both start and end with left out), null when they are the same */
 export function textDiff(a: string, b: string): { at: number; del: number; ins: number } | null {
   if (a === b) return null
-  let pre = 0
-  while (pre < a.length && pre < b.length && a[pre] === b[pre]) pre++
-  // two emoji may share the first or the last UTF-16 unit: a character is replaced whole, never by half
-  if (/[\uD800-\uDBFF]/.test(a.charAt(pre - 1))) pre--
-  let suf = 0
-  while (suf < a.length - pre && suf < b.length - pre && a[a.length - 1 - suf] === b[b.length - 1 - suf]) suf++
-  if (/[\uDC00-\uDFFF]/.test(a.charAt(a.length - suf))) suf--
+  const pre = startAlike(a, b)
+  const suf = endAlike(a, b, Math.min(a.length, b.length) - pre)
   return { at: pre, del: a.length - pre - suf, ins: b.length - pre - suf }
 }
 
@@ -129,12 +138,7 @@ export function textDiff(a: string, b: string): { at: number; del: number; ins: 
  * selection that began or ended with the same characters, and those are not the ones that were there
  */
 export function replacedAlike(a: string, b: string, head: number, tail: number): boolean {
-  const n = Math.min(a.length, b.length)
-  let pre = 0
-  while (pre < n && a[pre] === b[pre]) pre++
-  let suf = 0
-  while (suf < n && a[a.length - 1 - suf] === b[b.length - 1 - suf]) suf++
-  return head + tail < Math.min(n, pre + suf)
+  return head + tail < Math.min(a.length, b.length, startAlike(a, b) + endAlike(a, b))
 }
 
 /**

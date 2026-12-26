@@ -514,6 +514,39 @@ describe('section breaks of joined paragraphs, several editors', () => {
     }
   })
 
+  // (the paragraphs of `doc`: One, Two and a break, Three, Four and a break, Five)
+  const back = (p: number) => (x: E) => opBackspace(x.ed, at(p, 0))
+  const enter = (p: number, o: number) => (x: E) => opEnter(x.ed, at(p, o))
+  const REST = ['§10000', ...TAIL]
+  const PAIRS: [name: string, a: (x: E) => void, b: (x: E) => void, want: string[]][] = [
+    ['both join the paragraph that ends a section', back(1), (x) => opDeleteForward(x.ed, at(0, 3)), ['OneTwo', ...REST]],
+    ['a join, and Enter at its end', back(1), enter(1, 3), ['OneTwo', '', ...REST]],
+    ['both split it', enter(1, 1), enter(1, 2), ['One', 'T', 'w', 'o', ...REST]],
+    ['a deletion up to it, and Enter in what is left', (x) => opDelete(x.ed, at(0, 1, 1, 1)), enter(1, 2), ['Ow', 'o', ...REST]],
+    ['a join, and lines pasted at its end', back(1), (x) => opInsert(x.ed, at(1, 3), 'x\ny'), ['OneTwox', 'y', ...REST]],
+    ['a join before the break, and one after it', back(1), back(4), ['OneTwo', '§10000', 'ThreeFour', '§11000', 'Five']],
+    ['Enter before the break, and one after it', enter(1, 2), enter(3, 0), ['One', 'Tw', 'o', '§10000', '', ...TAIL]],
+  ]
+  for (const [name, a, b, want] of PAIRS)
+    test(`two at the same moment beside a break, ${name}: each break is there once`, async () => {
+      for (const first of [0, 1]) {
+        const r = await room(await doc())
+        const check = async () => {
+          await r.agree()
+          expect(shows(r.all[0]).filter((s) => s.startsWith('§'))).toEqual(['§10000', '§11000'])
+        }
+        for (const who of [first, 1 - first]) [a, b][who](r.all[who])
+        await check()
+        expect(shows(r.all[0])).toEqual(want)
+        for (const k of ['undo', 'redo'] as const)
+          for (const x of r.all) {
+            x.ed[k]()
+            await check()
+          }
+        r.close()
+      }
+    })
+
   test('a deletion over a break leaves the same breaks at every copy, taken back and made again too', async () => {
     const r = await room(await bareDocx(para('ab', A) + para('cd') + para('ef'), HEADERS))
     const [a] = r.all
