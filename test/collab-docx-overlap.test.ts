@@ -538,6 +538,21 @@ describe('collab docx: an undo that takes nothing of the other person along, or 
           })
   })
 
+  test('typed over by one while two type in it, undone: what they typed is next to an emoji, not in it', async () => {
+    const over = (z: number): Step => (c) => opInsert(c.ed, at(0, 0, 0, z), 'x')
+    for (const [doc, typed, undone] of [['a😁b', 'yxt', 'ya😁tb'], ['a😁b😆c', 'yxt', 'ya😁tb😆c']])
+      await room(para(doc), 3, async (copies, hub, src) => {
+        await race(copies, [0, 1, 2], [over(doc.length), type(0, 0, 'y'), type(0, 3, 't')])
+        await same(copies, [typed], hub, src)
+        copies[0].ed.undo()
+        await settle(copies)
+        await same(copies, [undone], hub, src)
+        copies[0].ed.redo()
+        await settle(copies)
+        await same(copies, [typed], hub, src)
+      })
+  })
+
   test('steps in one paragraph changed at the same moment: only what gives back text they deleted too is left out', async () => {
     // `+1p`: p typed at 1, `-1,3`: that deleted, `=0,2u`: u typed over it, `*0,2`: that made bold; places in characters
     const edits = (l: string, cs: string[]): Step => (c) => {

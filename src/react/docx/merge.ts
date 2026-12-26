@@ -433,6 +433,9 @@ export function spread(theirs: Theirs[], pid: number, step?: PutsIn): boolean {
 /** what the one puts in is in what the other does: after `n` of what `a` puts in, or `b` */
 type Within = { in: 'a' | 'b'; n: number }
 
+/** offset `o` of `text`, not in the middle of an emoji: after it */
+const whole = (text: string, o: number) => (/^[\ud800-\udbff][\udc00-\udfff]/.test(text.slice(Math.max(o - 1, 0))) && o > 0 ? o + 1 : o)
+
 /**
  * Whether what `b` did cannot be told from what `a`, a step taken back, puts back or takes out, at the same place; `first`:
  * whether `a` puts in what comes first there, where that is known (`b` was made right before, or after, what `a` puts back,
@@ -445,7 +448,7 @@ function mixed(a: ParaEdit, b: ParaEdit & { was?: Was[] }, made?: number): { mix
   const text = texted(a)
   const starts = startsOf(a.next.map(textOf))
   const { pid, at, rest } = b.was?.filter((x) => x.step === made).pop() ?? {}
-  const places = pid === undefined || b.cuts.length !== 1 || b.cuts[0][1] ? [] : a.next.flatMap((p, k) => (p.pid === pid ? [starts[k] + (at ?? textOf(p).length - rest!)] : []))
+  const places = pid === undefined || b.cuts.length !== 1 || b.cuts[0][1] ? [] : a.next.flatMap((p, k) => (p.pid === pid ? [starts[k] + whole(textOf(p), at ?? textOf(p).length - rest!)] : []))
   let grown = 0
   let first: boolean | Within | undefined
   for (const [x, del, ins] of places.length ? a.cuts : []) {
