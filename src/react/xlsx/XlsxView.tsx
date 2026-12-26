@@ -15,7 +15,7 @@ import { useFileOps, useViewer, useSelectAll } from '../common/Slots'
 import { useViewCommands, type TextFormat } from '../controller'
 import { cellFormat, cellPatch, marksAfter } from '../edit/format'
 import { Status } from '../common/Status'
-import { ContextMenu, MOD, type MenuItem } from '../common/ContextMenu'
+import { ContextMenu, type MenuItem } from '../common/ContextMenu'
 import { ConfirmDialog, Toast } from '../common/Dialog'
 import { FindBar } from '../docx/FindBar'
 import { XlsxToolbar, type MergeMode } from './XlsxToolbar'
@@ -42,6 +42,7 @@ import { cssColor, cssPaint } from '../../core/color'
 import { cssFont } from '../../core/fonts'
 import { dict } from '../../core/dict'
 import { formatCount, formatNumber, useStrings } from '../strings'
+import { cmd, isApple, keyOf, shortcut } from '../common/keys'
 
 const BLOCK = 128
 const HH = 22
@@ -2340,8 +2341,11 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
     // (an edit F2 asked for and the worker has not answered yet is let go, whatever else Escape closes)
     if (e.key === 'Escape') opening.current = null
     if (edit) return
-    const mod = e.metaKey || e.ctrlKey
-    const k = e.key.toLowerCase()
+    // letters are commands with the platform's command key; Ctrl with a key that is no letter (arrows, Home, Space, `;`)
+    // is Excel's on every platform
+    const mod = cmd(e)
+    const ctrl = e.metaKey || e.ctrlKey
+    const k = keyOf(e)
     if (list) {
       // the list of the cell is open: the arrows walk it, Enter takes the value, Escape closes it
       const n = list.data?.values.length ?? 0
@@ -2360,7 +2364,7 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
       if (e.key !== 'Shift' && e.key !== 'Alt' && e.key !== 'Control' && e.key !== 'Meta') setListAt(null)
     }
     // Alt+Down on a cell that takes a value of a list opens the list (as in Excel)
-    if (editable && e.altKey && !mod && e.key === 'ArrowDown' && detail?.validation?.type === 'list') {
+    if (editable && e.altKey && !ctrl && e.key === 'ArrowDown' && detail?.validation?.type === 'list') {
       e.preventDefault()
       openList()
       return
@@ -2408,15 +2412,16 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
         return
       }
     }
-    if (mod && (k === 'f' || k === 'h')) {
+    // (⌘H hides the application on a Mac: Replace stays on Ctrl+H, as in Excel there)
+    if ((mod && k === 'f') || ((mod || (isApple() && e.ctrlKey)) && k === 'h')) {
       e.preventDefault()
       setFind((f) => ({ ...f, open: true, replace: k === 'h' || f.replace, tick: f.tick + 1 }))
       return
     }
     // Shift+Space selects the row(s), Ctrl+Space the column(s) of the selection
-    if (e.code === 'Space' && (e.shiftKey || mod) && !e.altKey) {
+    if (e.code === 'Space' && (e.shiftKey || ctrl) && !e.altKey) {
       e.preventDefault()
-      if (mod) setSel({ ar: 0, ac: rect.c0, fr: Math.max(0, s.rows - 1), fc: rect.c1, whole: 'col' })
+      if (ctrl) setSel({ ar: 0, ac: rect.c0, fr: Math.max(0, s.rows - 1), fc: rect.c1, whole: 'col' })
       else setSel({ ar: rect.r0, ac: 0, fr: rect.r1, fc: Math.max(0, s.cols - 1), whole: 'row' })
       return
     }
@@ -2430,7 +2435,7 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
       return
     }
     // Alt+Down on a header cell of the sheet's filter opens the list of its column (as in Excel)
-    if (editable && e.altKey && !mod && e.key === 'ArrowDown' && s.filter && act.r === s.filter.range.r0 && act.c >= s.filter.range.c0 && act.c <= s.filter.range.c1) {
+    if (editable && e.altKey && !ctrl && e.key === 'ArrowDown' && s.filter && act.r === s.filter.range.r0 && act.c >= s.filter.range.c0 && act.c <= s.filter.range.c1) {
       e.preventDefault()
       openFilter(act.c)
       return
@@ -2445,14 +2450,14 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
       e.preventDefault()
       tabStart.current = null
       const [dr, dc] = moves[e.key]
-      if (mod && !e.key.startsWith('Page')) void jump(dr, dc, e.shiftKey)
+      if (ctrl && !e.key.startsWith('Page')) void jump(dr, dc, e.shiftKey)
       else moveBy(dr, dc, e.shiftKey)
       return
     }
     if (e.key === 'Home' || e.key === 'End') {
       e.preventDefault()
       tabStart.current = null
-      void homeEnd(e.key === 'End', mod, e.shiftKey)
+      void homeEnd(e.key === 'End', ctrl, e.shiftKey)
       return
     }
     if (e.key === 'Enter' || e.key === 'Tab') {
@@ -2468,7 +2473,7 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
       autoFn('SUM')
       return
     }
-    if (mod && !e.altKey && e.code === 'Semicolon') {
+    if (ctrl && !e.altKey && e.code === 'Semicolon') {
       // today's date (with Shift: the time), as a value in a date format
       e.preventDefault()
       stamp(e.shiftKey)
@@ -2768,7 +2773,7 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
       }
     }
     await sheetOp({ op: 'merge', range, mode })
-    if (dropped) setToast(str.xlsx.mergeDropped(dropped, `${MOD}Z`))
+    if (dropped) setToast(str.xlsx.mergeDropped(dropped, shortcut('mod+z')))
   }
   const freeze = (kind: 'none' | 'row' | 'col' | 'sel') =>
     void sheetOp({ op: 'freeze', rows: kind === 'row' ? 1 : kind === 'sel' ? sel.ar : 0, cols: kind === 'col' ? 1 : kind === 'sel' ? sel.ac : 0 })
@@ -2957,17 +2962,17 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
     const forCols = sel.whole !== 'row'
     const items: (MenuItem | false)[] = [
       ...comment,
-      { label: str.edit.cut, icon: 'cut', hint: `${MOD}X`, sep: comment.length > 0, run: () => document.execCommand('cut') },
-      { label: str.edit.copy, icon: 'copy', hint: `${MOD}C`, run: () => document.execCommand('copy') },
+      { label: str.edit.cut, icon: 'cut', hint: shortcut('mod+x'), sep: comment.length > 0, run: () => document.execCommand('cut') },
+      { label: str.edit.copy, icon: 'copy', hint: shortcut('mod+c'), run: () => document.execCommand('copy') },
       {
         label: str.edit.paste,
         icon: 'paste',
-        hint: `${MOD}V`,
+        hint: shortcut('mod+v'),
         run: () =>
           void navigator.clipboard
             ?.readText()
             .then(pasteText)
-            .catch(() => setToast(str.edit.clipboardBlocked(`${MOD}V`))),
+            .catch(() => setToast(str.edit.clipboardBlocked(shortcut('mod+v')))),
       },
       forRows && { label: str.xlsx.rowsAbove(nr), icon: 'rowAbove', sep: true, run: () => rowsOp('rowAbove') },
       forRows && { label: str.xlsx.rowsBelow(nr), icon: 'rowBelow', run: () => rowsOp('rowBelow') },
@@ -2983,10 +2988,10 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
       { label: (single ? str.xlsx.sortSheetAsc : str.xlsx.sortRangeAsc)(colName(sel.ac)), icon: 'sortAZ', run: () => sortBy(false) },
       { label: (single ? str.xlsx.sortSheetDesc : str.xlsx.sortRangeDesc)(colName(sel.ac)), icon: 'sortZA', run: () => sortBy(true) },
       { label: s.filter ? str.xlsx.filterOff : str.xlsx.filterOn, icon: 'filter', run: () => void toggleFilter() },
-      { label: str.xlsx.fillDown, icon: 'down', hint: `${MOD}D`, run: () => void sheetOp({ op: 'fill', range: rect, dir: 'down' }), disabled: nr === 1 },
-      { label: str.xlsx.fillRight, hint: `${MOD}R`, run: () => void sheetOp({ op: 'fill', range: rect, dir: 'right' }), disabled: nc === 1 },
+      { label: str.xlsx.fillDown, icon: 'down', hint: shortcut('mod+d'), run: () => void sheetOp({ op: 'fill', range: rect, dir: 'down' }), disabled: nr === 1 },
+      { label: str.xlsx.fillRight, hint: shortcut('mod+r'), run: () => void sheetOp({ op: 'fill', range: rect, dir: 'right' }), disabled: nc === 1 },
       { label: str.xlsx.clearContents, icon: 'trash', hint: str.edit.delKey, sep: true, run: clearRange },
-      { label: str.edit.clearFormat, icon: 'clear', hint: `${MOD}\\`, run: () => fmt({ clear: true }) },
+      { label: str.edit.clearFormat, icon: 'clear', hint: shortcut('mod+\\'), run: () => fmt({ clear: true }) },
       { label: str.xlsx.freezeAt(`${colName(sel.ac)}${sel.ar + 1}`), icon: 'freeze', sep: true, run: () => freeze('sel') },
       { label: str.xlsx.unfreeze, run: () => freeze('none'), disabled: !s.frozen.rows && !s.frozen.cols },
       { label: str.xlsx.validation, icon: 'validation', sep: true, run: () => void openRules() },
@@ -3044,7 +3049,7 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
   const editKeys = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (!edit || e.nativeEvent.isComposing || e.keyCode === 229) return
     const mod = e.metaKey || e.ctrlKey
-    if (mod && e.key.toLowerCase() === 's' && !e.altKey) {
+    if (cmd(e) && keyOf(e) === 's' && !e.altKey) {
       // the cell is written, then the document: the browser's own "Save page as" stays closed
       e.preventDefault()
       commit()
@@ -3261,7 +3266,7 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
               type="button"
               tabIndex={-1}
               className={'de-list-btn' + (list ? ' open' : '')}
-              title={`${str.xlsx.listOpen} (${MOD === '⌘' ? '⌥' : 'Alt+'}↓)`}
+              title={`${str.xlsx.listOpen} (${shortcut('alt+↓')})`}
               aria-label={str.xlsx.listOpen}
               aria-haspopup="listbox"
               aria-expanded={!!list}

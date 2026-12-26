@@ -53,7 +53,7 @@ describe('docx editing', () => {
     await v.selectText('document')
     await v.btn('Bold').click()
     await v.selectText('shows')
-    await v.page.keyboard.press('Control+i')
+    await v.page.keyboard.press('ControlOrMeta+i')
     await v.selectText('Visit')
     await v.btn('Underline').click()
     await v.selectText('This')
@@ -150,7 +150,7 @@ describe('docx editing', () => {
   test('insert link (dialog)', async () => {
     const v = await open()
     await v.selectText('document')
-    await v.page.keyboard.press('Control+k')
+    await v.page.keyboard.press('ControlOrMeta+k')
     await v.page.locator('.de-dialog input').fill('https://example.org/docs')
     await v.page.keyboard.press('Enter')
     await v.page.waitForTimeout(200)
@@ -397,8 +397,8 @@ describe('docx select all', () => {
     expect((await docxParas(saved.bytes)).map(paraText).filter(Boolean)).toEqual(['Only this'])
 
     await v.selectText('Only this', 'end')
-    await v.page.keyboard.press('Control+z')
-    await v.page.keyboard.press('Control+z')
+    await v.page.keyboard.press('ControlOrMeta+z')
+    await v.page.keyboard.press('ControlOrMeta+z')
     await v.page.waitForTimeout(300)
     expect(await v.pagesText()).toContain(INTRO)
     expect(await v.page.locator('.de-pages table').count()).toBeGreaterThan(0)

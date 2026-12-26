@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { PresentationMeta } from '../../core/pptx/types'
 import type { DocumentClient } from '../../core/worker/client'
 import { SlideSlot } from './PptxView'
+import { keyOf } from '../common/keys'
 
 /** Full-screen slideshow: ←/→/Space/PageUp/PageDown/Home/End, click = next, Esc = exit. */
 export function Presenter({ client, meta, start, onClose }: { client: DocumentClient; meta: PresentationMeta; start: number; onClose: () => void }) {
@@ -43,8 +44,10 @@ export function Presenter({ client, meta, start, onClose }: { client: DocumentCl
         go(-1)
       }}
       onKeyDown={(e) => {
-        if (['ArrowRight', 'ArrowDown', 'PageDown', ' ', 'Enter', 'n'].includes(e.key)) go(1)
-        else if (['ArrowLeft', 'ArrowUp', 'PageUp', 'Backspace', 'p'].includes(e.key)) go(-1)
+        // (N and P on any layout; the other keys are named, which `keyOf` leaves as they are)
+        const k = keyOf(e)
+        if (['ArrowRight', 'ArrowDown', 'PageDown', ' ', 'Enter', 'n'].includes(k)) go(1)
+        else if (['ArrowLeft', 'ArrowUp', 'PageUp', 'Backspace', 'p'].includes(k)) go(-1)
         else if (e.key === 'Home') setPos(0)
         else if (e.key === 'End') setPos(order.length - 1)
         else if (e.key === 'Escape') onClose()

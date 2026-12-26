@@ -96,7 +96,7 @@ describe('pptx editing', () => {
     await v.page.waitForTimeout(300)
     await v.pick('Rotate', 'Rotate 90° clockwise')
     await v.pick('Arrange', 'Send to back')
-    await v.page.keyboard.press('Control+d')
+    await v.page.keyboard.press('ControlOrMeta+d')
     await v.page.waitForTimeout(300)
     expect(await els(v).count()).toBe(n + 2)
     const s = await saved(v)

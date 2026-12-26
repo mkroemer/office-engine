@@ -13,7 +13,7 @@ import { getSel } from '../edit/input'
 import { plen } from '../edit/rich'
 import { PptxEditor } from './PptxEditor'
 import { PptxToolbar, type AlignTo, type Arrange, type Rotate, type SlideCmd } from './PptxToolbar'
-import { ContextMenu, MOD, type MenuItem } from '../common/ContextMenu'
+import { ContextMenu, type MenuItem } from '../common/ContextMenu'
 import { Presenter } from './Presenter'
 import { Icon, pickFiles } from '../edit/Toolbar'
 import { SlideView, type SlideEditing } from './Slide'
@@ -22,6 +22,7 @@ import { initialsOf, type CommentThread } from '../../core/comments'
 import { useCommentsCtl, useCommentsState, type PendingComment, type PlacedThread } from '../comments/Comments'
 import { COMMENT_KEYS } from '../comments/CommentsPanel'
 import { formatCount, formatNumber, useStrings } from '../strings'
+import { cmd, isApple, keyOf, shortcut } from '../common/keys'
 
 interface SlideCache {
   models: Map<number, SlideModel>
@@ -278,7 +279,7 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
       syncHist()
     }
     editor.shortcut = (e) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+      if (cmd(e) && keyOf(e) === 's') {
         void viewer.save()
         return true
       }
@@ -631,12 +632,12 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
 
   const shapeMenu = (): MenuItem[] => [
     ...(cm?.canComment ? [{ label: str.edit.comment, icon: 'commentAdd', hint: COMMENT_KEYS, run: () => cm.start() } as MenuItem] : []),
-    { label: str.pptx.duplicate, icon: 'copy', hint: `${MOD}D`, run: shapeCmd.duplicate, sep: !!cm?.canComment },
+    { label: str.pptx.duplicate, icon: 'copy', hint: shortcut('mod+d'), run: shapeCmd.duplicate, sep: !!cm?.canComment },
     { label: str.common.delete, icon: 'trash', hint: str.edit.delKey, run: shapeCmd.remove },
-    { label: str.pptx.front, icon: 'front', hint: `${MOD}⇧↑`, sep: true, run: () => shapeCmd.arrange('front') },
-    { label: str.pptx.forward, hint: `${MOD}↑`, run: () => shapeCmd.arrange('forward') },
-    { label: str.pptx.backward, hint: `${MOD}↓`, run: () => shapeCmd.arrange('backward') },
-    { label: str.pptx.back, icon: 'back', hint: `${MOD}⇧↓`, run: () => shapeCmd.arrange('back') },
+    { label: str.pptx.front, icon: 'front', hint: shortcut('mod+shift+↑'), sep: true, run: () => shapeCmd.arrange('front') },
+    { label: str.pptx.forward, hint: shortcut('mod+↑'), run: () => shapeCmd.arrange('forward') },
+    { label: str.pptx.backward, hint: shortcut('mod+↓'), run: () => shapeCmd.arrange('backward') },
+    { label: str.pptx.back, icon: 'back', hint: shortcut('mod+shift+↓'), run: () => shapeCmd.arrange('back') },
     { label: str.pptx.cw, icon: 'rotate', sep: true, run: () => shapeCmd.rotate('cw') },
     { label: str.pptx.ccw, icon: 'rotateCcw', run: () => shapeCmd.rotate('ccw') },
     { label: str.pptx.flipH, icon: 'flipH', run: () => shapeCmd.rotate('flipH') },
@@ -645,7 +646,7 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
   ]
   const slideMenu = (i: number, at?: { x: number; y: number }): MenuItem[] => [
     ...(cm?.canComment ? [{ label: str.edit.comment, icon: 'commentAdd', hint: COMMENT_KEYS, run: () => cm.start((at && commentAt(i, at.x, at.y)) || undefined) } as MenuItem] : []),
-    { label: str.pptx.newSlide, icon: 'slideAdd', hint: `${MOD}M`, run: () => slideCmd('add', i), sep: !!cm?.canComment },
+    { label: str.pptx.newSlide, icon: 'slideAdd', hint: shortcut('ctrl+m'), run: () => slideCmd('add', i), sep: !!cm?.canComment },
     { label: str.pptx.duplicateSlide, icon: 'copy', run: () => slideCmd('duplicate', i) },
     { label: str.pptx.deleteSlide, icon: 'trash', run: () => slideCmd('delete', i), disabled: meta.count <= 1 },
     { label: modelOf(i)?.hidden ? str.pptx.showSlide : str.pptx.hideSlide, icon: 'hide', run: () => slideCmd('hide', i) },
@@ -662,7 +663,7 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
     const step = e.shiftKey ? 10 : 1
     const nudge: Record<string, [number, number]> = { ArrowUp: [0, -step], ArrowDown: [0, step], ArrowLeft: [-step, 0], ArrowRight: [step, 0] }
     const mod = e.metaKey || e.ctrlKey
-    if (mod && e.key.toLowerCase() === 'd') shapeCmd.duplicate()
+    if (cmd(e) && keyOf(e) === 'd') shapeCmd.duplicate()
     else if (mod && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) shapeCmd.arrange(e.key === 'ArrowUp' ? (e.shiftKey ? 'front' : 'forward') : e.shiftKey ? 'back' : 'backward')
     else if (e.key === 'Delete' || e.key === 'Backspace') {
       void runShapes(selected.slide, [{ op: 'delete', top: selected.top }])
@@ -851,18 +852,22 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
     // already handled by the text editor (e.g. Esc that just left text editing)
     if (editor.active || e.defaultPrevented) return
     if (onShapeKey(e)) return
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+    // the platform's command key and the letter it is pressed with, on any layout
+    const command = cmd(e)
+    const k = keyOf(e)
+    if (command && k === 's') {
       e.preventDefault()
       void viewer.save()
       return
     }
     const mod = e.metaKey || e.ctrlKey
-    if (viewer.editable && mod && (e.key.toLowerCase() === 'z' || e.key.toLowerCase() === 'y')) {
+    if (viewer.editable && command && (k === 'z' || k === 'y')) {
       e.preventDefault()
-      void undoShapes(e.key.toLowerCase() === 'y' || e.shiftKey)
+      void undoShapes(k === 'y' || e.shiftKey)
       return
     }
-    if (viewer.editable && mod && !e.altKey && e.key.toLowerCase() === 'm') {
+    // (⌘M minimizes the window on a Mac: there a new slide is on Ctrl+M too, as in PowerPoint)
+    if (viewer.editable && (isApple() ? mod : command) && !e.altKey && k === 'm') {
       e.preventDefault()
       slideCmd('add')
       return

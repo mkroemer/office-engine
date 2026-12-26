@@ -1,15 +1,15 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { initialsOf, type CommentUser, type DocComment } from '../../core/comments'
 import { PEER_COLORS } from '../../collab/protocol'
-import { ContextMenu, MOD, type MenuItem } from '../common/ContextMenu'
+import { ContextMenu, type MenuItem } from '../common/ContextMenu'
 import { ConfirmDialog } from '../common/Dialog'
 import { Icon } from '../edit/Toolbar'
 import { useCommentsState, type CommentsCtl, type PlacedThread } from './Comments'
 import { useStrings, type Strings } from '../strings'
+import { shortcut } from '../common/keys'
 
-const ALT = MOD === '⌘' ? '⌥' : 'Alt+'
 /** shortcut that starts a comment on the selection */
-export const COMMENT_KEYS = `${MOD}${ALT}M`
+export const COMMENT_KEYS = shortcut('mod+alt+m')
 
 function colorOf(u: CommentUser): string {
   const key = u.id ?? u.name

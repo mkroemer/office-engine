@@ -10,7 +10,7 @@ import { Status } from '../common/Status'
 import { ZoomControl, type Zoom } from '../common/ZoomControl'
 import { useViewCommands, useControllerObserved } from '../controller'
 import { applyDocx, docxFormat } from '../edit/format'
-import { ContextMenu, MOD, type MenuItem } from '../common/ContextMenu'
+import { ContextMenu, type MenuItem } from '../common/ContextMenu'
 import { PromptDialog, Toast, type PromptSpec } from '../common/Dialog'
 import { domFromPos, getSel, opInsert, paraRanges, posFromDom, selPoints } from '../edit/input'
 import { download, Icon, pickFiles } from '../edit/Toolbar'
@@ -35,6 +35,7 @@ import { formatCount, formatNumber, useStrings } from '../strings'
 import { docxFonts, docxPageFonts } from '../../core/fonts'
 import { useDocFonts } from '../common/fonts'
 import { countWords } from './count'
+import { cmd, keyOf, shortcut } from '../common/keys'
 
 const PX = 4 / 3
 const GAP = 16
@@ -527,8 +528,9 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
 
   useEffect(() => {
     editor.shortcut = (e: KeyboardEvent) => {
-      const mod = e.metaKey || e.ctrlKey
-      if (mod && e.key.toLowerCase() === 's') {
+      const mod = cmd(e)
+      const k = keyOf(e)
+      if (mod && k === 's') {
         void viewer.save()
         return true
       }
@@ -540,7 +542,7 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
         editor.insertPageBreak()
         return true
       }
-      if (mod && e.key.toLowerCase() === 'k') {
+      if (mod && k === 'k') {
         askLink()
         return true
       }
@@ -780,11 +782,11 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
       const text = await navigator.clipboard.readText()
       if (text) opInsert(editor, sel, text)
     } catch {
-      setToast(str.edit.clipboardBlocked(`${MOD}V`))
+      setToast(str.edit.clipboardBlocked(shortcut('mod+v')))
     }
   }
   const copyCut = (cmd: 'copy' | 'cut') => {
-    if (!document.execCommand(cmd)) setToast(str.edit.useKeys(`${MOD}${cmd === 'copy' ? 'C' : 'X'}`))
+    if (!document.execCommand(cmd)) setToast(str.edit.useKeys(shortcut(cmd === 'copy' ? 'mod+c' : 'mod+x')))
   }
   const pickImage = () => void pickFiles().then((f) => void (f.length && editor.insertImages(f)))
   const imgEl = () => (img && pagesRef.current ? (findObj(pagesRef.current, img.pa, img.o) as HTMLImageElement | null) : null)
@@ -881,10 +883,10 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
       )
     }
     items.push(
-      { label: str.edit.cut, icon: 'cut', hint: `${MOD}X`, disabled: !ranged, run: () => copyCut('cut'), sep: items.length > 0 },
-      { label: str.edit.copy, icon: 'copy', hint: `${MOD}C`, disabled: !ranged, run: () => copyCut('copy') },
-      { label: str.edit.paste, icon: 'paste', hint: `${MOD}V`, run: () => void paste(false) },
-      { label: str.edit.pastePlain, icon: 'pastePlain', hint: `${MOD}⇧V`, run: () => void paste(true) },
+      { label: str.edit.cut, icon: 'cut', hint: shortcut('mod+x'), disabled: !ranged, run: () => copyCut('cut'), sep: items.length > 0 },
+      { label: str.edit.copy, icon: 'copy', hint: shortcut('mod+c'), disabled: !ranged, run: () => copyCut('copy') },
+      { label: str.edit.paste, icon: 'paste', hint: shortcut('mod+v'), run: () => void paste(false) },
+      { label: str.edit.pastePlain, icon: 'pastePlain', hint: shortcut('mod+shift+v'), run: () => void paste(true) },
       { label: str.common.delete, icon: 'trash', disabled: !ranged || !!s?.img, run: () => editor.deleteSelection() },
     )
     if (s?.link) {
@@ -892,10 +894,10 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
       const href = safeHref(s.link)
       items.push(
         { label: str.edit.openLink, icon: 'external', sep: true, disabled: !href, run: () => href && window.open(href, '_blank', 'noopener,noreferrer') },
-        { label: str.edit.editLinkMenu, icon: 'link', hint: `${MOD}K`, run: askLink },
+        { label: str.edit.editLinkMenu, icon: 'link', hint: shortcut('mod+k'), run: askLink },
         { label: str.edit.removeLink, icon: 'unlink', run: () => void editor.setLink(null) },
       )
-    } else items.push({ label: str.edit.insertLinkMenu, icon: 'link', hint: `${MOD}K`, sep: true, run: askLink, disabled: !s })
+    } else items.push({ label: str.edit.insertLinkMenu, icon: 'link', hint: shortcut('mod+k'), sep: true, run: askLink, disabled: !s })
     if (s?.inTable) {
       const op = (k: Parameters<DocxEditor['tableOp']>[0]) => () => editor.tableOp(k)
       items.push(
@@ -914,7 +916,7 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
       items.push(
         { label: str.edit.imageMenu, icon: 'image', sep: true, run: pickImage, disabled: !s },
         { label: str.table.insert, icon: 'table', run: () => editor.insertTable(3, 3), disabled: !s },
-        { label: str.docx.pageBreak, icon: 'pagebreak', hint: `${MOD}↵`, run: () => editor.insertPageBreak(), disabled: !s },
+        { label: str.docx.pageBreak, icon: 'pagebreak', hint: shortcut('mod+↵'), run: () => editor.insertPageBreak(), disabled: !s },
       )
     }
     // the style takes the look of the selection; every paragraph of that style follows
@@ -931,8 +933,8 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
         disabled: !s || !!s.img,
         items: styleChoices(meta?.styles ?? [], str).map((o) => ({ label: o.label, hint: o.value === s?.style ? str.docx.currentStyle : undefined, sep: o.sep, run: match(o.label, o.value) })),
       },
-      { label: str.edit.clearFormat, icon: 'clear', hint: `${MOD}\\`, run: () => editor.clearFormat(), disabled: !s },
-      { label: str.edit.selectAll, icon: 'selectAll', hint: `${MOD}A`, run: () => editor.selectAll() },
+      { label: str.edit.clearFormat, icon: 'clear', hint: shortcut('mod+\\'), run: () => editor.clearFormat(), disabled: !s },
+      { label: str.edit.selectAll, icon: 'selectAll', hint: shortcut('mod+a'), run: () => editor.selectAll() },
     )
     return items
   }

@@ -389,7 +389,7 @@ describe('editing a paragraph split across pages', () => {
     const gone = long.slice(0, cut - back) + long.slice(cut + 7)
     expect(await joined(v, 30)).toBe(gone)
     expect((await caretAt(v, 30)).o).toBe(cut - back)
-    await v.page.keyboard.press('Control+z')
+    await v.page.keyboard.press('ControlOrMeta+z')
     await v.page.waitForTimeout(200)
     expect(await joined(v, 30)).toBe(long)
     expect(await savedText(v, 30)).toBe(long)
@@ -454,7 +454,7 @@ describe('editing a paragraph split across pages', () => {
     const cut = ps[1].from
     const phrase = `${ps[0].text.trim().split(' ').pop()} ${ps[1].text.split(' ')[0]}`
     await setSel(v, 30, [0, 0])
-    await v.page.keyboard.press('Control+f')
+    await v.page.keyboard.press('ControlOrMeta+f')
     await v.page.locator('.de-find input').first().fill(phrase)
     await v.page.waitForTimeout(300)
     expect(await v.page.locator('.de-find-count').innerText()).toBe('1 / 1')
@@ -552,7 +552,7 @@ describe('comments', () => {
     const cut = ps[1].from
     const back = ps[0].text.trimEnd().split(' ').slice(-2).join(' ').length + 1
     await setSel(v, 30, [0, ps[0].text.length - back], [1, 11])
-    await v.page.keyboard.press('Control+Alt+KeyM')
+    await v.page.keyboard.press('ControlOrMeta+Alt+KeyM')
     await v.page.locator('.de-cm-panel').waitFor()
     const quote = long.slice(cut - back, cut + 11)
     expect(await v.page.locator('.de-cm-draft .de-cm-quote').innerText()).toBe(quote.trim())
@@ -598,7 +598,7 @@ describe('print', () => {
           }
       }).observe(document.body, { childList: true })
     })
-    await v.page.keyboard.press('Control+p')
+    await v.page.keyboard.press('ControlOrMeta+p')
     await v.page.waitForFunction(() => (window as any).__printed, null, { timeout: 30_000 })
     const p = await v.page.evaluate(() => (window as any).__printed)
     expect(p.pages).toBe(shown)
