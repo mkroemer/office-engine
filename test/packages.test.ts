@@ -73,6 +73,14 @@ describe('@p10node/markdown', () => {
     expect(md('a|b\n-|-\nc')).toContain('<tr><td>c</td><td></td></tr>')
   })
 
+  test('the tables of one document share that limit', () => {
+    const table = 'a|'.repeat(1000) + '\n' + '-|'.repeat(1000) + '\n' + 'b\n'.repeat(400)
+    const html = md(`${table}\n${table}\n${table}`)
+    // 1,200 rows of one cell each, and 500,000 empty ones among them
+    expect(html.split('<table>').length - 1).toBe(3)
+    expect(html.split('<td>').length - 1).toBe(501_200)
+  })
+
   test('blocks: headings (ids), paragraphs, rules, quotes, code', () => {
     expect(md('# One\n\nText *a* **b** ~~c~~ `d`\n\nTwo\n---\n\n***\n\n> q\nlazy\n\n    code\n\n```js\nx < 1\n```')).toBe(
       [

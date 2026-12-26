@@ -30,6 +30,8 @@ interface Ctx {
   highlight: boolean
   /** quotes and lists the block being read is inside */
   depth: number
+  /** empty cells added so far to the rows of tables that were shorter than their header */
+  filled: number
 }
 
 /** the class of each token kind (see src/core/syntax) */
@@ -89,7 +91,7 @@ const label = (s: string) => s.trim().replace(/\s+/g, ' ').toLowerCase()
 /** Markdown text → HTML. */
 export function markdownToHtml(md: string, opts: MarkdownOptions = {}): string {
   const lines = md.replace(/^﻿/, '').replace(/\r\n?/g, '\n').replace(/\t/g, '    ').split('\n')
-  const ctx: Ctx = { refs: new Map(), diagrams: opts.diagrams !== false, ids: opts.headingIds !== false, math: opts.math !== false, slugs: new Map(), highlight: !!opts.highlight, depth: 0 }
+  const ctx: Ctx = { refs: new Map(), diagrams: opts.diagrams !== false, ids: opts.headingIds !== false, math: opts.math !== false, slugs: new Map(), highlight: !!opts.highlight, depth: 0, filled: 0 }
   // link reference definitions (outside code blocks) are read first and leave no text
   const kept: string[] = []
   let fence: string | null = null
@@ -305,8 +307,8 @@ function tableCells(l: string): string[] {
 }
 
 /**
- * Empty cells added to short rows of one table, at most: a wide header over many short rows made a page as large as
- * their product.
+ * Empty cells added to the short rows of a document's tables, at most: a wide header over many short rows made a page
+ * as large as their product.
  */
 const MAX_FILLED_CELLS = 500_000
 
@@ -316,14 +318,13 @@ function table(lines: string[], i: number, out: string[], ctx: Ctx): number {
   const align = cells(lines[i + 1]).map((c) => (c.startsWith(':') && c.endsWith(':') ? 'center' : c.endsWith(':') ? 'right' : c.startsWith(':') ? 'left' : ''))
   i += 2
   const rows: string[][] = []
-  let filled = 0
   while (i < lines.length && lines[i].trim() && !startsBlock(lines[i])) rows.push(cells(lines[i++]))
   const cell = (tag: string, c: string | undefined, k: number) => `<${tag}${align[k] ? ` style="text-align:${align[k]}"` : ''}>${inline(c ?? '', ctx)}</${tag}>`
   let html = `<table>\n<thead>\n<tr>${head.map((c, k) => cell('th', c, k)).join('')}</tr>\n</thead>`
-  /** a row's cells: as many as the header's, the missing ones empty while the table has not had too many of those */
+  /** a row's cells: as many as the header's, the missing ones empty while the document has not had too many of those */
   const row = (r: string[]) => {
-    const empty = Math.min(Math.max(0, head.length - r.length), MAX_FILLED_CELLS - filled)
-    filled += empty
+    const empty = Math.min(Math.max(0, head.length - r.length), MAX_FILLED_CELLS - ctx.filled)
+    ctx.filled += empty
     return head.slice(0, r.length + empty).map((_, k) => cell('td', r[k], k)).join('')
   }
   if (rows.length) html += `\n<tbody>\n${rows.map((r) => `<tr>${row(r)}</tr>`).join('\n')}\n</tbody>`

@@ -851,18 +851,6 @@ function runCss(r: TextRun): CSSProperties | undefined {
   return css
 }
 
-/** the addresses in the cell texts already searched: the sheet draws its cells again on every render */
-const searched = new Map<string, TextLink[]>()
-function textCellLinks(text: string): TextLink[] {
-  let links = searched.get(text)
-  if (!links) {
-    // (bounded: started again when full)
-    if (searched.size >= 5000) searched.clear()
-    searched.set(text, (links = findLinks(text)))
-  }
-  return links
-}
-
 /** a cell's text with the addresses in it underlined: in the color of links, unless the cell has a color of its own */
 function linked(text: string, links: TextLink[], own: boolean): ReactNode[] {
   const out: ReactNode[] = []
@@ -1364,7 +1352,7 @@ function SheetGrid({ store, sheet, meta, client, edit, setEdit, hold, flush, onS
         if (w > cw - 6) shrink = { transform: `scale(${Math.max(0.2, (cw - 6) / w)})`, transformOrigin: justify === 'flex-end' ? 'right center' : justify === 'center' ? 'center' : 'left center', whiteSpace: 'nowrap', flex: 'none' }
       }
       // the web and mail addresses of a text: links, as the card under the cell says when it is selected
-      const links = kind === 0 && !runs && text ? textCellLinks(text) : undefined
+      const links = kind === 0 && !runs && text ? findLinks(text) : undefined
       return (
         <div key={`${r}:${c}`} className={overflow ? 'de-cell de-ov' : 'de-cell'} style={style}>
           {text && (
