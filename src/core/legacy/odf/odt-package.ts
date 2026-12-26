@@ -15,11 +15,14 @@ export class Runs {
   /** white space collapsing: the last character was a space (true at the start: leading spaces go) */
   space = true
   inLink = false
+  /** the last text added (what a word can go on from) */
+  last = ''
 
   text(t: string, rPr: string) {
     if (rPr !== this.rPr) this.flush()
     this.rPr = rPr
     this.buf += t
+    if (t) this.last = t
   }
 
   raw(x: string) {
