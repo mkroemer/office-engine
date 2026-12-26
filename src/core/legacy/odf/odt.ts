@@ -169,6 +169,8 @@ export class OdtConverter implements DrawHost, TableHost {
   /** the numberings counted in, by list style: the latest last, each with its place among all of them */
   private lastList = new Map<ONode, { at: number; inst: ListInst }[]>()
   private lastCount = 0
+  /** the style of the list before: text:continue-numbering says nothing after one of another style (as in LibreOffice) */
+  private listBefore?: string
   private outlineTop: TopList = { insts: new Map() }
 
   // body and sections
@@ -348,7 +350,9 @@ export class OdtConverter implements DrawHost, TableHost {
     if (parent) top = parent.top
     else {
       const from = n.attrs['text:continue-list']
-      top = this.topList(n.attrs['xml:id'] ?? n.attrs['text:id'], from, n.attrs['text:continue-numbering'] === 'true')
+      const style = n.attrs['text:style-name'] ?? ''
+      top = this.topList(n.attrs['xml:id'] ?? n.attrs['text:id'], from, n.attrs['text:continue-numbering'] === 'true' && style === this.listBefore)
+      this.listBefore = style
     }
     const lc: ListCtx = { level: parent ? parent.level + 1 : 0, styleName: n.attrs['text:style-name'] ?? parent?.styleName, top }
     const inner: BlockCtx = { ...ctx, list: lc }

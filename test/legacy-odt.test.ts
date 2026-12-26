@@ -456,6 +456,14 @@ describe('OpenDocument text → DOCX', () => {
     const single = (t: string) => `<text:numbered-paragraph text:list-id="n" text:style-name="T"><text:p>${t}</text:p></text:numbered-paragraph>`
     const last = await odt({ auto, body: part('', item('A')) + part(' xml:id="l2" text:continue-numbering="true"', '<text:list-header><text:p>H</text:p></text:list-header>') + part(' text:continue-list="l2"', item('B')) + single('X') + single('Y') + part(' text:continue-numbering="true"', item('C')) })
     expect((await open(last)).paras.map((p) => `${p.marker?.text ?? ''}${textOf(p)}`).filter((t) => t !== '-')).toEqual(['1.A', 'H', '2.B', '1.X', '2.Y', '3.C'])
+    // (only from the very last list, though: one of another style between them, in a table cell too, and it starts again)
+    const other = '<text:list text:style-name="E"><text:list-item><text:p>X</text:p></text:list-item></text:list>'
+    const cell = `<table:table><table:table-column/><table:table-row><table:table-cell>${other}</table:table-cell></table:table-row></table:table>`
+    const on = ' text:continue-numbering="true"'
+    for (const between of [other, cell]) {
+      const { blocks } = await open(await odt({ auto, body: part('', item('A')) + between + part(on, item('B')) + part(on, item('C')) }))
+      expect(blocks.flatMap((b) => (b.t === 'p' && textOf(b) !== '-' ? [`${b.marker?.text ?? ''}${textOf(b)}`] : [])).filter((t) => !t.endsWith('X'))).toEqual(['1.A', '1.B', '2.C'])
+    }
     // the levels below one without a number begin again after it
     const under = (t: string, ...x: string[]) => item(t, list(...x.map((y) => item(y))))
     expect(await markers('E', item('A', list(item('B', list(under('X', 'U', 'V'), under('Y', 'W'))))))).toEqual(['1.A', 'a.B', 'X', '1.U', '2.V', 'Y', '1.W'])
