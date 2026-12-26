@@ -11,7 +11,7 @@ import { paraEdit, type Cut } from '../react/docx/merge'
 import { plen, runsText, type RRun } from '../react/edit/rich'
 import { toldBy } from './docx-blocks'
 import { parts, type Splice } from './docx-text'
-import type { DocxOp } from './docx'
+import type { BKey, DocxOp } from './docx'
 
 /** what every op that changes text carries for this */
 export interface Traced {
@@ -21,12 +21,6 @@ export interface Traced {
   also?: [id: string, k: number, own: number, n: number][]
   /** it put something right after what was the `k`th that op `id` took out */
   in?: [id: string, k: number]
-}
-
-/** a change of the document as it was made in this copy */
-export interface Change {
-  before: Block[]
-  next: Block[]
 }
 
 export type Edit = Extract<DocxOp, { t: 'text' | 'paras' | 'blocks' }>
@@ -61,7 +55,10 @@ function unitsOf(blocks: Block[]): string[] | undefined {
     const prev = blocks[i - 1]
     if (b.t === 'tbl') out.push(`T${b.item ?? 'n' + b.tid}`)
     else if (b.t !== 'p' || b.pid === undefined) return undefined
-    else out.push(prev?.t === 'p' && prev.pid === b.pid ? PART : `¶${b.pid}`, ...runsText(b.runs as RRun[]).split(''))
+    else {
+      out.push(prev?.t === 'p' && prev.pid === b.pid ? PART : `¶${b.pid}`)
+      for (const c of runsText(b.runs as RRun[]).split('')) out.push(c)
+    }
   }
   return out
 }
@@ -135,7 +132,7 @@ interface Range {
 }
 interface Places {
   out: Range[]
-  /** nothing taken out: where it puts something in */
+  /** where it puts something in, if at one place alone; what it takes out there comes after that */
   put?: { of: string; at: number }
 }
 const places = new WeakMap<Edit, Places>()
@@ -147,6 +144,9 @@ function placesOf(op: Edit): Places {
   return p
 }
 
+/** the paragraphs and tables an op is of */
+const namesOf = (op: Edit) => (op.t === 'text' ? [`¶${op.pid}`] : op.before.map((x) => (typeof x === 'number' ? `¶${x}` : 'p' in x ? `¶${x.p}` : `T${'s' in x ? 's' : (x.item ?? 'n' + x.tid)}`)))
+
 function findPlaces(op: Edit): Places {
   const out: Range[] = []
   let k = 0
@@ -154,11 +154,11 @@ function findPlaces(op: Edit): Places {
     const of = `¶${op.pid}`
     const cuts = textCuts(op)
     for (const [a, n] of cuts) if (n > 0) out.push({ of, a, n, k }), (k += n)
-    return numbered(op, { out, ...(cuts.length === 1 && !cuts[0][1] ? { put: { of, at: op.at } } : {}) })
+    return numbered(op, { out, ...(cuts.length === 1 && cuts[0][2] ? { put: { of, at: cuts[0][0] } } : {}) })
   }
   if (!Array.isArray(op.base) || op.base.length !== op.before.length || !op.base.every((t) => typeof t === 'string')) return { out }
   // (a text that starts with its paragraph's start: a place in it is one more than in the paragraphs of `paraEdit`)
-  const names = op.before.map((x) => (typeof x === 'number' ? `¶${x}` : 'p' in x ? `¶${x.p}` : `T${'s' in x ? 's' : (x.item ?? 'n' + x.tid)}`))
+  const names = namesOf(op)
   const part = (i: number) => i > 0 && names[i] === names[i - 1] && names[i][0] === '¶'
   const cuts = op.t === 'paras' ? (paraEdit(op.before, op.base, op.next, op.cuts, op.look)?.cuts ?? []).map(([at, d, n]): Cut => [at + 1, d, n]) : blockCuts(op, names.flatMap((u, i) => [part(i) ? PART : u, ...op.base![i].split('')]))
   let put: Places['put']
@@ -168,7 +168,11 @@ function findPlaces(op: Edit): Places {
     start += op.base![i].length + 1
     if (!part(++i)) from = start
   }
-  for (const [at, d] of cuts) {
+  for (const [at, d, n] of cuts) {
+    if (n && cuts.length === 1) {
+      while (i < names.length - 1 && at > start + op.base[i].length + 1) next()
+      put = { of: names[i], at: at - from - 1 }
+    }
     for (let g = at; g < at + d; ) {
       while (i < names.length && g > start + op.base[i].length) next()
       if (i >= names.length) break
@@ -177,9 +181,6 @@ function findPlaces(op: Edit): Places {
       g += n
       k += n
     }
-    if (d || cuts.length > 1) continue
-    while (i < names.length - 1 && at > start + op.base[i].length + 1) next()
-    put = { of: names[i], at: at - from - 1 }
   }
   return numbered(op, { out, put })
 }
@@ -212,37 +213,47 @@ function numbered(op: Edit, p: Places): Places {
   return { ...p, out }
 }
 
-/** `out`, which is `op` moved past `prior`, with what `prior` took out of its text already */
+/** `out`, which is `op` moved past `prior`, with what `prior` took out of its text already (of an op without a name: '') */
 export function linked(out: DocxOp, op: DocxOp, prior: DocxOp): DocxOp {
-  const [mine, theirs] = [tracedBy(op), tracedBy(prior)]
-  if (!isEdit(op) || !isEdit(prior) || mine.id === undefined || theirs.id === undefined) return out
-  const [a, b] = [placesOf(op), placesOf(prior)]
+  const mine = tracedBy(op)
+  if (!isEdit(op) || mine.id === undefined) return out
   const more: NonNullable<Traced['also']> = []
   let at = mine.in
-  for (const t of b.out) {
+  const near = isEdit(prior) && Array.isArray(op.t === 'text' ? [] : op.before) && Array.isArray(prior.t === 'text' ? [] : prior.before)
+  const its = new Set(near ? namesOf(prior) : [])
+  if (near && namesOf(op).some((x) => its.has(x))) {
+    const { id: name = '' } = tracedBy(prior)
+    const [a, b] = [placesOf(op), placesOf(prior)]
+    // (both go through a paragraph from its start on)
+    const by = new Map<string, { list: Range[]; i: number }>()
+    for (const t of b.out) by.get(t.of)?.list.push(t) ?? by.set(t.of, { list: [t], i: 0 })
     for (const m of a.out) {
-      if (m.of !== t.of) continue
-      const lo = Math.max(m.a, t.a)
-      const n = Math.min(m.a + m.n, t.a + t.n) - lo
-      if (n > 0) more.push([theirs.id, t.k + lo - t.a, m.k + lo - m.a, n])
+      const row = by.get(m.of)
+      if (!row) continue
+      const { list } = row
+      while (row.i < list.length && list[row.i].a + list[row.i].n <= m.a) row.i++
+      for (let i = row.i; i < list.length && list[i].a < m.a + m.n; i++) {
+        const lo = Math.max(m.a, list[i].a)
+        more.push([name, list[i].k + lo - list[i].a, m.k + lo - m.a, Math.min(m.a + m.n, list[i].a + list[i].n) - lo])
+      }
     }
-    if (!at && a.put?.of === t.of && t.a < a.put.at && a.put.at <= t.a + t.n) at = [theirs.id, t.k + a.put.at - t.a - 1]
+    const { put } = a
+    const t = put && !at && by.get(put.of)?.list.find((x) => x.a < put.at && put.at <= x.a + x.n)
+    if (t) at = [name, t.k + put.at - t.a - 1]
   }
   if (out === op && !more.length && at === mine.in) return op
   const also = [...(mine.also ?? []), ...more]
-  return { ...out, id: mine.id, ...(also.length ? { also } : {}), ...(at ? { in: at } : {}), ...(out.t === 'blocks' && op.t === 'blocks' ? { base: baseAfter(op, prior) } : {}) } as DocxOp
+  return { ...out, id: mine.id, ...(also.length ? { also } : {}), ...(at ? { in: at } : {}), ...(near && out.t === 'blocks' && op.t === 'blocks' ? { base: baseAfter(op, prior) } : {}) } as DocxOp
 }
 
 /** the text of the paragraphs a change of blocks is of, after `prior` */
 function baseAfter(op: Extract<Edit, { t: 'blocks' }>, prior: Edit): string[] | undefined {
   if (!op.base || op.base.length !== op.before.length) return op.base
-  return op.before.map((x, i) => {
-    const was = op.base![i]
-    if (!('p' in x)) return was
-    if (prior.t === 'text') return prior.pid === x.p ? parts(prior).reduce((t, p) => t.slice(0, p.at) + runsText(p.ins as RRun[]) + t.slice(p.at + p.del), was) : was
-    if (!prior.before.some((k) => (typeof k === 'number' ? k : 'p' in k ? k.p : undefined) === x.p)) return was
-    const now = (prior.next as Block[]).filter((b) => b.t === 'p' && b.pid === x.p)
-    const nth = op.before.slice(0, i).filter((k) => 'p' in k && k.p === x.p).length
-    return now[nth]?.t === 'p' ? runsText((now[nth] as Extract<Block, { t: 'p' }>).runs as RRun[]) : ''
-  })
+  const pidOf = (k: number | BKey) => (typeof k === 'number' ? k : 'p' in k ? k.p : undefined)
+  if (prior.t === 'text') return op.before.map((x, i) => (pidOf(x) === prior.pid ? parts(prior).reduce((t, p) => t.slice(0, p.at) + runsText(p.ins as RRun[]) + t.slice(p.at + p.del), op.base![i]) : op.base![i]))
+  // paragraph → the text of each of its parts, those told already taken off
+  const now = new Map((prior.before as (number | BKey)[]).map((k) => [pidOf(k), [] as string[]]))
+  for (const b of prior.next as Block[]) if (b.t === 'p') now.get(b.pid)?.push(runsText(b.runs as RRun[]))
+  now.forEach((texts) => texts.reverse())
+  return op.before.map((x, i) => ('p' in x && now.has(x.p) ? (now.get(x.p)!.pop() ?? '') : op.base![i]))
 }

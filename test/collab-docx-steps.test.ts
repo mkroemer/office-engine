@@ -8,7 +8,7 @@ import { DocxCollab, type DocxOp } from '../src/collab/docx'
 import { registerHost } from '../src/collab/hosts'
 import { CollabHub } from '../src/collab/hub'
 import { MemoryTransport } from '../src/collab/transport'
-import type { Inline } from '../src/core/docx/types'
+import type { Inline, Paragraph } from '../src/core/docx/types'
 import { DocumentClient } from '../src/core/worker/client'
 import { DocxEditor, type DocState } from '../src/react/docx/DocxEditor'
 import { opDelete, opEnter, opInsert } from '../src/react/edit/input'
@@ -45,6 +45,36 @@ describe('collab docx: what an op says of the text others took out', () => {
   test('an op of which nothing is left still says it', () => {
     const b = over(splice('B', 1, 2), splice('A', 0, 4))
     expect(b).toEqual({ ...splice('B', 0, 0), also: [['A', 1, 0, 2]] })
+  })
+
+  test('typed over text of which another took out some: after which of theirs it stands, and not after the next deletion before it', () => {
+    // 'abcd': A takes out 'bc', B puts 'X' for 'c', which comes before what it replaces: right after the 'b'
+    const b = over(splice('B', 2, 1, 'X'), splice('A', 1, 2))
+    expect([b.at, b.del, b.also, b.in]).toEqual([1, 0, [['A', 1, 0, 1]], ['A', 0]])
+    expect(over(b, splice('C', 0, 1)).in).toEqual(['A', 0])
+    // (a deletion of which nothing is left puts nothing anywhere)
+    const gone = over(splice('B', 1, 1), splice('A', 1, 1))
+    expect(over(gone, splice('C', 0, 1)).in).toBeUndefined()
+  })
+
+  const line = (pid: number, t: string) => ({ t: 'p', pid, ps: {}, runs: t ? [{ t: 'text', text: t }] : [] }) as Paragraph
+  test('past an op without a name (another editor made it): its own name stays, and the numbers of what it still takes out', () => {
+    const enter: DocxOp = { t: 'paras', before: [1], base: ['abcd'], next: [line(1, 'ab'), line(7, 'cd')] }
+    const b = over(splice('B', 1, 2), enter) as DocxOp
+    expect(b).toMatchObject({ t: 'paras', id: 'B' })
+    expect(over(over(splice('B', 1, 3), splice('A', 0, 2)), { ...splice('', 0, 1), id: undefined }).also).toEqual([['A', 1, 0, 1], ['', 0, 1, 1]])
+  })
+
+  test('a paragraph of a million characters, and thousands of paragraphs changed by both: no more than a moment', () => {
+    const big = 'x'.repeat(1_000_000)
+    const join: DocxOp = { t: 'blocks', id: 'A', before: [{ p: 1 }, { tid: 9 }, { p: 3 }], base: ['ab', '', big], prev: null, next: [line(1, 'ab' + big)], set: [1], gone: [], moved: [[1, 0, 2, 1, 0], [3, 0, big.length, 1, 2]] }
+    expect(over({ ...splice('B', 1, 1), pid: 4 }, join)).toEqual({ ...splice('B', 1, 1), pid: 4 })
+    expect(over({ ...splice('B', 5, 1), pid: 3 }, join)).toMatchObject({ pid: 1, at: 7, id: 'B' })
+    const before = Array.from({ length: 10_000 }, (_, i) => i + 1)
+    const each = (id: string, t: string): DocxOp => ({ t: 'paras', id, before, base: before.map(() => 'ab'), next: before.map((pid) => line(pid, t)) })
+    const t = performance.now()
+    expect(over(each('B', 'b'), each('A', '')).also?.length).toBe(10_000)
+    expect(performance.now() - t).toBeLessThan(1500)
   })
 
   test('every deletion of a text by two, moved past the other: each character has one number', () => {
@@ -109,6 +139,32 @@ describe('collab docx: the ops a step of the history was made by', () => {
       expect(new Set(names).size).toBe(4)
       expect(steps(a.ed).map((e) => e.ids)).toEqual([names.slice(0, 2), [names[2]], [names[3]]])
     })
+  })
+
+  test('collaboration started again on the same document: no name is given twice', async () => {
+    const [src, hub] = [await bareDocx(para('Alpha')), new CollabHub()]
+    const a = await open(src, hub)
+    const quiet = async () => {
+      while (a.collab.status !== 'live' || a.collab.pending || a.ed.busy) await new Promise((r) => setTimeout(r, 1))
+    }
+    const { random } = Math
+    Math.random = () => 0.5
+    try {
+      await quiet()
+      opInsert(a.ed, at(0, 0), 'x')
+      await quiet()
+      a.collab.close()
+      a.collab = startCollab(a.client, { transport: new MemoryTransport(hub, () => 0), room: 'd', user: { name: 'A' } })
+      await quiet()
+      opInsert(a.ed, at(0, 1), 'y')
+      await quiet()
+    } finally {
+      Math.random = random
+    }
+    const names = hub.rooms.get('d')!.log.flatMap((b) => b.ops.map((o) => (o as { id: string }).id))
+    expect([names.length, new Set(names).size]).toEqual([2, 2])
+    a.collab.close()
+    a.client.destroy()
   })
 
   test('a deletion over a table in equal letters: the one it took out, not the last of them', async () => {
