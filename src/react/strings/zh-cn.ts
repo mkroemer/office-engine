@@ -647,7 +647,7 @@ export const zhCn: Strings = {
     imageOf: (ext: string) => `${ext} 图片`,
     media: '媒体',
     present: '放映',
-    presentTitle: '放映（F5）',
+    presentTitle: '放映（⇧F5）',
     fromCurrent: '从当前幻灯片开始',
     fromStart: '从头开始',
     commentHint: '请选择一个形状，或右键单击要添加批注的幻灯片位置。',

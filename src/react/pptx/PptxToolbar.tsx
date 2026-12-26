@@ -222,8 +222,8 @@ export function PptxToolbar(props: {
         label={t.pptx.present}
         menuWidth={200}
         options={[
-          { value: 'cur', label: t.pptx.fromCurrent, hint: 'F5' },
-          { value: 'start', label: t.pptx.fromStart, hint: '⇧F5' },
+          { value: 'cur', label: t.pptx.fromCurrent, hint: '⇧F5' },
+          { value: 'start', label: t.pptx.fromStart, hint: 'F5' },
         ]}
         onChange={(v) => props.onPresent(v === 'start')}
       />

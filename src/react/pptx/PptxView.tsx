@@ -818,6 +818,35 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
     return out
   }, [cm, cmState])
 
+  // ---- slideshow keys ----
+  // the keyboard comes back to the slides when the show ends (left on the page, the next F5 would be the browser's)
+  const wasPresenting = useRef(false)
+  useEffect(() => {
+    if (presenting === null && wasPresenting.current) scrollRef.current?.focus({ preventScroll: true })
+    wasPresenting.current = presenting !== null
+  }, [presenting]) // eslint-disable-line react-hooks/exhaustive-deps
+  // F5 from the first slide, Shift+F5 from the current one, wherever the focus is in the viewer (its bar, a toolbar
+  // button, a text being typed): in capture, so that the browser never reloads the page on it
+  const onF5 = useRef<(e: KeyboardEvent) => void>(undefined)
+  onF5.current = (e) => {
+    // (with Ctrl, Cmd or Alt the key is the browser's: Ctrl+F5 reloads the page)
+    if (e.key !== 'F5' || e.ctrlKey || e.metaKey || e.altKey) return
+    e.preventDefault()
+    // (a dialog of the viewer keeps the keyboard: no show starts over it)
+    if (presenting !== null || (e.target as Element | null)?.closest?.('[role=dialog], [role=alertdialog]')) return
+    const from = e.shiftKey ? current : 0
+    // the text being typed is written first: the show has it
+    stopEditing()
+    setPresenting(from)
+  }
+  useEffect(() => {
+    const el = rootRef.current?.closest('.de-root') ?? rootRef.current
+    if (!el) return
+    const on = (e: Event) => onF5.current?.(e as KeyboardEvent)
+    el.addEventListener('keydown', on, true)
+    return () => el.removeEventListener('keydown', on, true)
+  }, [rootRef])
+
   const onKeyDown = (e: React.KeyboardEvent) => {
     // already handled by the text editor (e.g. Esc that just left text editing)
     if (editor.active || e.defaultPrevented) return
@@ -825,11 +854,6 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
       e.preventDefault()
       void viewer.save()
-      return
-    }
-    if (e.key === 'F5') {
-      e.preventDefault()
-      setPresenting(e.shiftKey ? 0 : current)
       return
     }
     const mod = e.metaKey || e.ctrlKey

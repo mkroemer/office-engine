@@ -629,7 +629,7 @@ export const de: Strings = {
     imageOf: (ext: string) => `${ext}-Bild`,
     media: 'Medien',
     present: 'Bildschirmpräsentation',
-    presentTitle: 'Bildschirmpräsentation (F5)',
+    presentTitle: 'Bildschirmpräsentation (⇧F5)',
     fromCurrent: 'Ab aktueller Folie',
     fromStart: 'Von Beginn an',
     commentHint: 'Eine Form auswählen oder mit der rechten Maustaste auf die Stelle der Folie klicken, an die der Kommentar gehört.',

@@ -304,7 +304,7 @@ Diagram sources open as a document holding the drawing (an SVG picture, editable
 - **Shapes**: select/drag/resize/delete (arrow keys to nudge), fill, border color/weight/dash, arrange (front/forward/backward/back), rotate 90°/flip, align on slide, duplicate (⌘D), undo/redo
 - **Undo**: shape, slide and text edits share one history: text typed in a shape or a cell is one step once the text is left (inside it, undo goes back through the typing)
 - **Insert**: 30 shapes, text box, image
-- **Slides**: background, add/duplicate/delete/move/hide (all undoable, also a deleted slide with its notes and comments), slideshow from current slide or beginning
+- **Slides**: background, add/duplicate/delete/move/hide (all undoable, also a deleted slide with its notes and comments), slideshow from the beginning (F5) or from the current slide (Shift+F5)
 - **Automatic dates** (`datetime1` to `datetime13` fields): show the date and time the slide is drawn at, as in PowerPoint; in languages other than US English only the short date (`datetime1`), the others show the text in the file. The file keeps its text
 - **Speaker notes**: read from the notes slide (also of converted `.ppt` / `.odp`) and included in *Download as plain text*; not shown or edited in the view
 - **Other**: context menus on shapes/slides/thumbnails
