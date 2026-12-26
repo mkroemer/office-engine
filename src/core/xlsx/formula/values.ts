@@ -378,7 +378,8 @@ export function criteria(crit: Value): Matcher {
   if (rest === '') {
     if (op === '') return (v) => v === null || v === ''
     if (op === '=') return (v) => v === null
-    if (op === '<>') return (v) => v !== null && v !== ''
+    // every cell that is not truly empty, also one whose formula gives ""
+    if (op === '<>') return (v) => v !== null
     return () => false
   }
   const n = parseNumberText(rest)

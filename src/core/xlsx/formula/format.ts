@@ -35,6 +35,7 @@ export function formatText(v: Value, fmt: string): string {
     if (p === null) return formatTextCell(v, fmt)
     n = p
   } else n = v ?? 0
+  if (fmt === '') return '' // a cell with no format is General, TEXT() with "" shows nothing
   const f = formatValue(n, fmt, getDate1904(), true)
   if (f.invalid) throw ERR.VALUE
   return f.text

@@ -129,7 +129,7 @@ export const DATE: Record<string, FnDef> = {
     return networkdays(day(ev.scalar(a[0])), day(ev.scalar(a[1])), hol)
   }),
   'NETWORKDAYS.INTL': A(2, 4, (a, ev) => {
-    const off = weekend(a.length > 2 ? ev.scalar(a[2]) : 1)
+    const off = weekend(a.length > 2 ? ev.scalar(a[2]) : 1, true)
     const hol = new Set(a.length > 3 ? holidays(a[3], ev) : [])
     const s = day(ev.scalar(a[0]))
     const e = day(ev.scalar(a[1]))
@@ -139,7 +139,7 @@ export const DATE: Record<string, FnDef> = {
     let n = Math.floor(days / 7) * off.filter((x) => !x).length
     for (let d = hi - (days % 7) + 1; d <= hi; d++) if (!off[serialToYmd(d).dow]) n++
     for (const h of hol) if (h >= lo && h <= hi && !off[serialToYmd(h).dow]) n--
-    return s <= e ? n : -n
+    return s <= e ? n : 0 - n
   }),
   WORKDAY: A(2, 3, (a, ev) => workday(day(ev.scalar(a[0])), Math.trunc(num(ev.scalar(a[1]))), weekend(1), a.length > 2 ? holidays(a[2], ev) : [])),
   'WORKDAY.INTL': A(2, 4, (a, ev) =>
@@ -215,11 +215,12 @@ function holidays(v: Val, ev: Ev): number[] {
 /**
  * The days off of a week, by day (0 = Sunday): a number (1 Saturday-Sunday, 2 Sunday-Monday … 7 Friday-Saturday,
  * 11 Sunday only … 17 Saturday only) or seven characters, Monday first, `1` for a day off.
+ * `allOff` takes seven days off (NETWORKDAYS.INTL counts 0; WORKDAY.INTL could never get there).
  */
-function weekend(v: Value): boolean[] {
+function weekend(v: Value, allOff = false): boolean[] {
   const off = [false, false, false, false, false, false, false]
   if (typeof v === 'string') {
-    if (!/^[01]{7}$/.test(v) || v === '1111111') throw ERR.VALUE
+    if (!/^[01]{7}$/.test(v) || (v === '1111111' && !allOff)) throw ERR.VALUE
     for (let i = 0; i < 7; i++) if (v[i] === '1') off[(i + 1) % 7] = true
     return off
   }
