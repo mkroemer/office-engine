@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react'
 import type { ShapeKind } from '../../core/pptx/types'
-import { MOD } from '../common/ContextMenu'
 import { EditorBar } from '../common/Slots'
 import { Btn, ColorBtn, Dropdown, fontName, fontOptions, Menu, Select, Sep, SizeBox, type IconName } from '../edit/Toolbar'
 import type { PptxEditor, PptxFormat } from './PptxEditor'
 import { formatNumber, useStrings, type Strings } from '../strings'
+import { shortcut } from '../common/keys'
 
 const HIGHLIGHTS = ['#ffff00', '#00ff00', '#00ffff', '#ff00ff', '#ff0000', '#0000ff', '#ffc000', '#92d050', '#c0c0c0', '#000000']
 
@@ -100,8 +100,8 @@ export function PptxToolbar(props: {
   const valign = VALIGN.map(({ k, ...x }) => ({ ...x, label: t.format.vAligns[k] }))
   return (
     <EditorBar>
-      <Btn icon="undo" title={kb(t.edit.undo, `${MOD}Z`)} disabled={!text && !props.canUndo} onClick={() => (text ? editor.undo() : props.onUndo(false))} />
-      <Btn icon="redo" title={kb(t.edit.redo, `${MOD}Y`)} disabled={!text && !props.canRedo} onClick={() => (text ? editor.redo() : props.onUndo(true))} />
+      <Btn icon="undo" title={kb(t.edit.undo, shortcut('mod+z'))} disabled={!text && !props.canUndo} onClick={() => (text ? editor.undo() : props.onUndo(false))} />
+      <Btn icon="redo" title={kb(t.edit.redo, shortcut('mod+y'))} disabled={!text && !props.canRedo} onClick={() => (text ? editor.redo() : props.onUndo(true))} />
       <Sep />
       <Menu title={t.pptx.insert} label={t.pptx.insert} icon="plus" items={SHAPES.map((x) => ({ ...x, label: t.pptx.shapes[x.value] }))} onPick={(v) => props.onInsert(v as ShapeKind)} />
       <Menu
@@ -109,7 +109,7 @@ export function PptxToolbar(props: {
         label={t.pptx.slide}
         icon="slideAdd"
         items={[
-          { value: 'add', label: t.pptx.newSlide, icon: 'slideAdd', hint: `${MOD}M` },
+          { value: 'add', label: t.pptx.newSlide, icon: 'slideAdd', hint: shortcut('ctrl+m') },
           { value: 'duplicate', label: t.pptx.duplicateSlide, icon: 'copy' },
           { value: 'delete', label: t.pptx.deleteSlide, icon: 'trash' },
           { value: 'up', label: t.pptx.moveUp, icon: 'up', sep: true },
@@ -125,9 +125,9 @@ export function PptxToolbar(props: {
           <Sep />
           <SizeBox value={sz} onChange={(v) => editor.setSize(v)} />
           <Sep />
-          <Btn icon="bold" title={kb(t.edit.bold, `${MOD}B`)} active={st?.b} onClick={() => editor.toggle('b')} />
-          <Btn icon="italic" title={kb(t.edit.italic, `${MOD}I`)} active={st?.i} onClick={() => editor.toggle('i')} />
-          <Btn icon="underline" title={kb(t.edit.underline, `${MOD}U`)} active={st?.u} onClick={() => editor.toggle('u')} />
+          <Btn icon="bold" title={kb(t.edit.bold, shortcut('mod+b'))} active={st?.b} onClick={() => editor.toggle('b')} />
+          <Btn icon="italic" title={kb(t.edit.italic, shortcut('mod+i'))} active={st?.i} onClick={() => editor.toggle('i')} />
+          <Btn icon="underline" title={kb(t.edit.underline, shortcut('mod+u'))} active={st?.u} onClick={() => editor.toggle('u')} />
           <Btn icon="strike" title={t.edit.strike} active={st?.strike} onClick={() => editor.toggle('strike')} />
           <ColorBtn icon="color" title={t.edit.textColor} value={st?.color} onPick={(c) => editor.setColor(c)} noneLabel={t.edit.automatic} />
           <ColorBtn icon="highlight" title={t.edit.highlight} value={st?.hl} palette={HIGHLIGHTS} onPick={(c) => editor.setHighlight(c)} />
@@ -151,7 +151,7 @@ export function PptxToolbar(props: {
           <Sep />
           <Btn icon="bullets" title={t.edit.bullets} active={st?.bullet === 'bullet'} onClick={() => editor.toggleBullet('bullet')} />
           <Btn icon="numbers" title={t.edit.numbers} active={st?.bullet === 'number'} onClick={() => editor.toggleBullet('number')} />
-          <Btn icon="outdent" title={kb(t.edit.indentLess, 'Shift+Tab')} disabled={!st?.lvl} onClick={() => editor.indentLevel(-1)} />
+          <Btn icon="outdent" title={kb(t.edit.indentLess, shortcut('shift+tab'))} disabled={!st?.lvl} onClick={() => editor.indentLevel(-1)} />
           <Btn icon="indent" title={t.edit.indentMore} onClick={() => editor.indentLevel(1)} />
           <Btn icon="clear" title={t.edit.clearFormat} onClick={() => editor.clearFormat()} />
         </>
@@ -167,10 +167,10 @@ export function PptxToolbar(props: {
             label={t.pptx.arrange}
             icon="front"
             items={[
-              { value: 'front', label: t.pptx.front, icon: 'front', hint: `${MOD}⇧↑` },
-              { value: 'forward', label: t.pptx.forward, hint: `${MOD}↑` },
-              { value: 'backward', label: t.pptx.backward, hint: `${MOD}↓` },
-              { value: 'back', label: t.pptx.back, icon: 'back', hint: `${MOD}⇧↓` },
+              { value: 'front', label: t.pptx.front, icon: 'front', hint: shortcut('mod+shift+↑') },
+              { value: 'forward', label: t.pptx.forward, hint: shortcut('mod+↑') },
+              { value: 'backward', label: t.pptx.backward, hint: shortcut('mod+↓') },
+              { value: 'back', label: t.pptx.back, icon: 'back', hint: shortcut('mod+shift+↓') },
             ]}
             onPick={(v) => props.onArrange(v as Arrange)}
           />
@@ -206,7 +206,7 @@ export function PptxToolbar(props: {
             <Dropdown title={t.pptx.textAlign} icon={VALIGN.find((x) => x.value === anchor)?.icon ?? 'vTop'} label={null} menuWidth={140} value={anchor ?? 't'} options={valign} onChange={props.onAnchor} />
           )}
           <Sep />
-          <Btn icon="copy" title={kb(t.pptx.duplicate, `${MOD}D`)} onClick={props.onDuplicate} />
+          <Btn icon="copy" title={kb(t.pptx.duplicate, shortcut('mod+d'))} onClick={props.onDuplicate} />
           <Btn icon="trash" title={t.pptx.deleteTitle} onClick={props.onDelete} />
         </>
       ) : (
@@ -222,8 +222,8 @@ export function PptxToolbar(props: {
         label={t.pptx.present}
         menuWidth={200}
         options={[
-          { value: 'cur', label: t.pptx.fromCurrent, hint: 'F5' },
-          { value: 'start', label: t.pptx.fromStart, hint: '⇧F5' },
+          { value: 'cur', label: t.pptx.fromCurrent, hint: '⇧F5' },
+          { value: 'start', label: t.pptx.fromStart, hint: 'F5' },
         ]}
         onChange={(v) => props.onPresent(v === 'start')}
       />

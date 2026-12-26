@@ -302,6 +302,22 @@ describe('OpenDocument presentation conversion', () => {
     expect(await part('ppt/slides/slide1.xml')).toContain('<p:grpSp>')
   })
 
+  test('text: capitalize and lowercase change the text', async () => {
+    const auto =
+      '<style:style style:name="gr1" style:family="graphic"><style:graphic-properties draw:stroke="none" draw:fill="none"/></style:style>' +
+      '<style:style style:name="P1" style:family="paragraph"><style:text-properties fo:text-transform="capitalize"/></style:style>' +
+      '<style:style style:name="T1" style:family="text"><style:text-properties fo:font-weight="bold"/></style:style>' +
+      '<style:style style:name="T2" style:family="text"><style:text-properties fo:text-transform="lowercase"/></style:style>' +
+      '<style:style style:name="T3" style:family="text"><style:text-properties fo:text-transform="none"/></style:style>'
+    const body = page(
+      '<draw:frame draw:style-name="gr1" svg:x="1cm" svg:y="1cm" svg:width="20cm" svg:height="2cm"><draw:text-box>' +
+        '<text:p text:style-name="P1">cap wo<text:span text:style-name="T1">rds here</text:span><text:line-break/>next <text:span text:style-name="T2">LOW</text:span> <text:span text:style-name="T3">as typed</text:span></text:p>' +
+        '</draw:text-box></draw:frame>',
+    )
+    const { slides } = await open(fodp({ auto, body }))
+    expect(textOf(shapes(slides[0])[0])).toBe('Cap Words Here\nNext low as typed')
+  })
+
   test('text: white space, spaces, tabs and breaks, fields, list headers, numbering start, fonts, decorations, automatic color', async () => {
     const auto =
       '<style:style style:name="dp1" style:family="drawing-page"><style:drawing-page-properties draw:fill="solid" draw:fill-color="#101010"/></style:style>' +

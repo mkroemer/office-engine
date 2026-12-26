@@ -308,6 +308,34 @@ describe('OpenDocument text → DOCX', () => {
     expect(await part('word/document.xml')).toContain('<w:rStyle w:val="Emphasis"/>')
   })
 
+  test('capitalize and lowercase change the text, uppercase is a property', async () => {
+    const bytes = await odt({
+      styles: style('Titled', 'paragraph', tp('fo:text-transform="capitalize"')) + style('Loud', 'paragraph', tp('fo:text-transform="uppercase"')),
+      auto:
+        style('Cap', 'text', tp('fo:text-transform="capitalize"')) +
+        style('Low', 'text', tp('fo:text-transform="lowercase"')) +
+        style('None', 'text', tp('fo:text-transform="none"')) +
+        style('Bold', 'text', tp('fo:font-weight="bold"')) +
+        style('P1', 'paragraph', '', ' style:parent-style-name="Titled"'),
+      body:
+        '<text:p>as typed <text:span text:style-name="Cap">cap words, half-done McCoy élan</text:span> <text:span text:style-name="Low">LOW Words</text:span></text:p>' +
+        // a word that goes on in another span is one word; a tab and a line break start one
+        '<text:p text:style-name="P1">one tw<text:span text:style-name="Bold">o three</text:span><text:tab/>four<text:line-break/>five <text:span text:style-name="None">six</text:span></text:p>' +
+        '<text:p text:style-name="Loud">loud <text:span text:style-name="Cap">cap words</text:span></text:p>' +
+        '<text:p text:style-name="P1">on <text:page-number text:select-page="current">2</text:page-number>nd page <text:hidden-text text:is-hidden="false" text:string-value="shown text"/></text:p>',
+    })
+    const { paras } = await open(bytes)
+    expect(textOf(paras[0])).toBe('as typed Cap Words, Half-done McCoy Élan low words')
+    expect(textOf(paras[1]).replace(/\s+/g, ' ')).toBe('One Two Three Four Five six')
+    expect(run(paras[1], 'o Three')!.s.b).toBe(true)
+    // over a style in capitals
+    expect(textOf(paras[2])).toBe('loud Cap Words')
+    expect(run(paras[2], 'loud')!.s.caps).toBe(true)
+    expect(run(paras[2], 'Cap Words')!.s.caps).toBeFalsy()
+    // what follows a page number goes on from it
+    expect(textOf(paras[3])).toMatch(/^On .*nd Page Shown Text$/)
+  })
+
   test('character properties', async () => {
     const auto =
       style('T1', 'text', tp('style:text-underline-style="solid" style:text-underline-type="double"')) +

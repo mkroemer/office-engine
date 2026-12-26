@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { RichInput } from '../src/react/edit/input'
+import { isApple } from '../src/react/common/keys'
 
 // A select-all holds the whole document while the DOM range covers only the pages drawn. Pages cut again under it (the
 // layout going on after a long paste) replace the nodes of that range, and the browser leaves it collapsed somewhere in
@@ -31,10 +32,12 @@ afterEach(() => {
 
 const ALL: Sel = { a: { pa: '0', o: 0 }, f: { pa: '150', o: 8 } }
 const at = (pa: string, o = 0): Sel => ({ a: { pa, o }, f: { pa, o } })
-const key = (k: string, ctrlKey = false) => {
-  const e = { key: k, ctrlKey, metaKey: false, altKey: false, shiftKey: false, isComposing: false, defaultPrevented: false, preventDefault: () => void (e.defaultPrevented = true) }
+const key = (k: string, ctrlKey = false, metaKey = false) => {
+  const e = { key: k, ctrlKey, metaKey, altKey: false, shiftKey: false, isComposing: false, defaultPrevented: false, preventDefault: () => void (e.defaultPrevented = true) }
   return e
 }
+/** `k` with the platform's command key: Cmd where this runs on a Mac, Ctrl elsewhere */
+const command = (k: string) => key(k, !isApple(), isApple())
 
 /** an input in a root that has the focus, its DOM selection read from `dom` (what restore puts there) */
 function setup() {
@@ -59,7 +62,7 @@ function setup() {
     drawn++
     return true
   }
-  const selectAll = () => on.keydown(key('a', true))
+  const selectAll = () => on.keydown(command('a'))
   /** the DOM selection becomes `s`, as the browser leaves it or the reader puts it */
   const left = (s: Sel | null) => void (dom = s)
   /** the selectionchange that follows, read a frame later */
@@ -87,11 +90,11 @@ test('a select-all the rebuilt pages left collapsed in the text is drawn again a
   expect(t.drawn()).toBe(before + 1)
 })
 
-test('Ctrl held, then Ctrl+B, between the select-all and the rebuild: no caret moved, the select-all is drawn again', () => {
+test('Ctrl held, then Ctrl/⌘+B, between the select-all and the rebuild: no caret moved, the select-all is drawn again', () => {
   const t = setup()
   t.selectAll()
   t.on.keydown(key('Control', true))
-  t.on.keydown(key('b', true))
+  t.on.keydown(command('b'))
   t.left(at('103'))
   expect(t.input.repair()).toBe(true)
   t.read()

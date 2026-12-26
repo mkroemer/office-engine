@@ -8,7 +8,7 @@
  */
 import { Part, XML_HEAD } from '../../ooxml'
 import { escAttr, escText } from '../../raw'
-import { child, children, isEl, type OdfPackage, type ONode, textContent, toHex, toPt } from './common'
+import { changeCase, child, children, isEl, type OdfPackage, type ONode, textContent, toHex, toPt } from './common'
 import { OdtDraw, OdtMedia, type DrawHost } from './odt-draw'
 import { OdtNumbering } from './odt-lists'
 import { coreXml, endWithParagraph, isoDate, notesXml, NS, packDocx, type PackPart, prependRuns, Runs, settingsXml, WML } from './odt-package'
@@ -489,7 +489,7 @@ class OdtConverter implements DrawHost, TableHost {
         if (runs.space && t.startsWith(' ')) t = t.slice(1)
         if (!t) continue
         runs.space = t.endsWith(' ')
-        runs.text(t, this.sty.rPr(rc))
+        runs.text(changeCase(t, rc.transform, runs.last), this.sty.rPr(rc))
         continue
       }
       if (n.name === 'office:annotation' || n.name === 'office:annotation-end') {
@@ -532,7 +532,7 @@ class OdtConverter implements DrawHost, TableHost {
           this.field(n, rc, runs)
           break
         case 'text:hidden-text':
-          if (n.attrs['text:is-hidden'] === 'false' && n.attrs['text:string-value']) runs.text(n.attrs['text:string-value'].replace(/[ \t\r\n]+/g, ' '), this.sty.rPr(rc))
+          if (n.attrs['text:is-hidden'] === 'false' && n.attrs['text:string-value']) runs.text(changeCase(n.attrs['text:string-value'].replace(/[ \t\r\n]+/g, ' '), rc.transform, runs.last), this.sty.rPr(rc))
           break
         case 'text:ruby':
           this.inline(child(n, 'text:ruby-base')?.kids ?? [], rc, runs, depth + 1)
@@ -617,6 +617,7 @@ class OdtConverter implements DrawHost, TableHost {
     const instr = (page ? 'PAGE' : 'NUMPAGES') + (FIELD_SWITCH[n.attrs['style:num-format'] ?? ''] ?? '')
     runs.raw(`<w:fldSimple w:instr=" ${instr} "><w:r>${this.sty.rPr(rc)}<w:t>${escText(shown)}</w:t></w:r></w:fldSimple>`)
     runs.space = false
+    runs.last = shown
   }
 
   private note(n: ONode, rc: RunCtx, runs: Runs) {

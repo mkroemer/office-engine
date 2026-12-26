@@ -136,7 +136,7 @@ describe('QA 2: links', () => {
 
   test('N2-016: Remove with only a caret in a link removes that link', async () => {
     const v = await opened()
-    await v.page.keyboard.press('Control+k')
+    await v.page.keyboard.press('ControlOrMeta+k')
     await v.page.locator('.de-dialog input').waitFor()
     expect(await v.page.locator('.de-dialog input').inputValue()).toContain('example.com')
     await v.page.locator('.de-dialog button', { hasText: 'Remove' }).click()
@@ -151,7 +151,7 @@ describe('QA 2: links', () => {
     const before = (await linkOf(v)).text
     await v.selectText('example.com', 'start')
     for (let k = 0; k < 3; k++) await v.page.keyboard.press('ArrowRight')
-    await v.page.keyboard.press('Control+k')
+    await v.page.keyboard.press('ControlOrMeta+k')
     await v.page.locator('.de-dialog input').fill('https://vi.wikipedia.org/')
     await v.page.keyboard.press('Enter')
     await v.page.waitForTimeout(300)
@@ -187,9 +187,9 @@ describe('QA 2: clipboard', () => {
     await v.ctx.grantPermissions(['clipboard-read', 'clipboard-write'])
     await v.page.locator('.de-ebar').waitFor()
     await selectBetween(v, 'Revenue grew', 'Customer')
-    await v.page.keyboard.press('Control+c')
+    await v.page.keyboard.press('ControlOrMeta+c')
     await v.selectText('Hire the platform team', 'start')
-    await v.page.keyboard.press('Control+v')
+    await v.page.keyboard.press('ControlOrMeta+v')
     await v.page.waitForTimeout(500)
     const ps = paras(await saved(v))
     const texts = ps.map(paraText)
@@ -271,7 +271,7 @@ describe('QA 2: table, find, print', () => {
   })
 
   /** a letter and a key in the same task: the key comes before the view has drawn the letter, whatever the machine */
-  const typeThen = (v: Viewer, data: string, init: { key: string; ctrlKey?: boolean }) =>
+  const typeThen = (v: Viewer, data: string, init: { key: string; ctrlKey?: boolean; metaKey?: boolean }) =>
     v.page.evaluate(
       ([data, init]) => {
         const root = document.querySelector('.de-pages')!
@@ -307,7 +307,8 @@ describe('QA 2: table, find, print', () => {
     await v.page.keyboard.press('Enter')
     await v.page.keyboard.insertText('Two')
     await v.page.waitForTimeout(200)
-    await typeThen(v, '!', { key: 'a', ctrlKey: true })
+    // (the browser is the host's: Cmd is its command key on a Mac)
+    await typeThen(v, '!', { key: 'a', [process.platform === 'darwin' ? 'metaKey' : 'ctrlKey']: true })
     await v.page.waitForFunction(() => document.querySelector('.de-pages')!.textContent!.includes('Two!'), null, { timeout: testTime(5000) })
     await v.page.waitForTimeout(100)
     await v.page.keyboard.insertText('Z')

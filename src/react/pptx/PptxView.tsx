@@ -13,7 +13,7 @@ import { getSel } from '../edit/input'
 import { plen } from '../edit/rich'
 import { PptxEditor } from './PptxEditor'
 import { PptxToolbar, type AlignTo, type Arrange, type Rotate, type SlideCmd } from './PptxToolbar'
-import { ContextMenu, MOD, type MenuItem } from '../common/ContextMenu'
+import { ContextMenu, type MenuItem } from '../common/ContextMenu'
 import { Presenter } from './Presenter'
 import { Icon, pickFiles } from '../edit/Toolbar'
 import { SlideView, type SlideEditing } from './Slide'
@@ -22,6 +22,7 @@ import { initialsOf, type CommentThread } from '../../core/comments'
 import { useCommentsCtl, useCommentsState, type PendingComment, type PlacedThread } from '../comments/Comments'
 import { COMMENT_KEYS } from '../comments/CommentsPanel'
 import { formatCount, formatNumber, useStrings } from '../strings'
+import { cmd, isApple, keyOf, shortcut } from '../common/keys'
 
 interface SlideCache {
   models: Map<number, SlideModel>
@@ -278,7 +279,7 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
       syncHist()
     }
     editor.shortcut = (e) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+      if (cmd(e) && keyOf(e) === 's') {
         void viewer.save()
         return true
       }
@@ -631,12 +632,12 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
 
   const shapeMenu = (): MenuItem[] => [
     ...(cm?.canComment ? [{ label: str.edit.comment, icon: 'commentAdd', hint: COMMENT_KEYS, run: () => cm.start() } as MenuItem] : []),
-    { label: str.pptx.duplicate, icon: 'copy', hint: `${MOD}D`, run: shapeCmd.duplicate, sep: !!cm?.canComment },
+    { label: str.pptx.duplicate, icon: 'copy', hint: shortcut('mod+d'), run: shapeCmd.duplicate, sep: !!cm?.canComment },
     { label: str.common.delete, icon: 'trash', hint: str.edit.delKey, run: shapeCmd.remove },
-    { label: str.pptx.front, icon: 'front', hint: `${MOD}⇧↑`, sep: true, run: () => shapeCmd.arrange('front') },
-    { label: str.pptx.forward, hint: `${MOD}↑`, run: () => shapeCmd.arrange('forward') },
-    { label: str.pptx.backward, hint: `${MOD}↓`, run: () => shapeCmd.arrange('backward') },
-    { label: str.pptx.back, icon: 'back', hint: `${MOD}⇧↓`, run: () => shapeCmd.arrange('back') },
+    { label: str.pptx.front, icon: 'front', hint: shortcut('mod+shift+↑'), sep: true, run: () => shapeCmd.arrange('front') },
+    { label: str.pptx.forward, hint: shortcut('mod+↑'), run: () => shapeCmd.arrange('forward') },
+    { label: str.pptx.backward, hint: shortcut('mod+↓'), run: () => shapeCmd.arrange('backward') },
+    { label: str.pptx.back, icon: 'back', hint: shortcut('mod+shift+↓'), run: () => shapeCmd.arrange('back') },
     { label: str.pptx.cw, icon: 'rotate', sep: true, run: () => shapeCmd.rotate('cw') },
     { label: str.pptx.ccw, icon: 'rotateCcw', run: () => shapeCmd.rotate('ccw') },
     { label: str.pptx.flipH, icon: 'flipH', run: () => shapeCmd.rotate('flipH') },
@@ -645,7 +646,7 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
   ]
   const slideMenu = (i: number, at?: { x: number; y: number }): MenuItem[] => [
     ...(cm?.canComment ? [{ label: str.edit.comment, icon: 'commentAdd', hint: COMMENT_KEYS, run: () => cm.start((at && commentAt(i, at.x, at.y)) || undefined) } as MenuItem] : []),
-    { label: str.pptx.newSlide, icon: 'slideAdd', hint: `${MOD}M`, run: () => slideCmd('add', i), sep: !!cm?.canComment },
+    { label: str.pptx.newSlide, icon: 'slideAdd', hint: shortcut('ctrl+m'), run: () => slideCmd('add', i), sep: !!cm?.canComment },
     { label: str.pptx.duplicateSlide, icon: 'copy', run: () => slideCmd('duplicate', i) },
     { label: str.pptx.deleteSlide, icon: 'trash', run: () => slideCmd('delete', i), disabled: meta.count <= 1 },
     { label: modelOf(i)?.hidden ? str.pptx.showSlide : str.pptx.hideSlide, icon: 'hide', run: () => slideCmd('hide', i) },
@@ -662,7 +663,7 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
     const step = e.shiftKey ? 10 : 1
     const nudge: Record<string, [number, number]> = { ArrowUp: [0, -step], ArrowDown: [0, step], ArrowLeft: [-step, 0], ArrowRight: [step, 0] }
     const mod = e.metaKey || e.ctrlKey
-    if (mod && e.key.toLowerCase() === 'd') shapeCmd.duplicate()
+    if (cmd(e) && keyOf(e) === 'd') shapeCmd.duplicate()
     else if (mod && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) shapeCmd.arrange(e.key === 'ArrowUp' ? (e.shiftKey ? 'front' : 'forward') : e.shiftKey ? 'back' : 'backward')
     else if (e.key === 'Delete' || e.key === 'Backspace') {
       void runShapes(selected.slide, [{ op: 'delete', top: selected.top }])
@@ -725,7 +726,7 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
   useEffect(() => {
     ctl?.update({
       page: { current: current + 1, count: meta.count },
-      outline: { kind: 'slides', items: Array.from({ length: meta.count }, (_, i) => ({ id: String(i), title: titles[i] || `${str.pptx.slide} ${i + 1}`, level: 0, current: i === current })) },
+      outline: { kind: 'slides', items: Array.from({ length: meta.count }, (_, i) => ({ id: String(i), title: titles[i] || `${str.pptx.slide} ${meta.firstNumber + i}`, level: 0, current: i === current })) },
     })
   }, [ctl, current, meta.count, titles, str])
   // as the toolbar's buttons: while there is an edit to take back / bring back, or text is being edited (which has its own steps)
@@ -768,7 +769,7 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
   const commentAt = (i: number, x: number, y: number): PendingComment | null => {
     const s = meta.slides[i]
     if (!s) return null
-    return { quote: (cm?.t ?? str).pptx.slideNumber(i + 1, (cm?.t ?? str).locale), at: { slide: s.path, x: Math.max(0, Math.min(meta.w - 1, x)), y: Math.max(0, Math.min(meta.h - 1, y)) } }
+    return { quote: (cm?.t ?? str).pptx.slideNumber(meta.firstNumber + i, (cm?.t ?? str).locale), at: { slide: s.path, x: Math.max(0, Math.min(meta.w - 1, x)), y: Math.max(0, Math.min(meta.h - 1, y)) } }
   }
   const cmLive = useRef({ selected, current, go })
   cmLive.current = { selected, current, go }
@@ -792,7 +793,7 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
         const out: (PlacedThread & { k: number[] })[] = []
         for (const t of threads) {
           const x = slideOf(t)
-          if (x) out.push({ ...t, quote: cm.t.pptx.slideNumber(x.i + 1, cm.t.locale), k: [x.i, x.a.y, x.a.x] })
+          if (x) out.push({ ...t, quote: cm.t.pptx.slideNumber(meta.firstNumber + x.i, cm.t.locale), k: [x.i, x.a.y, x.a.x] })
         }
         return out.sort((a, b) => a.k[0] - b.k[0] || a.k[1] - b.k[1] || a.k[2] - b.k[2])
       },
@@ -818,27 +819,55 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
     return out
   }, [cm, cmState])
 
+  // ---- slideshow keys ----
+  // the keyboard comes back to the slides when the show ends (left on the page, the next F5 would be the browser's)
+  const wasPresenting = useRef(false)
+  useEffect(() => {
+    if (presenting === null && wasPresenting.current) scrollRef.current?.focus({ preventScroll: true })
+    wasPresenting.current = presenting !== null
+  }, [presenting]) // eslint-disable-line react-hooks/exhaustive-deps
+  // F5 from the first slide, Shift+F5 from the current one, wherever the focus is in the viewer (its bar, a toolbar
+  // button, a text being typed): in capture, so that the browser never reloads the page on it
+  const onF5 = useRef<(e: KeyboardEvent) => void>(undefined)
+  onF5.current = (e) => {
+    // (with Ctrl, Cmd or Alt the key is the browser's: Ctrl+F5 reloads the page)
+    if (e.key !== 'F5' || e.ctrlKey || e.metaKey || e.altKey) return
+    e.preventDefault()
+    // (a dialog of the viewer keeps the keyboard: no show starts over it)
+    if (presenting !== null || (e.target as Element | null)?.closest?.('[role=dialog], [role=alertdialog]')) return
+    const from = e.shiftKey ? current : 0
+    // the text being typed is written first: the show has it
+    stopEditing()
+    setPresenting(from)
+  }
+  useEffect(() => {
+    const el = rootRef.current?.closest('.de-root') ?? rootRef.current
+    if (!el) return
+    const on = (e: Event) => onF5.current?.(e as KeyboardEvent)
+    el.addEventListener('keydown', on, true)
+    return () => el.removeEventListener('keydown', on, true)
+  }, [rootRef])
+
   const onKeyDown = (e: React.KeyboardEvent) => {
     // already handled by the text editor (e.g. Esc that just left text editing)
     if (editor.active || e.defaultPrevented) return
     if (onShapeKey(e)) return
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+    // the platform's command key and the letter it is pressed with, on any layout
+    const command = cmd(e)
+    const k = keyOf(e)
+    if (command && k === 's') {
       e.preventDefault()
       void viewer.save()
       return
     }
-    if (e.key === 'F5') {
-      e.preventDefault()
-      setPresenting(e.shiftKey ? 0 : current)
-      return
-    }
     const mod = e.metaKey || e.ctrlKey
-    if (viewer.editable && mod && (e.key.toLowerCase() === 'z' || e.key.toLowerCase() === 'y')) {
+    if (viewer.editable && command && (k === 'z' || k === 'y')) {
       e.preventDefault()
-      void undoShapes(e.key.toLowerCase() === 'y' || e.shiftKey)
+      void undoShapes(k === 'y' || e.shiftKey)
       return
     }
-    if (viewer.editable && mod && !e.altKey && e.key.toLowerCase() === 'm') {
+    // (⌘M minimizes the window on a Mac: there a new slide is on Ctrl+M too, as in PowerPoint)
+    if (viewer.editable && (isApple() ? mod : command) && !e.altKey && k === 'm') {
       e.preventDefault()
       slideCmd('add')
       return
@@ -940,7 +969,7 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
             setCtxMenu({ x: e.clientX, y: e.clientY, items: slideMenu(i) })
           }}
         >
-          <span className="de-thumb-n">{i + 1}</span>
+          <span className="de-thumb-n">{meta.firstNumber + i}</span>
           <SlideSlot client={client} index={i} meta={meta} scale={tScale} live />
         </div>,
       )
@@ -967,7 +996,7 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
             {str.pptx.present}
           </button>
         )}
-        <Status text={str.pptx.status(current + 1, meta.count, str.locale)} onStatus={onStatus} />
+        <Status text={str.pptx.status(meta.firstNumber + current, meta.firstNumber + meta.count - 1, str.locale)} onStatus={onStatus} />
         {viewer.editable && (
           <PptxToolbar
             editor={editor}

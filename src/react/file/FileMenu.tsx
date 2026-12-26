@@ -1,12 +1,12 @@
 import { useRef, useState } from 'react'
 import type { DocKind } from '../../core/opc'
 import type { FileKind } from '../../core/worker/protocol'
-import { MOD } from '../common/ContextMenu'
 import type { FileOps } from '../common/Slots'
 import { download, Dropdown, pickFiles, type DropOption, type IconName } from '../edit/Toolbar'
 import { OPEN_ACCEPT } from './importFile'
 import { exportHtml, printDocument } from './print'
 import { useStrings } from '../strings'
+import { shortcut } from '../common/keys'
 
 const EXT: Record<FileKind, string> = { docx: '.docx', xlsx: '.xlsx', pptx: '.pptx', pdf: '.pdf' }
 
@@ -93,13 +93,13 @@ export function useFileActions(o: FileActionsOptions): FileActions {
           { value: 'new:docx', label: t.file.newDocx, icon: 'doc', head: t.file.new },
           { value: 'new:xlsx', label: t.file.newXlsx, icon: 'table' },
           { value: 'new:pptx', label: t.file.newPptx, icon: 'slides' },
-          { value: 'open', label: t.file.open, icon: 'open', hint: `${MOD}O`, sep: true },
+          { value: 'open', label: t.file.open, icon: 'open', hint: shortcut('mod+o'), sep: true },
         ]
       : [],
   )
   if (o.canImport && kind === 'xlsx') options.push({ value: 'import', label: t.file.importCsv, icon: 'table', sep: !o.canOpen && options.length > 0 })
   const fileItems: DropOption<string>[] = []
-  if (kind && o.canSave) fileItems.push({ value: 'save', label: t.file.save, icon: 'save', hint: `${MOD}S` })
+  if (kind && o.canSave) fileItems.push({ value: 'save', label: t.file.save, icon: 'save', hint: shortcut('mod+s') })
   if (kind && o.rename) fileItems.push({ value: 'rename', label: t.file.rename, icon: 'edit' })
   section(fileItems)
   if (o.canDownload && kind) {
@@ -120,7 +120,7 @@ export function useFileActions(o: FileActionsOptions): FileActions {
   }
   const tail: DropOption<string>[] = []
   if (kind && o.details) tail.push({ value: 'details', label: t.file.details, icon: 'info' })
-  if (kind && o.canDownload) tail.push({ value: 'print', label: t.file.print, icon: 'print', hint: `${MOD}P` })
+  if (kind && o.canDownload) tail.push({ value: 'print', label: t.file.print, icon: 'print', hint: shortcut('mod+p') })
   section(tail)
   section(o.extra.map((x, i) => ({ value: `extra:${i}`, label: x.label, icon: x.icon, hint: x.hint, disabled: x.disabled })))
   if (o.close) section([{ value: 'close', label: t.file.close, icon: 'close' }])

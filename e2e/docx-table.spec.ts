@@ -47,8 +47,8 @@ describe('docx table formatting', () => {
     t = await savedTable(v)
     expect(t.rows[1].cells.length).toBe(4)
 
-    await v.page.keyboard.press('Control+z')
-    await v.page.keyboard.press('Control+z')
+    await v.page.keyboard.press('ControlOrMeta+z')
+    await v.page.keyboard.press('ControlOrMeta+z')
     await v.page.waitForTimeout(250)
     t = await savedTable(v)
     expect(t.rows[1].cells.map((c) => c.colSpan)).toEqual([1, 1, 1, 1])

@@ -1,11 +1,11 @@
 import { useEffect, useState, type CSSProperties } from 'react'
 import type { CanonStyle, StyleInfo } from '../../core/docx/types'
-import { MOD } from '../common/ContextMenu'
 import { EditorBar } from '../common/Slots'
 import { Btn, ColorBtn, Dropdown, fontName, fontOptions, GridPicker, Icon, Menu, pickFiles, Pop, Select, Sep, SizeBox, type DropOption, type IconName } from '../edit/Toolbar'
 import type { BorderPreset } from './tables'
 import type { DocxEditor, FormatState } from './DocxEditor'
 import { formatNumber, useStrings, type Strings } from '../strings'
+import { shortcut } from '../common/keys'
 
 const HIGHLIGHTS = ['#ffff00', '#00ff00', '#00ffff', '#ff00ff', '#0000ff', '#ff0000', '#000080', '#008080', '#008000', '#800080', '#800000', '#808000', '#808080', '#c0c0c0', '#000000']
 
@@ -131,17 +131,16 @@ export function DocxToolbar(props: {
   const line = st?.line ? Math.round(st.line * 100) / 100 : ''
 
   // style picker: built-ins first (with shortcuts), then the document's other quick styles
-  const alt = /Mac|iPhone|iPad/.test(typeof navigator !== 'undefined' ? navigator.platform : '') ? '⌥' : 'Alt+'
   const styleOpts: DropOption<string>[] = styleChoices(styles, t).map(({ value, label, k, s, look, sep }) => {
-    const hint = k === 'normal' ? `${MOD}${alt}0` : k?.startsWith('h') ? `${MOD}${alt}${k.slice(1)}` : undefined
+    const hint = k === 'normal' ? shortcut('mod+alt+0') : k?.startsWith('h') ? shortcut(`mod+alt+${k.slice(1)}`) : undefined
     return { value, label, hint, style: k ? { lineHeight: 1.25, ...(k === 'normal' ? {} : (stylePreview(s) ?? look)) } : stylePreview(s), sep }
   })
   const styleValue = st?.style && styleOpts.some((o) => o.value === st.style) ? st.style : st && !st.style ? (styles.find((x) => x.canon === 'normal')?.id ?? '') : ''
 
   return (
     <EditorBar>
-      <Btn icon="undo" title={kb(t.edit.undo, `${MOD}Z`)} disabled={!editor.canUndo} onClick={() => editor.undo()} />
-      <Btn icon="redo" title={kb(t.edit.redo, `${MOD}Y`)} disabled={!editor.canRedo} onClick={() => editor.redo()} />
+      <Btn icon="undo" title={kb(t.edit.undo, shortcut('mod+z'))} disabled={!editor.canUndo} onClick={() => editor.undo()} />
+      <Btn icon="redo" title={kb(t.edit.redo, shortcut('mod+y'))} disabled={!editor.canRedo} onClick={() => editor.redo()} />
       <Btn icon="paint" title={t.docx.paint} active={props.painter} disabled={dis} onClick={() => editor.copyFormat()} />
       {st?.inTable && (
         <>
@@ -230,14 +229,14 @@ export function DocxToolbar(props: {
       <Sep />
       <SizeBox value={sz} disabled={dis} onChange={(v) => editor.setSize(v)} />
       <Sep />
-      <Btn icon="bold" title={kb(t.edit.bold, `${MOD}B`)} active={st?.b} disabled={dis} onClick={() => editor.toggle('b')} />
-      <Btn icon="italic" title={kb(t.edit.italic, `${MOD}I`)} active={st?.i} disabled={dis} onClick={() => editor.toggle('i')} />
-      <Btn icon="underline" title={kb(t.edit.underline, `${MOD}U`)} active={st?.u} disabled={dis} onClick={() => editor.toggle('u')} />
+      <Btn icon="bold" title={kb(t.edit.bold, shortcut('mod+b'))} active={st?.b} disabled={dis} onClick={() => editor.toggle('b')} />
+      <Btn icon="italic" title={kb(t.edit.italic, shortcut('mod+i'))} active={st?.i} disabled={dis} onClick={() => editor.toggle('i')} />
+      <Btn icon="underline" title={kb(t.edit.underline, shortcut('mod+u'))} active={st?.u} disabled={dis} onClick={() => editor.toggle('u')} />
       <Btn icon="strike" title={t.edit.strike} active={st?.strike} disabled={dis} onClick={() => editor.toggle('strike')} />
       <ColorBtn icon="color" title={t.edit.textColor} value={st?.color} onPick={(c) => editor.setColor(c)} noneLabel={t.edit.automatic} />
       <ColorBtn icon="highlight" title={t.edit.highlight} value={st?.hl} palette={HIGHLIGHTS} onPick={(c) => editor.setHighlight(c)} />
       <Sep />
-      <Btn icon="link" title={kb(t.edit.link, `${MOD}K`)} active={!!st?.link} disabled={dis} onClick={props.onLink} />
+      <Btn icon="link" title={kb(t.edit.link, shortcut('mod+k'))} active={!!st?.link} disabled={dis} onClick={props.onLink} />
       <Btn icon="image" title={t.edit.image} disabled={dis} onClick={() => void pickFiles().then((f) => void (f.length && editor.insertImages(f)))} />
       <Pop icon="table" title={t.table.insert} disabled={dis || st?.inTable}>
         {(close) => <GridPicker onPick={(r, c) => (close(), editor.insertTable(r, c))} />}
@@ -296,16 +295,16 @@ export function DocxToolbar(props: {
       <Sep />
       <Btn icon="bullets" title={t.edit.bullets} active={st?.lst === 'bullet'} disabled={dis} onClick={() => editor.toggleList('bullet')} />
       <Btn icon="numbers" title={t.edit.numbers} active={st?.lst === 'number'} disabled={dis} onClick={() => editor.toggleList('number')} />
-      <Btn icon="outdent" title={kb(t.edit.indentLess, 'Shift+Tab')} disabled={dis} onClick={() => editor.indent(-1)} />
+      <Btn icon="outdent" title={kb(t.edit.indentLess, shortcut('shift+tab'))} disabled={dis} onClick={() => editor.indent(-1)} />
       <Btn icon="indent" title={kb(t.edit.indentMore, 'Tab')} disabled={dis} onClick={() => editor.indent(1)} />
       <Sep />
       <Btn icon="sup" title={t.edit.sup} active={st?.va === 'sup'} disabled={dis} onClick={() => editor.format({ va: st?.va === 'sup' ? undefined : 'sup' }, { va: st?.va === 'sup' ? null : 'sup' })} />
       <Btn icon="sub" title={t.edit.sub} active={st?.va === 'sub'} disabled={dis} onClick={() => editor.format({ va: st?.va === 'sub' ? undefined : 'sub' }, { va: st?.va === 'sub' ? null : 'sub' })} />
-      <Btn icon="pagebreak" title={kb(t.docx.pageBreak, `${MOD}Enter`)} disabled={dis || st?.inTable} onClick={() => editor.insertPageBreak()} />
-      <Btn icon="clear" title={kb(t.edit.clearFormat, `${MOD}\\`)} disabled={dis} onClick={() => editor.clearFormat()} />
+      <Btn icon="pagebreak" title={kb(t.docx.pageBreak, shortcut('mod+enter'))} disabled={dis || st?.inTable} onClick={() => editor.insertPageBreak()} />
+      <Btn icon="clear" title={kb(t.edit.clearFormat, shortcut('mod+\\'))} disabled={dis} onClick={() => editor.clearFormat()} />
       <Sep />
       {props.onOutline && <Btn icon="outline" title={t.docx.outline} active={props.outline} onClick={props.onOutline} />}
-      <Btn icon="search" title={kb(t.edit.findReplace, `${MOD}F`)} onClick={props.onFind} />
+      <Btn icon="search" title={kb(t.edit.findReplace, shortcut('mod+f'))} onClick={props.onFind} />
     </EditorBar>
   )
 }

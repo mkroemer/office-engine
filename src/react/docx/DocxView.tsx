@@ -10,7 +10,7 @@ import { Status } from '../common/Status'
 import { ZoomControl, type Zoom } from '../common/ZoomControl'
 import { useViewCommands, useControllerObserved } from '../controller'
 import { applyDocx, docxFormat } from '../edit/format'
-import { ContextMenu, MOD, type MenuItem } from '../common/ContextMenu'
+import { ContextMenu, type MenuItem } from '../common/ContextMenu'
 import { PromptDialog, Toast, type PromptSpec } from '../common/Dialog'
 import { domFromPos, getSel, opInsert, paraRanges, posFromDom, selPoints } from '../edit/input'
 import { download, Icon, pickFiles } from '../edit/Toolbar'
@@ -21,6 +21,7 @@ import { COMMENT_KEYS } from '../comments/CommentsPanel'
 import { DocxToolbar, styleChoices, type ImageActions } from './DocxToolbar'
 import { FindBar, type Match } from './FindBar'
 import { findAll } from './find'
+import { swapHighlight } from './highlight'
 import { HeaderFooterDialog } from './HeaderFooterDialog'
 import { PageSetupDialog } from './PageSetupDialog'
 import { mergeSource } from '../../core/plainmerge'
@@ -34,12 +35,15 @@ import { formatCount, formatNumber, useStrings } from '../strings'
 import { docxFonts, docxPageFonts } from '../../core/fonts'
 import { useDocFonts } from '../common/fonts'
 import { countWords } from './count'
+import { cmd, keyOf, shortcut } from '../common/keys'
 
 const PX = 4 / 3
 const GAP = 16
 const PAD = 24
 // Stay below browser element-height limits, as the spreadsheet view does.
 const MAX_SCROLL_PX = 12_000_000
+/** matches of Find kept to be shown and stepped through */
+const MAX_SHOWN_MATCHES = 5000
 
 const started = new WeakSet<DocumentClient>()
 
@@ -524,8 +528,9 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
 
   useEffect(() => {
     editor.shortcut = (e: KeyboardEvent) => {
-      const mod = e.metaKey || e.ctrlKey
-      if (mod && e.key.toLowerCase() === 's') {
+      const mod = cmd(e)
+      const k = keyOf(e)
+      if (mod && k === 's') {
         void viewer.save()
         return true
       }
@@ -537,7 +542,7 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
         editor.insertPageBreak()
         return true
       }
-      if (mod && e.key.toLowerCase() === 'k') {
+      if (mod && k === 'k') {
         askLink()
         return true
       }
@@ -601,12 +606,10 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
   })
 
   // ---- find ----
-  const matches = useMemo<Match[]>(() => {
-    const q = find.q
-    if (!find.open || !q) return []
+  const collectMatches = (q: string, max: number): Match[] => {
     const out: Match[] = []
     const scan = (p: Paragraph, pa: string, bi: number) => {
-      for (const [a, b] of findAll(runsText(p.runs as RRun[]), q, 5000 - out.length)) out.push({ pa, a, b, bi })
+      for (const [a, b] of findAll(runsText(p.runs as RRun[]), q, max - out.length)) out.push({ pa, a, b, bi })
     }
     st.blocks.forEach((b, bi) => {
       if (editable(b)) scan(b, String(bi), bi)
@@ -614,8 +617,15 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
         b.rows.forEach((r, ri) => r.cells.forEach((c, ci) => c.blocks.forEach((x, pi) => editable(x) && scan(x, `${bi}.${ri}.${ci}.${pi}`, bi))))
     })
     return out
+  }
+  // the matches shown: one more than the limit tells that the list is cut
+  const found = useMemo<Match[]>(
+    () => (find.open && find.q ? collectMatches(find.q, MAX_SHOWN_MATCHES + 1) : []),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [find.q, find.open, version])
+    [find.q, find.open, version],
+  )
+  const moreMatches = found.length > MAX_SHOWN_MATCHES
+  const matches = useMemo(() => (moreMatches ? found.slice(0, MAX_SHOWN_MATCHES) : found), [found, moreMatches])
 
   const gotoMatch = (idx: number) => {
     const m = matches[idx]
@@ -637,28 +647,30 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
   }
 
   // highlight visible matches (CSS Custom Highlight API)
+  const shownRanges = useRef<Record<string, readonly Range[]>>({})
+  const showRanges = (name: string, ranges: readonly Range[]) => {
+    shownRanges.current[name] = swapHighlight(name, shownRanges.current[name] ?? [], ranges)
+  }
+  useEffect(
+    () => () => {
+      for (const name of Object.keys(shownRanges.current)) showRanges(name, [])
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  )
   useIsoLayoutEffect(() => {
-    const H = (globalThis as unknown as { Highlight?: new (...r: Range[]) => unknown }).Highlight
-    const reg = (CSS as unknown as { highlights?: Map<string, unknown> }).highlights
-    if (!H || !reg) return
     const root = pagesRef.current
-    if (!root || !matches.length) {
-      reg.delete('de-find')
-      reg.delete('de-find-cur')
-      return
-    }
     const all: Range[] = []
-    let curR: Range[] | undefined
-    matches.forEach((m, i) => {
+    let curR: Range[] = []
+    if (root) matches.forEach((m, i) => {
       if (m.bi < (pages[first]?.start ?? 0) || m.bi >= (pages[last]?.end ?? 0)) return
       // a match over the end of a page: one range on each page
       const rs = paraRanges(root, m.pa, m.a, m.b)
       if (i === find.idx) curR = rs
       else all.push(...rs)
     })
-    reg.set('de-find', new H(...all))
-    if (curR?.length) reg.set('de-find-cur', new H(...curR))
-    else reg.delete('de-find-cur')
+    showRanges('de-find', all)
+    showRanges('de-find-cur', curR)
   })
 
   const replaceMatch = (m: Match, text: string) => opInsert(editor, { a: { pa: m.pa, o: m.a }, f: { pa: m.pa, o: m.b } }, text)
@@ -770,11 +782,11 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
       const text = await navigator.clipboard.readText()
       if (text) opInsert(editor, sel, text)
     } catch {
-      setToast(str.edit.clipboardBlocked(`${MOD}V`))
+      setToast(str.edit.clipboardBlocked(shortcut('mod+v')))
     }
   }
   const copyCut = (cmd: 'copy' | 'cut') => {
-    if (!document.execCommand(cmd)) setToast(str.edit.useKeys(`${MOD}${cmd === 'copy' ? 'C' : 'X'}`))
+    if (!document.execCommand(cmd)) setToast(str.edit.useKeys(shortcut(cmd === 'copy' ? 'mod+c' : 'mod+x')))
   }
   const pickImage = () => void pickFiles().then((f) => void (f.length && editor.insertImages(f)))
   const imgEl = () => (img && pagesRef.current ? (findObj(pagesRef.current, img.pa, img.o) as HTMLImageElement | null) : null)
@@ -871,10 +883,10 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
       )
     }
     items.push(
-      { label: str.edit.cut, icon: 'cut', hint: `${MOD}X`, disabled: !ranged, run: () => copyCut('cut'), sep: items.length > 0 },
-      { label: str.edit.copy, icon: 'copy', hint: `${MOD}C`, disabled: !ranged, run: () => copyCut('copy') },
-      { label: str.edit.paste, icon: 'paste', hint: `${MOD}V`, run: () => void paste(false) },
-      { label: str.edit.pastePlain, icon: 'pastePlain', hint: `${MOD}⇧V`, run: () => void paste(true) },
+      { label: str.edit.cut, icon: 'cut', hint: shortcut('mod+x'), disabled: !ranged, run: () => copyCut('cut'), sep: items.length > 0 },
+      { label: str.edit.copy, icon: 'copy', hint: shortcut('mod+c'), disabled: !ranged, run: () => copyCut('copy') },
+      { label: str.edit.paste, icon: 'paste', hint: shortcut('mod+v'), run: () => void paste(false) },
+      { label: str.edit.pastePlain, icon: 'pastePlain', hint: shortcut('mod+shift+v'), run: () => void paste(true) },
       { label: str.common.delete, icon: 'trash', disabled: !ranged || !!s?.img, run: () => editor.deleteSelection() },
     )
     if (s?.link) {
@@ -882,10 +894,10 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
       const href = safeHref(s.link)
       items.push(
         { label: str.edit.openLink, icon: 'external', sep: true, disabled: !href, run: () => href && window.open(href, '_blank', 'noopener,noreferrer') },
-        { label: str.edit.editLinkMenu, icon: 'link', hint: `${MOD}K`, run: askLink },
+        { label: str.edit.editLinkMenu, icon: 'link', hint: shortcut('mod+k'), run: askLink },
         { label: str.edit.removeLink, icon: 'unlink', run: () => void editor.setLink(null) },
       )
-    } else items.push({ label: str.edit.insertLinkMenu, icon: 'link', hint: `${MOD}K`, sep: true, run: askLink, disabled: !s })
+    } else items.push({ label: str.edit.insertLinkMenu, icon: 'link', hint: shortcut('mod+k'), sep: true, run: askLink, disabled: !s })
     if (s?.inTable) {
       const op = (k: Parameters<DocxEditor['tableOp']>[0]) => () => editor.tableOp(k)
       items.push(
@@ -904,7 +916,7 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
       items.push(
         { label: str.edit.imageMenu, icon: 'image', sep: true, run: pickImage, disabled: !s },
         { label: str.table.insert, icon: 'table', run: () => editor.insertTable(3, 3), disabled: !s },
-        { label: str.docx.pageBreak, icon: 'pagebreak', hint: `${MOD}↵`, run: () => editor.insertPageBreak(), disabled: !s },
+        { label: str.docx.pageBreak, icon: 'pagebreak', hint: shortcut('mod+↵'), run: () => editor.insertPageBreak(), disabled: !s },
       )
     }
     // the style takes the look of the selection; every paragraph of that style follows
@@ -921,8 +933,8 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
         disabled: !s || !!s.img,
         items: styleChoices(meta?.styles ?? [], str).map((o) => ({ label: o.label, hint: o.value === s?.style ? str.docx.currentStyle : undefined, sep: o.sep, run: match(o.label, o.value) })),
       },
-      { label: str.edit.clearFormat, icon: 'clear', hint: `${MOD}\\`, run: () => editor.clearFormat(), disabled: !s },
-      { label: str.edit.selectAll, icon: 'selectAll', hint: `${MOD}A`, run: () => editor.selectAll() },
+      { label: str.edit.clearFormat, icon: 'clear', hint: shortcut('mod+\\'), run: () => editor.clearFormat(), disabled: !s },
+      { label: str.edit.selectAll, icon: 'selectAll', hint: shortcut('mod+a'), run: () => editor.selectAll() },
     )
     return items
   }
@@ -979,24 +991,20 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
   const cmMarks = cm ? cm.threads().filter((t) => !t.root.done || t.root.id === cmState.active).map((t) => t.root.id) : []
   // the text a thread being written covers stays highlighted while the box has the focus
   useIsoLayoutEffect(() => {
-    const H = (globalThis as unknown as { Highlight?: new (...r: Range[]) => unknown }).Highlight
-    const reg = (CSS as unknown as { highlights?: Map<string, unknown> }).highlights
-    if (!H || !reg) return
     const range = cmState.draft?.range as CommentRange | undefined
     const root = pagesRef.current
     const a = range && editor.posOf(range.a)
     const f = range && editor.posOf(range.f)
     const da = root && a && domFromPos(root, a)
     const df = root && f && domFromPos(root, f)
-    if (!da || !df) return void reg.delete('de-cm-draft')
+    if (!da || !df) return showRanges('de-cm-draft', [])
     // within one paragraph, a range on each page it is on
-    if (a!.pa === f!.pa) return void reg.set('de-cm-draft', new H(...paraRanges(root!, a!.pa, Math.min(a!.o, f!.o), Math.max(a!.o, f!.o))))
+    if (a!.pa === f!.pa) return showRanges('de-cm-draft', paraRanges(root!, a!.pa, Math.min(a!.o, f!.o), Math.max(a!.o, f!.o)))
     const r = document.createRange()
     r.setStart(da[0], da[1])
     r.setEnd(df[0], df[1])
-    reg.set('de-cm-draft', new H(r))
+    showRanges('de-cm-draft', [r])
   })
-  useEffect(() => () => void (CSS as unknown as { highlights?: Map<string, unknown> }).highlights?.delete('de-cm-draft'), [])
 
   // ---- outline ----
   const titleId = meta?.styles?.find((x) => x.canon === 'title')?.id
@@ -1242,6 +1250,7 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
           query={find.q}
           index={find.idx}
           count={matches.length}
+          more={moreMatches}
           editable={isEditing}
           onQuery={(q) => {
             dropJump()
@@ -1251,7 +1260,8 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
           onClose={() => setFind({ open: false, q: find.q, idx: 0 })}
           onReplace={(text, all) => {
             if (!matches.length) return
-            if (all) [...matches].reverse().forEach((m) => replaceMatch(m, text))
+            // (all: over the whole document, not only the matches shown)
+            if (all) collectMatches(find.q, Infinity).reverse().forEach((m) => replaceMatch(m, text))
             else replaceMatch(matches[Math.min(find.idx, matches.length - 1)], text)
           }}
         />

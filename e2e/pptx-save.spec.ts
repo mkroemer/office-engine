@@ -101,9 +101,9 @@ test('save awaits an in-flight commit and newer active edits; repeated shortcuts
   await v.page.keyboard.press('Escape')
   await v.page.waitForFunction(() => !!window.__pptxSave.release)
   // Dispatch in the same turn to exercise the guard before React can render Saving….
-  await v.page.evaluate(() => {
-    for (let i = 0; i < 2; i++) document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true, cancelable: true }))
-  })
+  await v.page.evaluate((mod) => {
+    for (let i = 0; i < 2; i++) document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 's', [mod]: true, bubbles: true, cancelable: true }))
+  }, process.platform === 'darwin' ? 'metaKey' : 'ctrlKey')
   expect(await v.events('save')).toHaveLength(0)
   expect(await v.page.evaluate(() => window.__pptxSave.calls)).toEqual(['pptx.setText'])
   await editTitle(v)
@@ -174,7 +174,7 @@ test('edits during host save and host write failures remain dirty until the next
   await v.page.keyboard.press('ControlOrMeta+s')
   expect(await v.events('save')).toHaveLength(1)
   await v.page.evaluate(() => window.__pptxSave.release!())
-  await v.page.waitForFunction(() => !document.querySelector('button[title="Save a copy (Ctrl+S)"]:disabled'))
+  await v.page.waitForFunction(() => !document.querySelector('button[title^="Save a copy"]:disabled'))
   expect((await savedRuns(first.b64)).some((r) => r.text === 'First saved version')).toBe(true)
   expect(await v.page.locator('.de-save-dirty').count()).toBe(1)
   expect((await v.events('dirty')).at(-1)?.dirty).toBe(true)

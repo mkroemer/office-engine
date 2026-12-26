@@ -1,6 +1,7 @@
-import { Fragment, useEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useState } from 'react'
 import type { DocumentClient } from '../../core/worker/client'
 import { useStrings, type Strings } from '../strings'
+import { DefaultDialog } from '../ui'
 
 const CORE = ['title', 'subject', 'creator', 'keywords', 'description', 'lastModifiedBy', 'created', 'modified'] as const
 
@@ -21,9 +22,7 @@ async function coreProps(client: DocumentClient, t: Strings): Promise<[string, s
 export function DetailsDialog(props: { client: DocumentClient; file: [string, string][]; stats: [string, string][]; onClose: () => void }) {
   const t = useStrings()
   const [core, setCore] = useState<[string, string][]>([])
-  const closeRef = useRef<HTMLButtonElement>(null)
   useEffect(() => {
-    closeRef.current?.focus()
     let live = true
     coreProps(props.client, t).then(
       (c) => live && setCore(c),
@@ -35,37 +34,20 @@ export function DetailsDialog(props: { client: DocumentClient; file: [string, st
   }, [props.client, t])
   const groups = [props.file, core, props.stats].filter((g) => g.length)
   return (
-    <div
-      className="de-dialog-back"
-      onMouseDown={(e) => e.target === e.currentTarget && props.onClose()}
-      onKeyDown={(e) => {
-        if (e.key === 'Escape') {
-          e.stopPropagation()
-          props.onClose()
-        }
-      }}
-    >
-      <div className="de-dialog" role="dialog" aria-label={t.details.title}>
-        <div className="de-dialog-title">{t.details.title}</div>
-        <dl className="de-details">
-          {groups.map((g, k) => (
-            <Fragment key={k}>
-              {k > 0 && <div className="de-details-sep" />}
-              {g.map(([label, value]) => (
-                <Fragment key={label}>
-                  <dt>{label}</dt>
-                  <dd>{value}</dd>
-                </Fragment>
-              ))}
-            </Fragment>
-          ))}
-        </dl>
-        <div className="de-dialog-btns">
-          <button ref={closeRef} type="button" className="de-btn de-btn-primary" onClick={props.onClose}>
-            {t.common.close}
-          </button>
-        </div>
-      </div>
-    </div>
+    <DefaultDialog title={t.details.title} onClose={props.onClose} actions={[{ label: t.common.close, primary: true, onClick: props.onClose }]}>
+      <dl className="de-details">
+        {groups.map((g, k) => (
+          <Fragment key={k}>
+            {k > 0 && <div className="de-details-sep" />}
+            {g.map(([label, value]) => (
+              <Fragment key={label}>
+                <dt>{label}</dt>
+                <dd>{value}</dd>
+              </Fragment>
+            ))}
+          </Fragment>
+        ))}
+      </dl>
+    </DefaultDialog>
   )
 }

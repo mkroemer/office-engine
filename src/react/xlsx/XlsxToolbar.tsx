@@ -2,10 +2,10 @@ import { useRef, useState } from 'react'
 import { cellFormat } from '../edit/format'
 import { isDateFormat } from '../../core/xlsx/numfmt'
 import type { BorderKind, FmtPatch } from '../../core/xlsx/types'
-import { MOD } from '../common/ContextMenu'
 import { EditorBar } from '../common/Slots'
 import { Btn, ColorBtn, Dropdown, fontOptions, Icon, Menu, Pop, PromptBox, Select, Sep, SizeBox, useDismiss, type DropOption, type IconName } from '../edit/Toolbar'
 import { useStrings, type Strings } from '../strings'
+import { shortcut } from '../common/keys'
 
 type FormatName = keyof Strings['xlsx']['formats']
 /** number formats offered; the hints show them on a sample value */
@@ -174,8 +174,8 @@ export function XlsxToolbar(props: {
   const borderTitle = (k: BorderKind) => (k === 'none' ? t.xlsx.clearBorders : t.format.borders[k])
   return (
     <EditorBar>
-      <Btn icon="undo" title={kb(t.edit.undo, `${MOD}Z`)} disabled={!props.canUndo} onClick={props.onUndo} />
-      <Btn icon="redo" title={kb(t.edit.redo, `${MOD}Y`)} disabled={!props.canRedo} onClick={props.onRedo} />
+      <Btn icon="undo" title={kb(t.edit.undo, shortcut('mod+z'))} disabled={!props.canUndo} onClick={props.onUndo} />
+      <Btn icon="redo" title={kb(t.edit.redo, shortcut('mod+y'))} disabled={!props.canRedo} onClick={props.onRedo} />
       <Btn icon="paint" title={t.xlsx.paint} active={props.painter} onClick={props.onPaint} />
       <Sep />
       <Btn icon="currency" title={t.xlsx.currency} onClick={() => f({ numFmt: '"$"#,##0.00' })} />
@@ -188,10 +188,10 @@ export function XlsxToolbar(props: {
       <Sep />
       <SizeBox value={sz} sizes={SIZES} onChange={(v) => f({ sz: v })} />
       <Sep />
-      <Btn icon="bold" title={kb(t.edit.bold, `${MOD}B`)} active={look.bold} onClick={() => props.onToggle('b')} />
-      <Btn icon="italic" title={kb(t.edit.italic, `${MOD}I`)} active={look.italic} onClick={() => props.onToggle('i')} />
-      <Btn icon="underline" title={kb(t.edit.underline, `${MOD}U`)} active={look.underline} onClick={() => props.onToggle('u')} />
-      <Btn icon="strike" title={kb(t.edit.strike, `${MOD}⇧X`)} active={look.strike} onClick={() => props.onToggle('strike')} />
+      <Btn icon="bold" title={kb(t.edit.bold, shortcut('mod+b'))} active={look.bold} onClick={() => props.onToggle('b')} />
+      <Btn icon="italic" title={kb(t.edit.italic, shortcut('mod+i'))} active={look.italic} onClick={() => props.onToggle('i')} />
+      <Btn icon="underline" title={kb(t.edit.underline, shortcut('mod+u'))} active={look.underline} onClick={() => props.onToggle('u')} />
+      <Btn icon="strike" title={kb(t.edit.strike, shortcut('mod+shift+x'))} active={look.strike} onClick={() => props.onToggle('strike')} />
       <ColorBtn icon="color" title={t.edit.textColor} value={look.color} onPick={(c) => f({ color: c })} noneLabel={t.edit.automatic} />
       <Sep />
       <ColorBtn icon="fill" title={t.xlsx.fillColor} value={look.highlight} onPick={(c) => f({ fill: c })} noneLabel={t.format.noFill} />
@@ -286,7 +286,7 @@ export function XlsxToolbar(props: {
         ]}
         onChange={(v) => props.onSort(v === 'desc')}
       />
-      {props.onFilter && <Btn icon="filter" title={kb(t.xlsx.filter, `${MOD}Shift+L`)} active={props.filtered} onClick={props.onFilter} />}
+      {props.onFilter && <Btn icon="filter" title={kb(t.xlsx.filter, shortcut('mod+shift+l'))} active={props.filtered} onClick={props.onFilter} />}
       <Menu
         title={t.xlsx.viewMenuTitle}
         label={t.xlsx.viewMenu}
@@ -301,8 +301,8 @@ export function XlsxToolbar(props: {
         onPick={(v) => (v === 'grid' ? props.onGridlines() : props.onFreeze(v as 'row'))}
       />
       <Sep />
-      <Btn icon="clear" title={kb(t.edit.clearFormat, `${MOD}\\`)} onClick={() => f({ clear: true })} />
-      <Btn icon="search" title={kb(t.edit.findReplace, `${MOD}F`)} onClick={props.onFind} />
+      <Btn icon="clear" title={kb(t.edit.clearFormat, shortcut('mod+\\'))} onClick={() => f({ clear: true })} />
+      <Btn icon="search" title={kb(t.edit.findReplace, shortcut('mod+f'))} onClick={props.onFind} />
       {props.onValidation && <Btn icon="validation" title={t.xlsx.validation} onClick={props.onValidation} />}
     </EditorBar>
   )

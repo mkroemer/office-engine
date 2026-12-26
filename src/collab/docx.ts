@@ -249,9 +249,12 @@ export function diffRuns(a: Inline[], b: Inline[]): { at: number; del: number; i
   const y = units(b)
   let pre = 0
   while (pre < x.length && pre < y.length && x[pre] === y[pre]) pre++
+  if (pre === x.length && pre === y.length) return null
+  // (a surrogate pair is replaced whole, as in `textDiff`: a half sent alone takes its own look when applied)
+  if (/[\uD800-\uDBFF]$/.test(x[pre - 1] ?? '')) pre--
   let suf = 0
   while (suf < x.length - pre && suf < y.length - pre && x[x.length - 1 - suf] === y[y.length - 1 - suf]) suf++
-  if (pre === x.length && pre === y.length) return null
+  if (/[\uDC00-\uDFFF]$/.test(x[x.length - suf] ?? '')) suf--
   const [, rest] = splitRuns(b as RRun[], pre)
   const [mid] = splitRuns(rest, y.length - pre - suf)
   return { at: pre, del: x.length - pre - suf, ins: mid as Inline[] }

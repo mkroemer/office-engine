@@ -552,6 +552,7 @@ export const en = {
     printOnlyFirst: (n: number, locale: string | undefined = undefined) => `Only the first ${n.toLocaleString(locale)} rows are included`,
     sheetLoading: 'The sheet is still loading — try again in a moment',
     cellGone: 'The cell you were typing in was deleted by someone else',
+    sheetGone: (text: string) => `The sheet you were typing in was deleted by someone else. Not entered: ${text}`,
     drawings: {
       chart: 'Chart',
       picture: 'Picture',
@@ -651,7 +652,7 @@ export const en = {
     imageOf: (ext: string) => `${ext} image`,
     media: 'media',
     present: 'Present',
-    presentTitle: 'Present (F5)',
+    presentTitle: 'Present (⇧F5)',
     fromCurrent: 'From current slide',
     fromStart: 'From beginning',
     commentHint: 'Select a shape, or right-click the slide where the comment goes.',

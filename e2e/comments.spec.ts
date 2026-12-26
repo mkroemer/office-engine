@@ -155,6 +155,40 @@ describe('docx comments', () => {
 
 const MODK = process.platform === 'darwin' ? 'Meta' : 'Control'
 
+// a host that saves on onDirtyChange, or asks before closing, is told of a comment as of an edit
+describe('a comment makes the file unsaved', () => {
+  const start: Record<string, (v: Viewer) => Promise<void>> = {
+    'sample.xlsx': (v) => v.clickCell('B3'),
+    'sample.pptx': (v) => v.page.locator('[data-top]').first().click(),
+  }
+  for (const [file, select] of Object.entries(start)) {
+    test(file, async () => {
+      const v = await viewer({ src: `samples/${file}`, editable: true, onSave: true, me: 'Ann' })
+      await v.page.locator('.de-ebar').waitFor()
+      const dirty = async () => (await v.events('dirty')).at(-1)?.dirty ?? false
+      const isDirty = async () => {
+        for (let i = 0; i < 50 && !(await dirty()); i++) await v.page.waitForTimeout(100)
+        expect(await dirty()).toBe(true)
+        expect(await v.barButton('Save').getAttribute('class')).toContain('de-save-dirty')
+        await v.save()
+        expect(await dirty()).toBe(false)
+      }
+      await select(v)
+      await v.page.keyboard.press(`${MODK}+Alt+KeyM`)
+      await panel(v).waitFor()
+      expect(await dirty()).toBe(false)
+      await write(v, 'Check this')
+      await isDirty()
+      await cards(v).first().locator('textarea').click()
+      await write(v, 'Agreed')
+      await isDirty()
+      await v.page.locator('.de-cm-panel button[aria-label="Resolve thread"]').first().click()
+      await isDirty()
+      expect(v.errors).toEqual([])
+    })
+  }
+})
+
 describe('xlsx comments', () => {
   test('comment on a cell, mark, answer from the cell, rows inserted above move it, save', async () => {
     const v = await viewer({ src: 'samples/sample.xlsx', editable: true, onSave: true, me: 'Ann', people: true })

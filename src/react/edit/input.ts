@@ -7,6 +7,7 @@ import {
   collapsed, deleteRange, insertText, marksAt, nextBoundary, normalize, plen, prevBoundary, runAt, runsText, shiftPa, splitRuns, withMarks,
   type Pos, type RRun, type Sel,
 } from './rich'
+import { cmd, isApple, keyOf } from '../common/keys'
 
 export interface RichPara {
   runs: RRun[]
@@ -891,13 +892,12 @@ export class RichInput {
 
   private keyDown(e: KeyboardEvent) {
     if (e.isComposing || this.composing) return
-    const mod = e.metaKey || e.ctrlKey
-    const k = e.key.toLowerCase()
+    const k = keyOf(e)
     if (this.host.shortcut?.(e)) {
       e.preventDefault()
       return
     }
-    if (mod && !e.altKey) {
+    if (cmd(e) && !e.altKey) {
       if (k === 'z') {
         e.preventDefault()
         if (e.shiftKey) this.host.redo()
@@ -919,6 +919,11 @@ export class RichInput {
         return
       }
     }
+    // Apple's text keys (Ctrl+A, E: the start and end of the line; F, B, N, P: as the arrows) are left to the browser,
+    // which moves the caret: what is typed next goes where it shows it, not where an edit not drawn yet left it
+    if (isApple() && e.ctrlKey && !e.metaKey && !e.altKey && 'aefbnp'.includes(k)) this.expected = null
+    // a modified arrow or Tab is not the plain key
+    const mod = e.metaKey || e.ctrlKey
     // (where the caret is going to be, not where the view still shows it: the letter typed before may not be drawn yet)
     const due = this.expected
     const at = NAV.has(e.key) ? this.live() : null

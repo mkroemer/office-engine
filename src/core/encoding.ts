@@ -41,3 +41,58 @@ export function knownEncoding(label: string): string | null {
 
 /** Windows-1258 puts a letter and its tone mark apart (a + U+0301): the text is composed */
 export const composes = (encoding: string) => encoding === 'windows-1258'
+
+/** warning shown when a mostly UTF-8 file has invalid bytes decoded as U+FFFD */
+export const UTF8_REPLACEMENT_WARNING = 'Some characters could not be read as UTF-8 and were replaced with \uFFFD.'
+
+/** counts valid multi-byte UTF-8 sequences and invalid non-ASCII bytes in `b` */
+export function utf8Stats(b: Uint8Array): { valid: number; bad: number } {
+  let valid = 0
+  let bad = 0
+  const n = b.length
+  for (let i = 0; i < n; ) {
+    const c = b[i]
+    if (c < 0x80) {
+      i++
+      continue
+    }
+    if (c >= 0xc2 && c <= 0xdf) {
+      if (i + 1 < n && (b[i + 1] & 0xc0) === 0x80) {
+        valid++
+        i += 2
+        continue
+      }
+    } else if (c >= 0xe0 && c <= 0xef) {
+      if (i + 2 < n && (b[i + 2] & 0xc0) === 0x80) {
+        const c1 = b[i + 1]
+        if (c === 0xe0 ? c1 >= 0xa0 && c1 <= 0xbf : c === 0xed ? c1 >= 0x80 && c1 <= 0x9f : (c1 & 0xc0) === 0x80) {
+          valid++
+          i += 3
+          continue
+        }
+      }
+    } else if (c >= 0xf0 && c <= 0xf4) {
+      if (i + 3 < n && (b[i + 2] & 0xc0) === 0x80 && (b[i + 3] & 0xc0) === 0x80) {
+        const c1 = b[i + 1]
+        if (c === 0xf0 ? c1 >= 0x90 && c1 <= 0xbf : c === 0xf4 ? c1 >= 0x80 && c1 <= 0x8f : (c1 & 0xc0) === 0x80) {
+          valid++
+          i += 4
+          continue
+        }
+      }
+    }
+    bad++
+    i++
+  }
+  return { valid, bad }
+}
+
+/**
+ * Whether bytes that failed strict UTF-8 decoding are still UTF-8 with a few invalid bytes (rather than a single-byte
+ * Windows code page): more valid multi-byte UTF-8 sequences than bad bytes.
+ */
+export function isMostlyUtf8(b: Uint8Array): boolean {
+  const { valid, bad } = utf8Stats(b)
+  return valid > 0 && valid > bad
+}
+

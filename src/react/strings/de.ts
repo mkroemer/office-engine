@@ -534,6 +534,7 @@ export const de: Strings = {
     printOnlyFirst: (n: number, locale: string | undefined = undefined) => `Nur die ersten ${n.toLocaleString(locale)} Zeilen sind enthalten`,
     sheetLoading: 'Das Blatt wird noch geladen. Bitte gleich nochmals versuchen.',
     cellGone: 'Die Zelle, in der Sie geschrieben haben, wurde von jemand anderem gelöscht',
+    sheetGone: (text: string) => `Das Blatt, in das Sie geschrieben haben, wurde von jemand anderem gelöscht. Nicht eingegeben: ${text}`,
     drawings: {
       chart: 'Diagramm',
       picture: 'Bild',
@@ -629,7 +630,7 @@ export const de: Strings = {
     imageOf: (ext: string) => `${ext}-Bild`,
     media: 'Medien',
     present: 'Bildschirmpräsentation',
-    presentTitle: 'Bildschirmpräsentation (F5)',
+    presentTitle: 'Bildschirmpräsentation (⇧F5)',
     fromCurrent: 'Ab aktueller Folie',
     fromStart: 'Von Beginn an',
     commentHint: 'Eine Form auswählen oder mit der rechten Maustaste auf die Stelle der Folie klicken, an die der Kommentar gehört.',

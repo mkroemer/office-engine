@@ -11,7 +11,7 @@ import { decodeEntities, htmlToParas } from './html'
 import { BlobSource, type ByteSource } from './source'
 import { isSvg, svgImage } from './svgfile'
 import { dict } from './dict'
-import { composes, isWindows1258, knownEncoding } from './encoding'
+import { composes, isMostlyUtf8, isWindows1258, knownEncoding, UTF8_REPLACEMENT_WARNING } from './encoding'
 import { describeBinary, unreadText } from './filetype'
 import { CODE_EXT, CODE_MIME } from './syntax'
 
@@ -153,7 +153,7 @@ function isText(b: Uint8Array): boolean {
  * declared charset, then UTF-8, then Windows-1258 (Excel's CSV on Vietnamese Windows) when the bytes read as
  * Vietnamese in it, then Windows-1252 (Excel's CSV on other Windows).
  */
-export function decodeText(b: Uint8Array, type?: string, encoding?: string): string {
+export function decodeText(b: Uint8Array, type?: string, encoding?: string, onWarning?: (text: string) => void): string {
   if (encoding) {
     const label = knownEncoding(encoding)
     if (!label) throw new Error(`Unknown text encoding “${encoding}”`)
@@ -181,6 +181,10 @@ export function decodeText(b: Uint8Array, type?: string, encoding?: string): str
   try {
     return new TextDecoder('utf-8', { fatal: true }).decode(b)
   } catch {
+    if (isMostlyUtf8(b)) {
+      onWarning?.(UTF8_REPLACEMENT_WARNING)
+      return new TextDecoder('utf-8').decode(b)
+    }
     return isWindows1258(b) ? new TextDecoder('windows-1258').decode(b).normalize('NFC') : new TextDecoder('windows-1252').decode(b)
   }
 }
