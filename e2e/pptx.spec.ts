@@ -234,6 +234,26 @@ describe('pptx editing', () => {
       expect(await startsAt(v, 'F5')).toBe('1/5')
       expect(await taken(v)).toEqual([true])
     })
+
+    test('Ctrl+F5 is left to the browser, and F5 in a dialog starts no show over it', async () => {
+      const v = await atSlide3()
+      // (sent as an event: the real Ctrl+F5 would reload the page of the test)
+      const left = await v.page.evaluate(() => {
+        const e = new KeyboardEvent('keydown', { key: 'F5', ctrlKey: true, bubbles: true, cancelable: true })
+        document.querySelector('.de-scroll')!.dispatchEvent(e)
+        return !e.defaultPrevented
+      })
+      expect(left).toBe(true)
+      expect(await v.page.locator('.de-present').count()).toBe(0)
+      await v.menu('Document details')
+      await v.page.getByRole('dialog').waitFor()
+      await v.page.keyboard.press('F5')
+      await v.page.waitForTimeout(300)
+      expect(await v.page.locator('.de-present').count()).toBe(0)
+      expect(await v.page.getByRole('dialog').count()).toBe(1)
+      // (Ctrl+F5 left alone, F5 in the dialog taken from the browser: no reload over unsaved work)
+      expect(await taken(v)).toEqual([false, true])
+    })
   })
 })
 

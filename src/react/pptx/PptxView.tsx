@@ -829,9 +829,11 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
   // button, a text being typed): in capture, so that the browser never reloads the page on it
   const onF5 = useRef<(e: KeyboardEvent) => void>(undefined)
   onF5.current = (e) => {
-    if (e.key !== 'F5') return
+    // (with Ctrl, Cmd or Alt the key is the browser's: Ctrl+F5 reloads the page)
+    if (e.key !== 'F5' || e.ctrlKey || e.metaKey || e.altKey) return
     e.preventDefault()
-    if (presenting !== null) return
+    // (a dialog of the viewer keeps the keyboard: no show starts over it)
+    if (presenting !== null || (e.target as Element | null)?.closest?.('[role=dialog], [role=alertdialog]')) return
     const from = e.shiftKey ? current : 0
     // the text being typed is written first: the show has it
     stopEditing()
