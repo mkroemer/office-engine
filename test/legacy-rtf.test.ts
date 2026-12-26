@@ -128,6 +128,13 @@ describe('code pages', () => {
     expect(textOf(paras[0])).toBe('Привет')
   })
 
+  test('double-byte characters whose second byte is an escaped backslash or brace', async () => {
+    const { paras } = await open(
+      doc(String.raw`\pard\f3 \'83\\\'83t\'83g \'95\\ \'83\{\'83\}\par \'82\'a0\\ a\\b \{c\}\par\f0 \'e9\\ \{d\}\par`),
+    )
+    expect(texts(paras)).toEqual(['ソフト 表 ボマ', 'あ\\ a\\b {c}', 'é\\ {d}'])
+  })
+
   test('font charsets: double-byte Shift-JIS, symbol fonts', async () => {
     const { paras } = await open(doc(String.raw`\pard\f3 \'82\'a0\'82\'a2\f0  abc \f2\'b7\par`))
     // the Symbol bullet (byte B7) is kept, as the bullet it is
