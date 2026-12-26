@@ -515,8 +515,8 @@ describe('collab docx: an undo that takes nothing of the other person along, or 
         // (typing, an Enter, the join; and a step of one's own between theirs)
         [SPLIT, [...gone(1), [1, typed(1, 0, 'Q')], [1, split(1, 1)], [1, join(2)], [0, undo]], ['ab', '^Qcdef', 'gh']],
         [SPLIT, [[0, cut(1, 2, 3)], [1, put(1, 0, 'M', 'N')], [0, typed(0, 1, 'T')], [1, join(2)], [0, undo], [0, undo]], ['ab', '^MNcdef', 'gh']],
-        // (joined and split again elsewhere: the text is in another paragraph now, and the step left out)
-        [body('ab', 'cd', 'gh'), [[0, cut(0, 1, 2)], [0, typed(0, 0, 'T')], [0, undo], [1, join(1)], [1, split(0, 2)], [0, undo]], ['ac', 'd', 'gh']],
+        // (joined and split again elsewhere: the text goes where it was, before that of the other)
+        [body('ab', 'cd', 'gh'), [[0, cut(0, 1, 2)], [0, typed(0, 0, 'T')], [0, undo], [1, join(1)], [1, split(0, 2)], [0, undo]], ['abc', 'd', 'gh']],
       ] as [string, [number, Step][], string[]][]
     }
     for (const cell of [false, true])
@@ -702,6 +702,14 @@ describe('collab docx: an undo that takes nothing of the other person along, or 
       ['abc|de|f', '-3,6 <3', '^3 -4,9', [0], 'abc|', 'abc|', 'abc|'],
       // (the place at the end of a part they joined to the next is not known after a step of one's own that is still there)
       ['ab|cd^ef|gh', '-4,5 -5,8', '-5,8', [0, 1], 'ab|cgh', 'ab|cgh', 'ab|cgh'],
+      // (what they did is known without the later step too: it was in the middle of what the earlier one gives back)
+      ['ab||cd', '-1,3 ^1', '^2', [0, 1], 'a|||cd', 'a||cd', 'ab|||cd'],
+      ['ab||cd', '=1,3T +1U', '^2', [0, 1], 'aUT||cd', 'aT||cd', 'ab|||cd'],
+      ['abc|de|f', '-3,8', '+4Q +4R', [1], 'abcRQ', 'abc|RQde|f'],
+      ['abc|de|f', '=2,4T', '^3 +5R', [0], 'abT|Rde|f', 'abc||Rde|f'],
+      // (… where the later step gave what is around it another look)
+      ['ab||cd', '-2,6 *0,2', '^4', [0], 'ab|', 'ab|', 'ab|||cd'],
+      ['abcd|efg', '=1,5T *2,3', '^4', [0], 'aT|efg', 'aT|efg', 'abcd||efg'],
     ] as [string, string, string, number[], ...string[]][])
       for (const first of firsts)
         // (someone else looks on; or A was away meanwhile, and once more before the undo)
@@ -737,6 +745,63 @@ describe('collab docx: an undo that takes nothing of the other person along, or 
             }
           })
   }, 30_000)
+
+  test('a step after one that was left out, or undone, is judged by what the others did without that one, in the body and in a cell', async () => {
+    type To = (a: number, o: number, b?: number, p?: number) => Sel
+    for (const [doc, a, b, ...want] of [
+      // (their X was gone already when the first of the two undos was left out: no redo brings it back)
+      [['ab', 'cd'], [(c, to) => opInsert(c.ed, to(0, 2), 'X'), (c, to) => opDelete(c.ed, to(0, 2, 1, 2))], (c, to) => opDelete(c.ed, to(1, 1, 1, 2)), 'ab', 'ab', 'ab', 'ab', 'ab'],
+      [['ab', 'cb'], [(c, to) => opDelete(c.ed, to(0, 1, 0, 2)), (c, to) => opInsert(c.ed, to(0, 1), 'X')], (c, to) => opDelete(c.ed, to(0, 2, 1, 1)), 'aXb', 'ab', 'abb', 'ab', 'aXb'],
+    ] as [string[], ((c: Copy, to: To) => void)[], (c: Copy, to: To) => void, ...string[]][])
+      for (const cell of [false, true])
+        for (const first of orders)
+          await room(cell ? table([['#']]).replace(para('#'), body(...doc)) + para('End') : body(...doc), 2, async (cs) => {
+            const to: To = (a, o, b = a, p = o) => (cell ? { a: { pa: `0.0.0.${a}`, o }, f: { pa: `0.0.0.${b}`, o: p } } : at(a, o, b, p))
+            const text = (st: DocState) => said(cell ? (st.blocks[0] as Table).rows[0].cells[0].blocks : st.blocks).join('|')
+            const did = (c: Copy) => {
+              for (const step of a) {
+                step(c, to)
+                for (const x of c.ed['history']) x.t = 0
+              }
+            }
+            await race(cs, first, [did, (c) => b(c, to)])
+            const got = [cs.map((c) => text(c.st))]
+            for (const k of ['undo', 'undo', 'redo', 'redo'] as const) {
+              cs[0].ed[k]()
+              await settle(cs)
+              got.push(cs.map((c) => text(c.st)))
+              for (const c of cs) {
+                const again = await load(await c.client.call('save'))
+                expect(text(again.st)).toBe(text(c.st))
+                again.client.destroy()
+              }
+            }
+            expect(got).toEqual(want.map((t) => [t, t]))
+          })
+  }, 30_000)
+
+  test('text the other pasted with another look since is in no step\'s way', async () => {
+    const bold = (p: number, o: number, t: string): Step => (c) => opInsertRuns(c.ed, at(p, o), [[{ ...line(t)[0], s: { b: true }, d: { b: true } } as RRun]])
+    for (const [a, b, was, want] of [
+      [del(0, 1, 1, 0), bold(0, 0, 'X'), ['Xacd'], ['Xab', 'cd']],
+      [del(0, 1, 1, 1), bold(0, 2, 'X'), ['adX'], ['ab', 'cdX']],
+    ] as [Step, Step, string[], string[]][])
+      await room(body('ab', 'cd'), 2, async (cs, hub, src) => {
+        const now = async (texts: string[]) => {
+          await settle(cs)
+          await same(cs, texts, hub, src)
+          for (const c of cs) expect((c.st.blocks as Paragraph[]).flatMap((p) => p.runs.flatMap((r) => (r.t === 'text' && r.s?.b ? [r.text] : [])))).toEqual(['X'])
+        }
+        a(cs[0])
+        await settle(cs)
+        b(cs[1])
+        await now(was)
+        cs[0].ed.undo()
+        await now(want)
+        cs[0].ed.redo()
+        await now(was)
+      })
+  })
 
   test('a paragraph made a list item, and Enter at its end: both are items', async () => {
     for (const first of orders)
@@ -963,7 +1028,13 @@ describe('collab docx: ops of other editors', () => {
     const many = paras(ids, ids.map(() => 'abcd'), ids.map((i) => p(i, 'ad')))
     const t = performance.now()
     expect(alike([many], [many])).toEqual([[0]])
-    expect(performance.now() - t).toBeLessThan(3000)
+    // (Replace All in a long paragraph, the last one first, and a change in another paragraph, in the same one, or as many there)
+    const every = Array.from({ length: n }, (_, i) => op(1, (n - 1 - i) * 2, 1, 'X'))
+    expect(alike([op(2, 0, 1)], every)).toEqual([[]])
+    expect(alike([op(1, 5, 4)], every)).toEqual([[n - 5, n - 4]])
+    expect(alike(every, [op(1, 5, 4)]).flatMap((l, i) => (l.length ? [i] : []))).toEqual([n - 5, n - 4])
+    expect(alike(every, every)).toEqual(every.map((_, i) => [i]))
+    expect(performance.now() - t).toBeLessThan(5000)
   })
 
   test('places no text has, and very many ops: no more than a moment', () => {
@@ -1012,7 +1083,7 @@ describe('collab docx: ops of other editors', () => {
     const op = (more: object): DocxOp => ({ t: 'text', pid: 1, at: 0, del: 1, ins: [], ...more }) as DocxOp
     const landed = (x: DocxOp, own: DocxOp[] | null) => {
       told.length = 0
-      collab.landed([x], [x], [x], [own])
+      collab.landed([x], [[]], [x], [own])
       return told
     }
     for (const step of [1, 0, {}, [], true, '', '3', '3.x', 'x3.4', null]) {
