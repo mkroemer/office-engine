@@ -62,7 +62,7 @@ describe('real-time collaboration', () => {
     expect(await v.page.evaluate(() => window.__ctl.snapshot().canUndo)).toBe(false)
     // Verify Ctrl+Z and the controller agree on the actual document, rather than just flags.
     await v.page.locator('.de-grid').focus()
-    await v.page.keyboard.press('Control+z')
+    await v.page.keyboard.press('ControlOrMeta+z')
     await v.page.evaluate(() => window.__ctl.save())
     let saved = await v.waitEvent('save')
     expect((await xlsxSheet(fromB64(saved.b64 as string))).cell('J12')).toBe('before rename')

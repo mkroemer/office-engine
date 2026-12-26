@@ -35,6 +35,7 @@ import { COMMENT_KEYS, CommentsPanel } from './comments/CommentsPanel'
 import { formatBytes, StringsProvider, useStrings, type Locale, type StringsOverride } from './strings'
 import type { FontSource } from '../core/fonts'
 import { FontsContext, useHostFonts } from './common/fonts'
+import { cmd, keyOf, shortcut } from './common/keys'
 
 export interface DocViewerProps {
   /**
@@ -607,7 +608,7 @@ function Viewer(props: DocViewerProps) {
     const root = rootRef.current
     if (!captureSelectAll || !root) return
     const on = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || !(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== 'a') return
+      if (e.defaultPrevented || !cmd(e) || e.altKey || e.shiftKey || keyOf(e) !== 'a') return
       const target = (e.composedPath()[0] ?? e.target) as Node | null
       if ((target && root.contains(target)) || isTextEntry(target) || !selectAll.current) return
       e.preventDefault()
@@ -627,7 +628,7 @@ function Viewer(props: DocViewerProps) {
     if (!root) return
     const on = (e: KeyboardEvent) => {
       const ctl = cmRef.current
-      if (e.defaultPrevented || !(e.metaKey || e.ctrlKey) || !e.altKey || e.shiftKey || e.code !== 'KeyM' || !ctl?.canComment) return
+      if (e.defaultPrevented || !cmd(e) || !e.altKey || e.shiftKey || keyOf(e) !== 'm' || !ctl?.canComment) return
       const target = (e.composedPath()[0] ?? e.target) as Node | null
       const doc = root.ownerDocument
       if (!(target && root.contains(target)) && target !== doc.body && target !== doc.documentElement) return
@@ -730,8 +731,8 @@ function Viewer(props: DocViewerProps) {
     notify: setToast,
   })
   const onKeyDown = (e: React.KeyboardEvent) => {
-    if (e.defaultPrevented || !(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return
-    const k = e.key.toLowerCase()
+    if (e.defaultPrevented || !cmd(e) || e.altKey || e.shiftKey) return
+    const k = keyOf(e)
     // Ctrl/⌘+S in the source: the viewer's Save. And anywhere else in the viewer while a document is edited, where the
     // view did not take the key itself: on a sheet tab, a thumbnail, a button of the bar (never the browser's "save page").
     if (k === 's' && ((e.target as HTMLElement).closest?.('.de-src') || (editing && canSave && !!client))) {
@@ -888,7 +889,7 @@ function Viewer(props: DocViewerProps) {
               aria-disabled={saving}
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => void saveFromBar()}
-              title={t.bar.saveTitle}
+              title={t.bar.saveTitle.replace('Ctrl+S', shortcut('mod+s'))}
             >
               <Icon name="save" size={16} />
               {saving ? t.bar.saving : dirty || onSave ? t.bar.save : t.bar.download}

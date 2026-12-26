@@ -174,7 +174,7 @@ describe('Download as', () => {
     const d = await viewer({ src: 'samples/sample.docx' })
     await stubPrint(d)
     await d.page.locator('.de-page').first().click()
-    await d.page.keyboard.press('Control+p')
+    await d.page.keyboard.press('ControlOrMeta+p')
     const p = await printed(d)
     expect(p.pages).toBeGreaterThan(1)
     expect(p.text).toContain('Quarterly Report')
@@ -387,7 +387,7 @@ describe('New / Open', () => {
   test('Ctrl+O opens the picker; a new src from the host drops the opened file', async () => {
     const v = await viewer({ src: 'samples/sample.docx' })
     await v.page.locator('.de-page').first().click()
-    await v.chooseFile(() => v.page.keyboard.press('Control+o'), `${SAMPLES}/sample.xlsx`)
+    await v.chooseFile(() => v.page.keyboard.press('ControlOrMeta+o'), `${SAMPLES}/sample.xlsx`)
     await v.page.locator('.de-grid').waitFor()
     await v.page.evaluate(() => window.__setProps({ src: 'samples/sample.pptx' }))
     await v.page.locator('.de-slide-inner').first().waitFor()

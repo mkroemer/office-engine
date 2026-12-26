@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Icon, type IconName } from '../edit/Toolbar'
+import { isApple } from './keys'
 
 export interface MenuItem {
   label: string
@@ -188,4 +189,4 @@ export function ContextMenu({ x, y, items, onClose }: { x: number; y: number; it
 }
 
 /** platform modifier label for shortcut hints */
-export const MOD = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl+'
+export const MOD = isApple() ? '⌘' : 'Ctrl+'

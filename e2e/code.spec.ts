@@ -65,7 +65,7 @@ describe('syntax highlighting', () => {
     // not changed by being shown: no unsaved changes, nothing to undo
     await v.edit()
     await v.selectText('greeting', 'end')
-    await page.keyboard.press('Control+z')
+    await page.keyboard.press('ControlOrMeta+z')
     await page.waitForTimeout(300)
     expect(await block.innerText()).toBe('const greeting = "Hello";\nconsole.log(greeting);')
     expect((await v.events('dirty')).filter((e) => e.dirty)).toEqual([])

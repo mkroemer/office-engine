@@ -7,7 +7,7 @@ useBrowser()
 async function ctrlPBlocked(v: Viewer) {
   await v.page.evaluate(() => window.addEventListener('keydown', (e) => e.key === 'p' && ((window as any).__ctrlP = e.defaultPrevented)))
   await v.page.locator('.de-page').first().click()
-  await v.page.keyboard.press('Control+p')
+  await v.page.keyboard.press('ControlOrMeta+p')
   await v.page.waitForTimeout(200)
   return v.page.evaluate(() => (window as any).__ctrlP as boolean)
 }
@@ -37,7 +37,7 @@ describe('allowSave / allowDownload', () => {
     await v.page.keyboard.type('!')
     await v.page.waitForTimeout(200)
     expect(await v.page.locator('.de-bar button.de-mode', { hasText: /^(Save|Download|Saving…)$/ }).count()).toBe(0)
-    await v.page.keyboard.press('Control+s')
+    await v.page.keyboard.press('ControlOrMeta+s')
     await v.page.waitForTimeout(500)
     expect(await v.events('save')).toEqual([])
     expect(await v.menuLabels()).not.toContain('Save')

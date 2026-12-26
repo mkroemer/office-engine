@@ -258,9 +258,9 @@ test('docx: controlled host rerenders with inline callbacks preserve the logical
 test('docx without controller: Ctrl+S then Ctrl+K preserves selection and saves the link', async () => {
   const v = await viewer({ src: 'samples/sample.docx', editable: true, onSave: true })
   await v.selectText('document')
-  await v.page.keyboard.press('Control+s')
+  await v.page.keyboard.press('ControlOrMeta+s')
   await v.waitEvent('save')
-  await v.page.keyboard.press('Control+k')
+  await v.page.keyboard.press('ControlOrMeta+k')
   await v.page.locator('.de-dialog input').fill('https://example.org/after-save')
   await v.page.keyboard.press('Enter')
   await settle(v)
