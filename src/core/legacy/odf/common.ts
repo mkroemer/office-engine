@@ -193,6 +193,18 @@ export function toPt(v: string | undefined): number | undefined {
 /** "#rrggbb" → "RRGGBB" (OOXML); undefined for "transparent" or anything else */
 export const toHex = (v: string | undefined) => (/^#[0-9a-f]{6}$/i.test(v ?? '') ? v!.slice(1).toUpperCase() : undefined)
 
+/**
+ * `fo:text-transform` capitalize and lowercase, made in the text itself: neither WordprocessingML nor DrawingML has a
+ * property for them. As in LibreOffice only the first character of a word changes, and a hyphen does not start a word;
+ * a space, tab or line break does. `before` is the text in front of `s` in the paragraph.
+ */
+export function changeCase(s: string, transform: string | undefined, before = ''): string {
+  if (transform === 'lowercase') return s.toLowerCase()
+  if (transform !== 'capitalize') return s
+  const inWord = /[^ \t\n]$/.test(before)
+  return s.replace(/(^|[ \t\n])([^ \t\n])/gu, (m, gap: string, ch: string) => (inWord && !gap ? m : gap + ch.toUpperCase()))
+}
+
 /** a style's property groups merged with those it inherits: group ("style:text-properties"…) → attribute → value */
 export type StyleProps = Record<string, Record<string, string>>
 

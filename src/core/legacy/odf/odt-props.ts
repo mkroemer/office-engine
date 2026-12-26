@@ -138,7 +138,8 @@ export function textProps(el: ONode | undefined, base: number, font: (name: stri
   else if (variant === 'normal') r.smallCaps = false
   const tt = a['fo:text-transform']
   if (tt === 'uppercase') r.caps = true
-  else if (tt === 'none') r.caps = false
+  // capitalize and lowercase change the text itself (changeCase)
+  else if (tt === 'none' || tt === 'capitalize' || tt === 'lowercase') r.caps = false
   if (a['style:use-window-font-color'] === 'true') r.color = 'auto'
   else {
     const c = toHex(a['fo:color'])
