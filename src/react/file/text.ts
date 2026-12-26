@@ -433,7 +433,7 @@ const bodyText = (t: TextBody | undefined) =>
 export function slidesToText(slides: SlideModel[]): string {
   const out: string[] = []
   for (const s of slides) {
-    out.push(`Slide ${s.index + 1}`, '')
+    out.push(`Slide ${s.number ?? s.index + 1}`, '')
     for (const el of s.els) {
       if (el.t === 'shape') {
         const t = bodyText(el.text)

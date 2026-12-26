@@ -725,7 +725,7 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
   useEffect(() => {
     ctl?.update({
       page: { current: current + 1, count: meta.count },
-      outline: { kind: 'slides', items: Array.from({ length: meta.count }, (_, i) => ({ id: String(i), title: titles[i] || `${str.pptx.slide} ${i + 1}`, level: 0, current: i === current })) },
+      outline: { kind: 'slides', items: Array.from({ length: meta.count }, (_, i) => ({ id: String(i), title: titles[i] || `${str.pptx.slide} ${meta.firstNumber + i}`, level: 0, current: i === current })) },
     })
   }, [ctl, current, meta.count, titles, str])
   // as the toolbar's buttons: while there is an edit to take back / bring back, or text is being edited (which has its own steps)
@@ -768,7 +768,7 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
   const commentAt = (i: number, x: number, y: number): PendingComment | null => {
     const s = meta.slides[i]
     if (!s) return null
-    return { quote: (cm?.t ?? str).pptx.slideNumber(i + 1, (cm?.t ?? str).locale), at: { slide: s.path, x: Math.max(0, Math.min(meta.w - 1, x)), y: Math.max(0, Math.min(meta.h - 1, y)) } }
+    return { quote: (cm?.t ?? str).pptx.slideNumber(meta.firstNumber + i, (cm?.t ?? str).locale), at: { slide: s.path, x: Math.max(0, Math.min(meta.w - 1, x)), y: Math.max(0, Math.min(meta.h - 1, y)) } }
   }
   const cmLive = useRef({ selected, current, go })
   cmLive.current = { selected, current, go }
@@ -792,7 +792,7 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
         const out: (PlacedThread & { k: number[] })[] = []
         for (const t of threads) {
           const x = slideOf(t)
-          if (x) out.push({ ...t, quote: cm.t.pptx.slideNumber(x.i + 1, cm.t.locale), k: [x.i, x.a.y, x.a.x] })
+          if (x) out.push({ ...t, quote: cm.t.pptx.slideNumber(meta.firstNumber + x.i, cm.t.locale), k: [x.i, x.a.y, x.a.x] })
         }
         return out.sort((a, b) => a.k[0] - b.k[0] || a.k[1] - b.k[1] || a.k[2] - b.k[2])
       },
@@ -940,7 +940,7 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
             setCtxMenu({ x: e.clientX, y: e.clientY, items: slideMenu(i) })
           }}
         >
-          <span className="de-thumb-n">{i + 1}</span>
+          <span className="de-thumb-n">{meta.firstNumber + i}</span>
           <SlideSlot client={client} index={i} meta={meta} scale={tScale} live />
         </div>,
       )
@@ -967,7 +967,7 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
             {str.pptx.present}
           </button>
         )}
-        <Status text={str.pptx.status(current + 1, meta.count, str.locale)} onStatus={onStatus} />
+        <Status text={str.pptx.status(meta.firstNumber + current, meta.firstNumber + meta.count - 1, str.locale)} onStatus={onStatus} />
         {viewer.editable && (
           <PptxToolbar
             editor={editor}

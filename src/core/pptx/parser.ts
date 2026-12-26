@@ -362,6 +362,7 @@ export class PptxPresentation {
       h: emuToPx(num(sz?.a.cy, 6858000)),
       ...(num(nsz?.a.cx) && num(nsz?.a.cy) ? { notesW: emuToPx(num(nsz!.a.cx)), notesH: emuToPx(num(nsz!.a.cy)) } : {}),
       count: slides.length,
+      firstNumber: num(root.a.firstSlideNum, 1)!,
       slides,
     }
     const pres = new PptxPresentation(pkg, mainPath, kid(root, 'defaultTextStyle'), meta)
@@ -482,6 +483,7 @@ export class PptxPresentation {
     this.shownPoints.set(index, MAX_READ_POINTS - others - room.left)
     return {
       index,
+      number: this.meta.firstNumber + index,
       w: this.meta.w,
       h: this.meta.h,
       bg: r.background(),
@@ -1319,7 +1321,7 @@ class SlideRenderer {
         const src: [number, number] | undefined = c.n === 'r' || c.n === 'fld' || c.n === 'br' ? (gm ? gm[pi]?.runs[j++] : [pi, j++]) : undefined
         if (c.n === 'r' || c.n === 'fld') {
           const rp = this.readRun(kid(c, 'rPr'), { ...L.r })
-          const text = c.n === 'fld' && c.a.type === 'slidenum' ? String(this.index + 1) : shownText(c, this.now)
+          const text = c.n === 'fld' && c.a.type === 'slidenum' ? String(this.pres.meta.firstNumber + this.index) : shownText(c, this.now)
           const click = path(c, 'rPr', 'hlinkClick')
           const hrefId = click?.a['r:id']
           const rel = hrefId ? rels.get(hrefId) : undefined
