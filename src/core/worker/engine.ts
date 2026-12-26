@@ -126,7 +126,7 @@ export class Engine {
     // CSV / TSV: an empty workbook whose sheet streams the rows in when it is loaded (the text is never read whole)
     const tabular = imported === 'csv' || imported === 'tsv'
     const bytes = imported && !tabular ? await source.read(0, source.size) : null
-    let text = bytes ? decodeText(bytes, source.type, params.encoding) : null
+    let text = bytes ? decodeText(bytes, source.type, params.encoding, (w) => this.warn(w)) : null
     // a web page saved as one file (MHTML, often named .doc): its HTML
     if (imported === 'html' && text && isMhtml(text)) text = mhtmlToHtml(text)
     // kept for the source view: formats whose text is worth reading next to the document

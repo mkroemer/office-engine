@@ -9,7 +9,7 @@
  * used pages making room (`RowPages`). A sheet under the budget is not affected: all its rows are in memory.
  */
 import { detectSeparator, fieldValue } from '../convert'
-import { composes, isWindows1258, knownEncoding } from '../encoding'
+import { composes, isMostlyUtf8, isWindows1258, knownEncoding, UTF8_REPLACEMENT_WARNING, utf8Stats } from '../encoding'
 import type { ByteSource } from '../source'
 import type { ColInfo } from './types'
 import { joinCols } from './layout'
@@ -52,7 +52,11 @@ const HEADER_ROWS = 5000
 const INTERN_MAX = 40
 const POOL_MAX = 100_000
 
-class BadEncoding extends Error {}
+class BadEncoding extends Error {
+  constructor(readonly offset: number) {
+    super()
+  }
+}
 
 interface Encoding {
   label: string
@@ -109,15 +113,29 @@ export async function loadDelimited(d: SheetData, imp: DelimitedImport, report: 
       return
     } catch (e) {
       if (!(e instanceof BadEncoding)) throw e
-      // not UTF-8 after all: start over as Windows-1252 (Windows-1258 when the text reads as Vietnamese)
+      // start over: keep UTF-8 (with U+FFFD) when mostly valid UTF-8, else Windows-1258 / Windows-1252
       d.rows = []
       d.maxRow = -1
       d.maxCol = -1
       d.colInfo = []
       d.pages = undefined
       report.reset()
-      const vi = isWindows1258(await src.read(0, Math.min(src.size, 1 << 22)))
-      enc = { label: vi ? 'windows-1258' : 'windows-1252', skip: 0, strict: false, unit: 1, le: true, compose: vi }
+      const size = Math.min(src.size, 1 << 22)
+      let sample = await src.read(0, size)
+      if (size < src.size) {
+        const { valid, bad } = utf8Stats(sample)
+        if (!valid && !bad) {
+          const from = Math.max(0, e.offset - (1 << 21))
+          sample = await src.read(from, Math.min(src.size - from, 1 << 22))
+        }
+      }
+      if (isMostlyUtf8(sample)) {
+        imp.onWarning?.(UTF8_REPLACEMENT_WARNING)
+        enc = { label: 'utf-8', skip: 0, strict: false, unit: 1, le: true }
+      } else {
+        const vi = isWindows1258(sample)
+        enc = { label: vi ? 'windows-1258' : 'windows-1252', skip: 0, strict: false, unit: 1, le: true, compose: vi }
+      }
     }
   }
 }
@@ -128,12 +146,12 @@ async function parseStream(d: SheetData, imp: DelimitedImport, enc: Encoding, re
   const budget = imp.budget ?? RESIDENT_CELLS
   const page = imp.pageRows ?? PAGE_ROWS
   const decoder = new TextDecoder(enc.label, { fatal: enc.strict })
-  const decode = (b: Uint8Array): string => {
+  const decode = (b: Uint8Array, offset: number): string => {
     try {
       const t = decoder.decode(b)
       return enc.compose ? t.normalize('NFC') : t
     } catch {
-      throw new BadEncoding()
+      throw new BadEncoding(offset)
     }
   }
   const reader = src.stream(enc.skip, total - enc.skip).getReader()
@@ -188,7 +206,10 @@ async function parseStream(d: SheetData, imp: DelimitedImport, enc: Encoding, re
       // the complete rows so far, up to the page that stays in the file (its start, once the scan reached it)
       const limit = stop >= 0 && scanner.starts.length > stop ? scanner.starts[stop] : Infinity
       const to = Math.min(scanner.cut, limit)
-      if (to > queue.start) parser!.push(decode(queue.take(to)))
+      if (to > queue.start) {
+        const at = queue.start
+        parser!.push(decode(queue.take(to), at))
+      }
       if (stop < 0 && parser!.cells > budget) stop = Math.ceil(parser!.r / page)
       if (stop >= 0 && queue.start >= limit && !(done && scanner.starts.length <= stop + 1)) {
         // from here on the rows stay in the file: the pages read so far are the first ones in memory

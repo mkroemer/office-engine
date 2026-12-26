@@ -269,6 +269,27 @@ describe('text decoding', () => {
     expect(decodeText(new Uint8Array([0x93, 0x63, 0x61, 0x66, 0xe9, 0x94]))).toBe('“café”')
     expect(decodeText(new Uint8Array([0xe9]), 'text/csv; charset=iso-8859-1')).toBe('é')
   })
+
+  test('UTF-8 with a stray invalid byte stays UTF-8 (U+FFFD + warning); code-page text still falls back', async () => {
+    const mixed = new Uint8Array([...enc('Họ tên,Địa chỉ\nNguyễn Văn Đức,Hà Nội\nx,caf'), 0xe9])
+    const warnings: string[] = []
+    expect(decodeText(mixed, undefined, undefined, (w) => warnings.push(w))).toBe('Họ tên,Địa chỉ\nNguyễn Văn Đức,Hà Nội\nx,caf\uFFFD')
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toMatch(/could not be read/i)
+
+    // through Engine.open for plain text: emits one warning and keeps every valid UTF-8 character
+    const { engine, events } = await open(mixed, 'notes.txt')
+    expect((await paras(engine, events)).map(textOf)).toEqual(['Họ tên,Địa chỉ', 'Nguyễn Văn Đức,Hà Nội', 'x,caf\uFFFD'])
+    const emitted = events.filter((e) => e.event === 'warning').map((e) => e.data.text)
+    expect(emitted).toHaveLength(1)
+    expect(emitted[0]).toMatch(/could not be read/i)
+
+    // valid UTF-8 (even containing a literal U+FFFD) and Windows-1252 produce no warning
+    const cleanWarnings: string[] = []
+    expect(decodeText(enc('Hà Nội \uFFFD'), undefined, undefined, (w) => cleanWarnings.push(w))).toBe('Hà Nội \uFFFD')
+    expect(decodeText(new Uint8Array([0x93, 0xc9, 0x94]), undefined, undefined, (w) => cleanWarnings.push(w))).toBe('“É”')
+    expect(cleanWarnings).toEqual([])
+  })
 })
 
 describe('HTML without a DOM', () => {
