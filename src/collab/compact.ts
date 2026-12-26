@@ -104,7 +104,7 @@ export async function compact(client: DocumentClient, opts: CompactOptions): Pro
     if (rev) snap.rev = rev
     if (host) {
       const ops = [...(from.init ?? []), ...batches.flatMap((b) => (Array.isArray(b.ops) ? b.ops : []))] as DocxOp[]
-      snap.init = docxInit(initial!, host.st.blocks, ops)
+      snap.init = docxInit(initial!, host.st.blocks, ops, await client.direct('collab.docx.places'))
       if (origin !== undefined) snap.origin = origin
       if (opts.fresh) await checkInit(client, snap, opts.fresh)
     }
