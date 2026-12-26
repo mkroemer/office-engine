@@ -706,7 +706,7 @@ export class Converter {
     }
     if (d.sectPr) {
       this.hooks.section?.(d.sectPr)
-      out.push({ t: 'sect', page: pageSetup(d.sectPr), kind: kid(d.sectPr, 'type')?.a.val ?? 'nextPage', sx: sectExtra(d.sectPr) })
+      out.push({ t: 'sect', page: pageSetup(d.sectPr), kind: kid(d.sectPr, 'type')?.a.val ?? 'nextPage', sx: sectExtra(d.sectPr), ...(pid !== undefined ? { from: pid } : {}) })
     }
   }
 
@@ -1343,6 +1343,8 @@ export class DocxDocument {
   gone = new Map<number, number | undefined>()
   /** the XML of the paragraphs written otherwise than as read (new ones, those whose content changed), see `paraXml` */
   genXml = new Map<number, string>()
+  /** the paragraphs written as read but for the section break they end with → the paragraph of the file that has it there (undefined: none) */
+  sectFrom = new Map<number, number | undefined>()
   /** the comment threads of each paragraph of the file, as read (those that have to do with none are left out) */
   cmFile = new Map<number, ParaCm>()
   /** the paragraphs of the file each thread has to do with (text or marks), in the file's order */
