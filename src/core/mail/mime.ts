@@ -6,6 +6,7 @@
 import { decode } from '../legacy/rtf/codepage'
 import { enclosed, removeEnclosed } from '../scan'
 import type { MailAddress, MailAttachment, MailBody, MailMessage } from './types'
+import { cleanName } from '../names'
 
 /** parts inside one another, at most (a message attached to a message attached to…) */
 const MAX_DEPTH = 32
@@ -293,10 +294,10 @@ function splitMultipart(body: string, boundary: string): string[] {
   return parts
 }
 
-/** a file name as it can be shown and saved: no folders, no line breaks or other control characters */
+/** a file name as it can be shown and saved: no folders, no line breaks or other control characters, no direction marks */
 export function fileName(name: string): string {
   // eslint-disable-next-line no-control-regex
-  return name.replace(/[\\/]+/g, '_').replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/ {2,}/g, ' ').trim()
+  return cleanName(name).replace(/[\\/]+/g, '_').replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/ {2,}/g, ' ').trim()
 }
 
 /** a part's body bytes, its transfer encoding undone */
@@ -500,7 +501,7 @@ class Reader {
     if (type === 'message/rfc822' || type === 'message/global') {
       const inner = parseEntity(type === 'message/global' ? decodeCharset(data, 'utf-8') : binary(data))
       if (depth < MAX_DEPTH && this.depth < MAX_DEPTH) a.message = new Reader(inner, this.depth + 1).msg
-      if (!a.name) a.name = (a.message?.subject || 'message').replace(/[\\/:*?"<>|]+/g, '_') + '.eml'
+      if (!a.name) a.name = cleanName(a.message?.subject || 'message').replace(/[\\/:*?"<>|]+/g, '_') + '.eml'
     }
     if (!a.name) a.name = defaultName(type, this.msg.attachments.length + 1)
     this.msg.attachments.push(a)

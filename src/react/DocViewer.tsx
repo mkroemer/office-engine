@@ -36,6 +36,7 @@ import { formatBytes, StringsProvider, useStrings, type Locale, type StringsOver
 import type { FontSource } from '../core/fonts'
 import { FontsContext, useHostFonts } from './common/fonts'
 import { cmd, keyOf, shortcut } from './common/keys'
+import { cleanName } from '../core/names'
 
 export interface DocViewerProps {
   /**
@@ -468,13 +469,13 @@ function Viewer(props: DocViewerProps) {
       cmCtl.onWrite = null
     }
   }, [cmCtl, setDirty])
-  const baseName = (renamed ?? (client?.name || docName || 'document')).replace(/\.[^.]+$/, '')
+  const baseName = cleanName(renamed ?? (client?.name || docName || 'document')).replace(/\.[^.]+$/, '')
   // the Office file as it is saved: a workbook with macros stays an .xlsm, a template an .xltx (named otherwise, Excel refuses it)
   const officeExt = client ? (client.info?.ext ? `.${client.info.ext}` : EXT[client.kind]) : ''
   const fileName = baseName + officeExt
   // what Save writes: the Office file, or a Markdown / HTML / SVG / source file in its own format (a source file keeps its extension)
   const codeLanguage = LANGUAGE_NAME[languageOf(codeLang) ?? ''] ?? codeLang
-  const codeExt = isCode ? extOf(unpackedName(client?.name ?? '') ?? client?.name) || LANGUAGE_EXT[languageOf(codeLang) ?? ''] || 'txt' : ''
+  const codeExt = isCode ? extOf(cleanName(unpackedName(client?.name ?? '') ?? client?.name ?? '')) || LANGUAGE_EXT[languageOf(codeLang) ?? ''] || 'txt' : ''
   const saveExt = isCode ? `.${codeExt}` : saveFormat ? `.${PLAIN_FILE[saveFormat].ext}` : officeExt
   const saveName = baseName + saveExt
   /** the text of a file saved in its own format: the source as edited, or built from the edited document */
@@ -801,7 +802,7 @@ function Viewer(props: DocViewerProps) {
 
   const pct = progress && progress.total > 0 ? Math.min(100, (progress.loaded / progress.total) * 100) : 0
   const busy = loading || (!!progress && pct < 100)
-  const title = renamed ?? client?.name ?? docName ?? (typeof src === 'string' ? decodeURIComponent(src.split(/[?#]/)[0].split('/').pop() ?? '') : (src as File | undefined)?.name) ?? ''
+  const title = cleanName(renamed ?? client?.name ?? docName ?? (typeof src === 'string' ? decodeURIComponent(src.split(/[?#]/)[0].split('/').pop() ?? '') : (src as File | undefined)?.name) ?? '')
 
   // ---- controller: the viewer's part of the state, and its commands ----
   const editAllowed = !readOnly && !codeShown

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties }
 import type { Block, DocxMeta, HFKind, PageSetup, Paragraph } from '../../core/docx/types'
 import { DEFAULT_PAGE } from '../../core/docx/types'
 import { registerHost } from '../../collab/hosts'
-import { safeHref } from '../../core/url'
+import { anchorName, openHref } from '../../core/url'
 import type { DocumentClient } from '../../core/worker/client'
 import { claimFocus, lowerIndex, useForceUpdate, useIsoLayoutEffect, useSize } from '../common/hooks'
 import { useFileOps, useFind, useSelectAll, useViewer } from '../common/Slots'
@@ -27,6 +27,7 @@ import { PageSetupDialog } from './PageSetupDialog'
 import { mergeSource } from '../../core/plainmerge'
 import { docxBodyHtml, docxToHtml, docxToMarkdown, docxToText, pictureData } from '../file/text'
 import { BlockView, contextual, type RenderCtx } from './render'
+import { anchorBlock, shownText } from './anchors'
 import { columnsOf, headOf, pageAt, pageHF, pagesOf, paginate, pieceOf, type Lines, type PageSlice } from './paginate'
 import { lineStarts, paraLines, tableLines } from './measure'
 import { useLongScroll } from './longscroll'
@@ -64,9 +65,6 @@ interface Box {
   h: number
 }
 const HANDLES = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as const
-
-/** a paragraph's text without its tracked deletions (word count, outline) */
-const shownText = (p: Paragraph) => runsText(p.runs.filter((r) => r.t !== 'text' || r.tc?.k !== 'del') as RRun[])
 
 /** heading entries for the outline panel */
 function outlineOf(blocks: Block[], titleId: string | undefined) {
@@ -900,9 +898,14 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
     )
     if (s?.link) {
       // the target comes from the file (or a peer): opened only when it is a web, mail or phone link, like a click on it
-      const href = safeHref(s.link)
+      const href = openHref(s.link)
+      const anchor = anchorName(s.link)
+      const open = () => {
+        if (href) window.open(href, '_blank', 'noopener,noreferrer')
+        else if (anchor) gotoAnchor(anchor)
+      }
       items.push(
-        { label: str.edit.openLink, icon: 'external', sep: true, disabled: !href, run: () => href && window.open(href, '_blank', 'noopener,noreferrer') },
+        { label: str.edit.openLink, icon: 'external', sep: true, disabled: !href && !anchor, run: open },
         { label: str.edit.editLinkMenu, icon: 'link', hint: shortcut('mod+k'), run: askLink },
         { label: str.edit.removeLink, icon: 'unlink', run: () => void editor.setLink(null) },
       )
@@ -1069,6 +1072,13 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pages])
 
+  /** a link to a place in the document: the view goes there (the address of the host page is left as it is) */
+  const gotoAnchor = (name: string) => {
+    const bi = anchorBlock(st.blocks, name)
+    if (bi >= 0) gotoBlock(bi)
+  }
+  const anchorOf = (t: EventTarget) => (t as Element).closest?.<HTMLElement>('a[data-anchor]')?.dataset.anchor
+
   // ---- controller: zoom, page, headings, undo ----
   const { ctl, headless } = viewer
   // the headings for the controller: read again once the document stops changing, not on every keystroke
@@ -1183,7 +1193,16 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
           onMouseUp={() => {
             if (editor.painter) setTimeout(() => editor.applyPainter(), 0)
           }}
+          onKeyDown={(e) => {
+            const name = e.key === 'Enter' ? anchorOf(e.target) : undefined
+            if (name === undefined) return
+            e.preventDefault()
+            gotoAnchor(name)
+          }}
           onClick={(e) => {
+            const name = anchorOf(e.target)
+            // (a press that selected text in the link is no click on it)
+            if (name !== undefined && (getSel(e.currentTarget)?.isCollapsed ?? true)) gotoAnchor(name)
             if (!cm) return
             // a click on commented text shows its thread
             const ids = (e.target as HTMLElement).closest?.<HTMLElement>('[data-cm]')?.dataset.cm?.split(' ') ?? []

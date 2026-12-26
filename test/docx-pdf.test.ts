@@ -832,6 +832,13 @@ describe('headers, footers and fields', () => {
     expect(footers(pages)).toEqual(['2', '2', '1'])
   })
 
+  test('a relative target is no link of the PDF: an absolute one is', async () => {
+    const rel = (id: string, target: string) => `<Relationship Id="${id}" Type="${R}/hyperlink" Target="${target}" TargetMode="External"/>`
+    const link = (id: string) => `<w:p><w:hyperlink r:id="${id}"><w:r><w:t>link</w:t></w:r></w:hyperlink></w:p>`
+    const pages = await layout(link('rIdA') + link('rIdB') + link('rIdC'), { rels: rel('rIdA', '/logout?all=1') + rel('rIdB', '#/route') + rel('rIdC', 'https://example.org/') })
+    expect(pages[0].items.flatMap((i) => (i.t === 'link' ? [i.url] : []))).toEqual(['https://example.org/'])
+  })
+
   test('PAGEREF shows the page of its bookmark (a table of contents), and its link goes there', async () => {
     const toc = `<w:p><w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="9360"/></w:tabs></w:pPr><w:hyperlink w:anchor="_Toc1"><w:r><w:t>Chapter</w:t></w:r><w:r><w:tab/></w:r>${fld('PAGEREF _Toc1 \\h', '9')}</w:hyperlink></w:p>`
     const target = '<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:bookmarkStart w:id="1" w:name="_Toc1"/><w:r><w:t>Chapter</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>'

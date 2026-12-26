@@ -10,7 +10,7 @@ import type { Font } from '../../font/font'
 import { stdCode, stdFont, stdWidth } from '../../draw/stdfont'
 import { parseColor, rectPath } from '../../draw/path'
 import type { DrawItem, Rgba, Seg, StdFont } from '../../draw/types'
-import { safeHref } from '../../url'
+import { openHref } from '../../url'
 import { highlight, languageOf } from '../../syntax'
 import type { Block, Inline, NoteRef, Paragraph, PTab, RunStyle, TabLeader } from '../types'
 import type { Env, FieldValues } from './env'
@@ -717,7 +717,7 @@ function codeColors(p: Paragraph): ((a: number, b: number) => [number, number, s
 function linkOf(href: string | undefined): string | undefined {
   if (!href) return undefined
   if (href.startsWith('#')) return href.length > 1 ? href : undefined
-  return safeHref(href)
+  return openHref(href)
 }
 
 /** the height and baseline of a line holding segs [from, to), by the paragraph's line spacing rule */
