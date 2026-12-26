@@ -4,7 +4,7 @@
  */
 import { Part } from '../../ooxml'
 import { escAttr } from '../../raw'
-import { charsetCp, CP_SYMBOL, knownCp } from './codepage'
+import { charsetCp, CP_SYMBOL, knownCp, trailsAscii } from './codepage'
 import { symbolToUnicode } from './symbol'
 import { BIN, CLOSE, END, HEX, Lexer, OPEN, SYMBOL, TEXT, WORD } from './lexer'
 import { Numbering, type Level, type ListDef, type Override } from './lists'
@@ -362,7 +362,9 @@ export class RtfReader {
       case '\\':
       case '{':
       case '}':
-        this.char(c)
+        // the second byte of a double-byte character may be written this way: the decoder pairs it with the first
+        if (trailsAscii(this.cp())) this.byte(c.charCodeAt(0))
+        else this.char(c)
         break
       case '~':
         this.char('\u00a0')

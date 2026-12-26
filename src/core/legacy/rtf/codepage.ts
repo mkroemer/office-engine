@@ -12,6 +12,11 @@ const CHARSET_CP: Record<number, number> = {
 
 const DBCS = new Set([932, 936, 949, 950, 1361])
 
+/** a code page whose double-byte characters can end in `\`, `{` or `}` (0x5C, 0x7B, 0x7D) */
+export function trailsAscii(cp: number): boolean {
+  return DBCS.has(cp) || cp === 10001 || cp === 10002 || cp === 10003 || cp === 10008 || cp === 54936
+}
+
 /** the code page of a font's \fcharset, given the document's code page */
 export function charsetCp(charset: number | undefined, ansi: number): number {
   if (charset === undefined) return ansi
