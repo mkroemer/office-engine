@@ -88,6 +88,25 @@ describe('a protected file', () => {
     expect(v.errors).toEqual([])
   })
 
+  test('a protected file opened by a click on a button of the host page: the password field has the keyboard', async () => {
+    const v = await viewer({ src: 'samples/sample.docx' }, { setup: (v) => v.page.route('**/locked/*', (r) => r.fulfill({ body: Buffer.from(files[r.request().url().split('/').pop()!]) })) })
+    await v.page.evaluate(() => {
+      const open = document.createElement('button')
+      open.id = 'open'
+      open.textContent = 'Open'
+      open.onclick = () => window.__setProps({ src: 'locked/plan.docx' })
+      document.body.prepend(open)
+    })
+    await v.page.locator('#open').click()
+    await dialog(v).waitFor()
+    await v.page.waitForTimeout(200)
+    expect(await field(v).evaluate((el) => el === document.activeElement)).toBe(true)
+    await v.page.keyboard.type(PASSWORD)
+    await v.page.keyboard.press('Enter')
+    await v.ready('docx')
+    expect(v.errors).toEqual([])
+  })
+
   test('the same with the viewer in a frame of the host page', async () => {
     const v = await viewer({ src: 'samples/sample.docx' })
     await v.ctx.route('**/locked/*', (r) => r.fulfill({ body: Buffer.from(files['plan.docx']) }))

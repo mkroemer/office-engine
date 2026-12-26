@@ -1,6 +1,7 @@
 import { createContext, useContext, useLayoutEffect, useMemo, useRef, type ComponentType, type FormEvent, type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject } from 'react'
 import type { DropOption, IconName, Icons } from './edit/Toolbar'
 import { IconsProvider } from './edit/Toolbar'
+import { isTextEntry } from './common/hooks'
 import { StringsProvider, type Locale, type StringsOverride } from './strings'
 
 /**
@@ -121,20 +122,23 @@ export function OfficeUIProvider(props: { icons?: Icons; components?: Partial<UI
 const FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]), [contenteditable="true"]'
 
 /**
- * Whether an element outside the viewer around `el` has the focus: a field of the host page the user is typing in.
- * (A dialog nobody asked for leaves the focus there.)
+ * Whether a field outside the viewer around `el` has the focus: the user is typing in the host page. (A dialog nobody
+ * asked for leaves the focus there. A button of the host that was only clicked, as the one that opened the file, gives
+ * the keyboard up.)
  */
 export function focusElsewhere(el: Element): boolean {
   const root = el.closest('.de-root')
   const doc = el.ownerDocument
-  let at = doc.activeElement
   if (!root) return false
-  // framed in a page that has the focus: this document still names an element of its own, or none
+  // framed in a page that has the focus: what has it there cannot be seen from here
   if (doc.defaultView !== doc.defaultView?.top && !doc.hasFocus()) return true
-  if (!at || at === doc.body || at === doc.documentElement) return false
   // down through shadow roots: the page only names the element that holds one
-  for (; at; at = at.shadowRoot?.activeElement ?? null) if (root.contains(at)) return false
-  return true
+  let last: Element | null = null
+  for (let at = doc.activeElement; at; at = at.shadowRoot?.activeElement ?? null) {
+    if (root.contains(at)) return false
+    last = at
+  }
+  return isTextEntry(last)
 }
 
 /**

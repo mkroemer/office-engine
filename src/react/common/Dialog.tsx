@@ -60,7 +60,7 @@ export function PromptDialog({ spec, onClose }: { spec: PromptSpec; onClose: () 
     { label: spec.ok ?? t.common.ok, primary: true, submit: true, onClick: done },
   ]
   return (
-    <Dialog title={spec.title} onClose={cancel} onSubmit={done} actions={actions} {...(spec.unasked ? { unasked: true } : {})}>
+    <Dialog title={spec.title} onClose={cancel} onSubmit={done} actions={actions} {...(spec.unasked && Dialog === DefaultDialog ? { unasked: true } : {})}>
       {spec.label && <label className="de-dialog-label">{spec.label}</label>}
       {spec.area ? (
         <textarea ref={ref} rows={3} value={v} placeholder={spec.placeholder} onChange={(e) => setV(e.target.value)} />
