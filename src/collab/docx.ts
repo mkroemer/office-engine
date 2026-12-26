@@ -15,6 +15,7 @@ import type { Block, HFSetResult, Inline, PageSetResult, Paragraph, StyleInfo } 
 import type { DocumentClient } from '../core/worker/client'
 import type { Methods } from '../core/worker/protocol'
 import type { DocState, DocxCommit, DocxEditor } from '../react/docx/DocxEditor'
+import { blocksOverParas, blocksOverText, goesInto, movedIn, parasInBlocks, textOverBlocks, toldBy, type Span } from './docx-blocks'
 import { hadOf } from './docx-brought'
 import { domFromPos, paraRanges } from '../react/edit/input'
 import { notElsewhere } from '../react/docx/tables'
@@ -22,6 +23,7 @@ import { normalize, plen, runsText, splitRuns, textDiff, type Pos, type RRun, ty
 import { watchHost } from './hosts'
 import type { Adapter, ApplyResult } from './session'
 import { applyComment, revertComment, type CommentOp } from './comments'
+import { keepCells, mergedInto } from '../react/docx/cells'
 import { dict } from '../core/dict'
 
 export interface DocxHost {
@@ -33,21 +35,27 @@ export interface DocxHost {
 export type BKey = { p: number } | { tid?: number; item?: number }
 
 export type DocxOp =
-  /** `over`: the edit replaced more than the op says, characters by the same ones (see `replacedAlike`); only told, for `hadOf` */
-  | { t: 'text'; pid: number; at: number; del: number; ins: Inline[]; over?: boolean }
+  /** `over`: the edit replaced more than the op says, characters by the same ones (see `replacedAlike`); only told, for `hadOf`.
+   * `into`: a merge of cells left the paragraph out, empty (`into` of `blocks`): it is put back after this one.
+   * `look`: `ins` is the text it replaces, looking another way: it goes with that text, where typing stays */
+  | { t: 'text'; pid: number; at: number; del: number; ins: Inline[]; over?: boolean; into?: number; look?: boolean }
   /**
    * `base`: the text of each paragraph of `before` as the op found it, by which a concurrent edit of their text is
    * carried into `next`. `over`: as above. `missed`: those of `before` another op wrote anew that this one was moved
-   * past, made before its author had it: that text is not in `base` and `next`. Only told too
+   * past, made before its author had it: that text is not in `base` and `next`. Only told too. `into`: as above
    */
-  | { t: 'paras'; before: number[]; next: Paragraph[]; base?: string[]; over?: boolean; missed?: number[] }
+  | { t: 'paras'; before: number[]; next: Paragraph[]; base?: string[]; over?: boolean; missed?: number[]; into?: number }
   /**
    * `set`: the paragraphs of `before` the op wrote anew (a table pasted into a paragraph leaves its first half under
    * its id): they come as `next` has them. The other paragraphs it keeps stay as each editor has them.
    * `gone`: the paragraphs in the cells of the tables it takes away. An edit of one of them made meanwhile is not
    * independent of the op (see `touched`).
+   * `moved`: where the text of the paragraphs it took apart or joined went: typing in them finds its place by that.
+   * `cells`: what the cells of its tables hold is not of the op: the paragraphs in them stay as each editor has them (not
+   * those of `set`), without it they come as `next` has them. `into`: those of `gone` that were empty and left out when
+   * their cell was merged into another, with the paragraph of it they would follow: text put in one goes there
    */
-  | { t: 'blocks'; before: BKey[]; prev: BKey | null; next: Block[]; set?: number[]; gone?: number[] }
+  | { t: 'blocks'; before: BKey[]; prev: BKey | null; next: Block[]; set?: number[]; gone?: number[]; moved?: Span[]; cells?: boolean; into?: [number, number][] }
   | { t: 'image'; key: string; bytes: Uint8Array; ext: string }
   | { t: 'link'; key: string; url: string }
   | { t: 'call'; method: string; args: unknown[] }
@@ -170,7 +178,11 @@ function matches(b: Block | undefined, k: BKey): boolean {
   return b.t === 'tbl' && ((k.tid !== undefined && b.tid === k.tid) || (k.item !== undefined && b.item === k.item))
 }
 
+type Table = Extract<Block, { t: 'tbl' }>
+
 const uniq = (xs: number[]) => [...new Set(xs)]
+/** the paragraphs in the cells of a table */
+const parasOf = (t: Table) => t.rows.flatMap((r) => r.cells.flatMap((c) => c.blocks.filter((b): b is Paragraph => b.t === 'p' && b.pid !== undefined)))
 
 /** `x` with its resource tag `prop` set to `key` (none: without one) */
 function keyed<T extends Inline>(x: T, prop: 'ck' | 'lck', key: string | undefined): T {
@@ -349,6 +361,20 @@ function textOverParas(op: Extract<DocxOp, { t: 'text' }>, prior: Extract<DocxOp
   const first = dels.find(([x]) => x === at)
   const del = first ? Math.min(first[1] - first[0], texts[j].length - o) : 0
   return { ...op, pid, at: o, del }
+}
+
+/** A change of paragraphs that a change of blocks sequenced first took apart or joined: see `parasInBlocks` */
+function parasOverBlocks(op: Extract<DocxOp, { t: 'paras' }>, prior: Extract<DocxOp, { t: 'blocks' }>): DocxOp | null {
+  const { cut, text, to } = parasInBlocks(op, prior)
+  const made = to === undefined ? [] : op.next.filter((p) => p.pid !== undefined && !op.before.includes(p.pid))
+  if (made.length) return { t: 'blocks', before: [], prev: { p: to! }, next: made }
+  return text !== undefined ? text : cut.reduce((o: DocxOp, x) => (o.t === 'paras' ? parasOverText(o, x) : o), op)
+}
+
+/** `op`, an edit of paragraph `pid`, after a merge of cells that left it out: see `into` of `DocxOp` */
+function intoMerged<T extends Extract<DocxOp, { t: 'text' | 'paras' }>>(op: T, pid: number, prior: Extract<DocxOp, { t: 'blocks' }>): T {
+  const to = toldBy(prior).into.get(pid)
+  return to === undefined ? op : { ...op, into: to }
 }
 
 /** the text of paragraph `pid` as a change of paragraphs found it (its page-break parts as lines); undefined: not in it */
@@ -649,9 +675,14 @@ export class DocxCollab implements Adapter<DocxOp> {
     if (c.kind === 'paras') {
       const { before: b, next: n } = this.whole(c.before, c.next)
       if (b.length === 1 && n.length === 1 && b[0].pid !== undefined && sameProps(b[0], n[0]) && this.locate(b[0].pid).length === 1) {
-        const d = diffRuns(b[0].runs, n[0].runs)
+        let d = diffRuns(b[0].runs, n[0].runs)
         if (!d) return
-        this.push({ t: 'text', pid: b[0].pid, at: d.at, del: d.del, ins: d.ins.map((r) => this.tag(r)), ...(c.over ? { over: true } : {}) }, [{ t: 'paras', before: b, next: n }])
+        // (typed before a character like it: there, not after that one, which someone else may take away)
+        const typed = !d.del && c.head !== undefined && c.head < d.at ? (splitRuns(splitRuns(n[0].runs as RRun[], c.head)[1], plen(d.ins as RRun[]))[0] as Inline[]) : undefined
+        if (typed && !diffRuns(spliceRuns(b[0].runs, c.head!, 0, typed), n[0].runs)) d = { at: c.head!, del: 0, ins: typed }
+        // (typed again as it was, it is typing: that says what it left alone)
+        const look = d.del > 0 && c.head === undefined && runsText(b[0].runs as RRun[]).slice(d.at, d.at + d.del) === runsText(d.ins as RRun[])
+        this.push({ t: 'text', pid: b[0].pid, at: d.at, del: d.del, ins: d.ins.map((r) => this.tag(r)), ...(c.over ? { over: true } : {}), ...(look ? { look } : {}) }, [{ t: 'paras', before: b, next: n }])
         return
       }
       this.push({ t: 'paras', before: b.map((p) => p.pid!), next: n.map((p) => this.tag(p)), base: b.map((p) => runsText(p.runs as RRun[])), ...(c.over ? { over: true } : {}) }, [{ t: 'paras', before: b, next: n }])
@@ -664,21 +695,45 @@ export class DocxCollab implements Adapter<DocxOp> {
     // (what the cells of the tables taken away, or of the rows and columns taken out of one, held)
     const kept = new Set(pidsOf(w.next))
     const gone = pidsOf(w.before.filter((b) => b.t === 'tbl')).filter((pid) => !kept.has(pid))
+    const moved = c.moved && movedIn(w.before, w.next, c.moved, set)
+    const told = this.toldOfCells(w.before, w.next)
+    set.push(...told.set)
     this.push(
-      { t: 'blocks', before: w.before.map(bkey).filter((k): k is BKey => !!k), prev, next: w.next.map((b) => this.tag(b)), ...(set.length ? { set } : {}), ...(gone.length ? { gone } : {}) },
+      { t: 'blocks', before: w.before.map(bkey).filter((k): k is BKey => !!k), prev, next: w.next.map((b) => this.tag(b)), ...(set.length ? { set } : {}), ...(gone.length ? { gone } : {}), ...(moved ? { moved } : {}), ...told.op },
       [{ t: 'blocks', before: w.before, next: w.next, prev, at: w.bi }],
     )
+  }
+
+  /** what a change of tables says of their cells: see `cells`, `into` and `set` of `DocxOp` */
+  private toldOfCells(before: Block[], next: Block[]): { set: number[]; op: { cells?: boolean; into?: [number, number][] } } {
+    const set: number[] = []
+    const into: [number, number][] = []
+    let cells = false
+    for (const t of next) {
+      const was = t.t === 'tbl' && before.find((b): b is Table => b.t === 'tbl' && matches(b, bkey(t)!))
+      if (!was) continue
+      cells = true
+      const old = new Set(parasOf(was))
+      const pids = new Set(pidsOf([was]))
+      for (const p of parasOf(t)) if (!old.has(p) && pids.has(p.pid!)) set.push(p.pid!)
+      into.push(...mergedInto(was, t))
+    }
+    return { set: uniq(set), op: { ...(cells ? { cells } : {}), ...(into.length ? { into } : {}) } }
   }
 
   // ---------------------------------------------------------------- adapter
 
   transform(op: DocxOp, prior: DocxOp): DocxOp | null {
+    if (op.t === 'blocks' && prior.t === 'text') return blocksOverText(op, prior)
+    if (op.t === 'blocks' && prior.t === 'paras') return blocksOverParas(op, prior)
     if (op.t === 'paras' && prior.t === 'text') return parasOverText(op, prior)
     if (op.t === 'paras' && prior.t === 'paras') return parasOverParas(op, prior)
     if (op.t === 'paras' && prior.t === 'blocks') {
-      // (a paragraph it only kept in place is as it was)
-      const kept = prior.before.flatMap((k) => ('p' in k && !(Array.isArray(prior.set) && prior.set.includes(k.p)) ? [k.p] : []))
-      return missing(op, pidsOf(prior.next).filter((pid) => !kept.includes(pid)))
+      // (a paragraph it only kept in place is as it was, those in the cells of a table it changed too)
+      const kept = new Set([...prior.before.flatMap((k) => ('p' in k ? [k.p] : [])), ...(toldBy(prior).cells ? pidsOf(prior.next.filter((b) => b.t === 'tbl' && prior.before.some((k) => matches(b, k)))) : [])])
+      for (const pid of toldBy(prior).set) kept.delete(pid)
+      const now = parasOverBlocks(op, prior)
+      return now?.t === 'paras' ? missing(intoMerged(now, op.before[0], prior), pidsOf(prior.next).filter((pid) => !kept.has(pid))) : now
     }
     if (op.t !== 'text') return op
     if (prior.t === 'text' && prior.pid === op.pid) {
@@ -700,7 +755,12 @@ export class DocxCollab implements Adapter<DocxOp> {
       // the paragraph was rewritten: the splice goes where its place is now (without the text the paragraphs had: kept, clamped, while the paragraph still exists)
       return textOverParas(op, prior)
     }
-    if (prior.t === 'blocks' && prior.before.some((k) => 'p' in k && k.p === op.pid) && !pidsOf(prior.next).includes(op.pid)) return null
+    if (prior.t === 'blocks') {
+      const placed = textOverBlocks(op, prior)
+      if (placed !== undefined) return placed
+      if (prior.before.some((k) => 'p' in k && k.p === op.pid) && !pidsOf(prior.next).includes(op.pid)) return null
+      return intoMerged(op, op.pid, prior)
+    }
     return op
   }
 
@@ -719,7 +779,7 @@ export class DocxCollab implements Adapter<DocxOp> {
         // the cells of a table it takes away too: typing in one of them, received while the removal is still on its
         // way, went to a table that was not there, and was missing from the table when the removal did not hold
         // (another table put between its blocks meanwhile) and the table came back as it was before that typing
-        if (Array.isArray(op.gone)) for (const pid of op.gone) out.push('p' + pid)
+        for (const pid of toldBy(op).gone) out.push('p' + pid)
         return out
       }
       default:
@@ -744,6 +804,8 @@ export class DocxCollab implements Adapter<DocxOp> {
 
   conflicts(pending: DocxOp[], remote: DocxOp[]): boolean {
     const mine = new Set(pending.flatMap((o) => this.touched(o)))
+    // (the revert of a change of a table puts back its cells as they were: with those someone added a paragraph to since)
+    for (const o of pending) if (o.t === 'blocks' && toldBy(o).cells) for (const b of this.st.blocks) if (b.t === 'tbl' && o.next.some((x) => matches(x, bkey(b)!))) for (const p of parasOf(b)) mine.add('p' + p.pid)
     return remote.some((o) => this.touched(o).some((k) => mine.has(k)))
   }
 
@@ -863,6 +925,8 @@ export class DocxCollab implements Adapter<DocxOp> {
     const ed = this.ed
     if (op.t === 'text') {
       const locs = this.locate(op.pid)
+      const into = goesInto(op)
+      if (!locs.length && into !== undefined && op.ins.length) return this.backInto(into, [{ pid: op.pid, runs: op.ins.map((r) => this.remap(r)) }])
       if (locs.length !== 1 || !ed.para(locs[0].pa)) return null
       const p = locs[0].p
       const next: Paragraph = { ...p, runs: spliceRuns(p.runs, op.at, op.del, op.ins.map((r) => this.remap(r))), edited: true }
@@ -873,9 +937,11 @@ export class DocxCollab implements Adapter<DocxOp> {
     if (op.t === 'paras') {
       const next = op.next.map((p) => this.remap(p))
       const nextPids = new Set(next.map((p) => p.pid!))
+      const into = goesInto(op)
+      const back = into !== undefined && !op.before.some((pid) => this.locate(pid).length) ? this.backInto(into, uniq(op.before).map((pid) => ({ pid, runs: [] }))) : null
       const pas = this.region(op.before)
       if (!pas || !pas.length) return null
-      const steps: Step[] = []
+      const steps: Step[] = back ?? []
       // the same paragraphs elsewhere (moved by a concurrent edit) go away first
       const inRegion = new Set(pas.map((pa) => (ed.para(pa)?.pid ?? -1)))
       for (const pid of uniq([...op.before, ...nextPids])) {
@@ -917,12 +983,20 @@ export class DocxCollab implements Adapter<DocxOp> {
         if (op.prev && bi === 0) return null
       }
       const before = this.st.blocks.slice(bi, bi + count)
+      const { set, gone, cells, into } = toldBy(op)
+      if (cells) {
+        const had = new Set([...pidsOf(op.next), ...gone])
+        next = next.map((b) => {
+          const k = b.t === 'tbl' && bkey(b)
+          const cur = k && op.before.some((x) => matches(b, x)) ? before.find((x): x is Table => x.t === 'tbl' && matches(x, k)) : undefined
+          return cur && b.t === 'tbl' ? keepCells(b, cur, had, set, into) : b
+        })
+      }
       // paragraphs around a table keep their current text: the op is about the blocks, not their content. One that a
       // concurrent edit took away stays away (its text went where that edit put it; the file wouldn't get it back)
       const cur = new Map(before.flatMap((b) => (b.t === 'p' && b.pid !== undefined ? [[b.pid, b] as const] : [])))
       const had = new Set(op.before.flatMap((k) => ('p' in k ? [k.p] : [])))
       // (those the op wrote itself come as it has them: the first half of a paragraph a pasted table split)
-      const set = new Set(Array.isArray(op.set) ? op.set : [])
       next = next.flatMap((b) => (b.t === 'p' && b.pid !== undefined && had.has(b.pid) ? (cur.has(b.pid) ? [set.has(b.pid) ? b : cur.get(b.pid)!] : []) : [b]))
       // nor is a block put in twice: one this op brings back may still be there, elsewhere (its removal found another
       // table between its blocks, the collaborator's undo of it then did nothing, their redo does the same)
@@ -931,6 +1005,16 @@ export class DocxCollab implements Adapter<DocxOp> {
       return [{ t: 'blocks', before, next, prev: bi > 0 ? bkey(this.st.blocks[bi - 1]) : null, at: bi }]
     }
     return null
+  }
+
+  /** puts paragraphs a merge of cells left out back in the merged cell, after paragraph `into` (see `into` of `DocxOp`) */
+  private backInto(into: number, paras: { pid: number; runs: Inline[] }[]): Undo {
+    const at = this.locate(into).pop()
+    const p = at && this.ed.para(at.pa)
+    if (!p || !at.pa.includes('.')) return null
+    const next = [p, ...paras.map((x): Paragraph => ({ ...p, ...x, from: p.from ?? p.pid, orig: [], pb: false, ver: 0, edited: true }))]
+    this.ed.replace([at.pa], next, this.sel(), { history: false, label: 'collab', want: true })
+    return [{ t: 'paras', before: [p], next }]
   }
 
   revert(undo: unknown) {
