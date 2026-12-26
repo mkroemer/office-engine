@@ -34,7 +34,8 @@ DocViewer ─ useDocument ─ DocumentClient ⇄ RPC ⇄ Engine
 ```
 src/core     parsers, DOM-free (runs in worker / Bun)
   crypto     password-protected OOXML: SHA, HMAC and AES decryption, and the two descriptors of [MS-OFFCRYPTO] (no crypto.subtle: it is missing on http://)
-  legacy     .doc / .xls / .ppt (compound file reader + converters), .rtf, OpenDocument → DOCX / XLSX / PPTX
+  legacy     .doc / .xls / .ppt (compound file reader + converters), .rtf, OpenDocument → DOCX / XLSX / PPTX;
+             odf/odt-record.ts + odt-write*.ts write an edited .odt back (`nativeOdf`)
   iwork      Pages / Keynote / Numbers → DOCX / PPTX / XLSX
   visio      Visio drawings (.vsdx) → PPTX
   mail       e-mail messages (.eml, .emlx, .msg, .oft) → DOCX (MIME, Outlook's MAPI properties, compressed RTF)
@@ -68,10 +69,13 @@ A document longer than a browser lets a box scroll (12,000,000 px) is scrolled t
 `e2e/*.spec.ts` drive a fixture app (`e2e/app`, served by Vite with `vite.e2e.config.ts`) in headless Chromium through `playwright-core`, one browser and server per file (`e2e/harness.ts`).
 The app reads `DocViewer` props from the query string (`?src=samples/sample.docx&editable=1&allowDownload=0&onSave=1…`) and records callbacks in `window.__events`; saved files are re-opened with the engine to check what was written.
 
+In CI they run as ten jobs side by side (`.github/workflows/ci.yml`): `bun test --shard=k/10 --timings=e2e/timings.json` deals the spec files out so that each job has about the same share of the time, a file measured as slow alone if need be. `e2e/timings.json` holds how long each file took, in milliseconds. A file it does not name still runs; the shares are only less even. When they have drifted (one job much longer than the others), write the file anew with `bun run test:e2e --timings=e2e/timings.json --update-timings`. A spec file that takes several minutes by itself is the least a job can take: split it.
+
 | Spec                       | Covers                                                                                                                                   |
 |----------------------------|------------------------------------------------------------------------------------------------------------------------------------------|
 | `viewer.spec.ts`           | rendering of the 3 formats, outline, zoom, sheet tabs, thumbnails, slideshow, props, errors                                              |
 | `legacy.spec.ts`           | .doc / .xls / .ppt / .rtf / OpenDocument samples: converted, shown, edited, saved as OOXML                                               |
+| `odt-save.spec.ts`         | .odt edited and saved as .odt (`nativeOdf`): the bytes, File menu, a room joined later                                                   |
 | `docx.spec.ts`             | typing, formatting, styles, lists, colors, fonts, links, tables, images, find & replace, undo                                            |
 | `docx-page.spec.ts`        | page setup: size, orientation, margins, columns; refused values; numbers typed in a locale                                               |
 | `docx-split.spec.ts`       | paragraphs and tables split across pages: layout, caret, editing, header rows                                                            |

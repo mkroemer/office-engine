@@ -34,6 +34,23 @@ export interface CommentRange {
   quote: string
 }
 
+/** the paragraphs a comment being written is in, as they read when its range was taken */
+export type CommentParas = { pid: number; k: number; text: string }[]
+
+/**
+ * Whether those paragraphs are untouched: the same ones, one after the other, each reading the same. `now` finds one
+ * in the document as it is. Nothing is inferred from a text that changed: other text can look like the commented words.
+ */
+export function untouched(was: CommentParas, now: (pid: number, k: number) => { pa: string; text: string } | undefined): boolean {
+  let first = ''
+  return was.every((w, i) => {
+    const p = now(w.pid, w.k)
+    if (!p || p.text !== w.text || (i && p.pa !== shiftPa(first, i))) return false
+    first ||= p.pa
+    return true
+  })
+}
+
 /** where a comment thread is in the document */
 export interface CommentPlace {
   /** first paragraph (block address) holding its text, and the offset there */
@@ -556,6 +573,8 @@ export class DocxEditor implements RichHost<Paragraph> {
   replace(pas: string[], next: Paragraph[], sel: Sel, opts: ReplaceOpts & { history?: boolean; want?: boolean } = {}): void {
     const before = pas.map((pa) => this.para(pa)!)
     if (before.some((b) => !b)) return
+    // where in the paragraph what the edit replaces ends: where the caret was, for a letter typed
+    const end = opts.keep && plen(before[before.length - 1].runs as RRun[]) - opts.keep[1]
     // suggesting: what the edit takes out stays (deleted), what it puts in is marked inserted
     if (this.tracking && opts.history !== false && !UNTRACKED.has(opts.label ?? '')) {
       const r = trackEdit(before, next, pas[0], sel, this.input.caret, { k: 'ins', author: this.author(), date: new Date().toISOString().replace(/\.\d+Z$/, 'Z') })
@@ -584,7 +603,8 @@ export class DocxEditor implements RichHost<Paragraph> {
       const label = opts.label ?? 'edit'
       const selBefore = this.input.caret ?? sel
       // same paragraph, not just same address: a collaborator's edit above can bring another paragraph to that address
-      const typing = label === 'type' && last?.label === 'type' && pas.length === 1 && next.length === 1 && last.after.length === 1
+      // (and where the last letter left the caret: moved to another place, it starts another step, as in Word)
+      const typing = label === 'type' && last?.label === 'type' && pas.length === 1 && next.length === 1 && last.after.length === 1 && (end === undefined || end === last.selAfter.f.o)
       // (not one step with typing a collaborator's edit of the paragraph came after: undoing it would take theirs along)
       if (typing && last.pas[0] === pas[0] && last.after[0].pid === before[0].pid && now - last.t < 1500 && !this.editedSince(last, last.after)) {
         last.after = next
@@ -804,6 +824,31 @@ export class DocxEditor implements RichHost<Paragraph> {
     const f = this.paraPos(e)
     if (!a || !f || !quote) return null
     return { a, f, quote: quote.length > QUOTE_MAX ? quote.slice(0, QUOTE_MAX - 1) + '…' : quote }
+  }
+
+  /** the paragraphs `range` is in, as they read now; null when it is in none */
+  commentParas(range: CommentRange): CommentParas | null {
+    const s = this.posOf(range.a)
+    const f = this.posOf(range.f)
+    const r = s && f && this.selectedParas({ a: s, f })
+    if (!r) return null
+    const out: CommentParas = []
+    for (const pa of r.pas) {
+      const d = this.paraPos({ pa, o: 0 })
+      if (!d) return null
+      out.push({ pid: d.pid, k: d.k, text: runsText(this.para(pa)!.runs as RRun[]) })
+    }
+    return out
+  }
+
+  /** which of these paragraphs are `untouched` (one pass over the document for all of them) */
+  parasUntouched(all: CommentParas[]): boolean[] {
+    const places = this.places()
+    const now = (pid: number, k: number) => {
+      const l = places.get(pid)?.[k]
+      return l && { pa: l.pa, text: runsText((l.list[l.index] as Paragraph).runs as RRun[]) }
+    }
+    return all.map((was) => untouched(was, now))
   }
 
   /** marks `range` as covered by comment thread `id` (one undo step); false when its text is gone */

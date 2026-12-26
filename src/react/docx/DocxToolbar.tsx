@@ -110,6 +110,8 @@ export function DocxToolbar(props: {
   onPageSetup?: () => void
   /** opens the header / footer dialog */
   onHeaderFooter?: () => void
+  /** changes cannot be tracked (the file could not hold them) */
+  noTracking?: boolean
   /** a short message for the user (toast) */
   onNotice?: (text: string) => void
 }) {
@@ -242,7 +244,7 @@ export function DocxToolbar(props: {
         {(close) => <GridPicker onPick={(r, c) => (close(), editor.insertTable(r, c))} />}
       </Pop>
       <Btn icon="pageSetup" title={t.docx.pageSetup} disabled={!props.onPageSetup} onClick={() => props.onPageSetup?.()} />
-      <Btn icon="track" title={t.docx.track} active={!!st?.tracking} disabled={dis} onClick={() => editor.setTracking(!editor.tracking)} />
+      <Btn icon="track" title={t.docx.track} active={!!st?.tracking} disabled={dis || props.noTracking} onClick={() => editor.setTracking(!editor.tracking)} />
       <Menu
         title={t.docx.reviewTitle}
         label={t.docx.review}
@@ -304,7 +306,7 @@ export function DocxToolbar(props: {
       <Btn icon="clear" title={kb(t.edit.clearFormat, shortcut('mod+\\'))} disabled={dis} onClick={() => editor.clearFormat()} />
       <Sep />
       {props.onOutline && <Btn icon="outline" title={t.docx.outline} active={props.outline} onClick={props.onOutline} />}
-      <Btn icon="search" title={kb(t.edit.findReplace, shortcut('mod+f'))} onClick={props.onFind} />
+      <Btn icon="search" title={kb(t.edit.findReplace, shortcut('mod+f'))} onClick={props.onFind} leaves />
     </EditorBar>
   )
 }

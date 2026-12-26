@@ -19,7 +19,7 @@ import { Icon, pickFiles } from '../edit/Toolbar'
 import { SlideView, type SlideEditing } from './Slide'
 import { publishLocal, registerHost } from '../../collab/hosts'
 import { initialsOf, type CommentThread } from '../../core/comments'
-import { useCommentsCtl, useCommentsState, type PendingComment, type PlacedThread } from '../comments/Comments'
+import { useCommentsCtl, useCommentsState, type CommentsCtl, type PendingComment, type PlacedThread } from '../comments/Comments'
 import { COMMENT_KEYS } from '../comments/CommentsPanel'
 import { formatCount, formatNumber, useStrings } from '../strings'
 import { cmd, isApple, keyOf, shortcut } from '../common/keys'
@@ -324,6 +324,8 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
     if (editedGone) stopRef.current()
   }, [editedGone])
   useEffect(() => registerHost(client, 'pptx', { endEditing: () => stopRef.current(), flushText: () => editor.flush() }), [client, editor])
+  // (the comments controller, for what changes the list of slides to tell it)
+  const cmRef = useRef<CommentsCtl | null>(null)
   // the slide whose text is being typed, by its part: where it is after the slide list changed in a room
   const editPath = useRef<string | undefined>(undefined)
   editPath.current = editor.active ? meta.slides[editor.slide]?.path : undefined
@@ -337,6 +339,8 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
           // slide keeps its place on the screen. Only when its slide is gone does the editing end.
           const was = editor.slide
           const to = editor.active && editPath.current ? meta.slides.findIndex((s) => s.path === editPath.current) : -1
+          // drafts on a slide that is gone are told now, before another slide can take its part's name
+          cmRef.current?.changed()
           resetSlides(client)
           setSelected(null)
           if (editor.active && to < 0) stopRef.current()
@@ -531,6 +535,7 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
     setSelected(null)
     const next = await client.call('pptx.slides', op)
     Object.assign(meta, next)
+    cmRef.current?.changed()
     resetSlides(client)
     viewer.setDirty(true)
     // the slide list changes go through the same undo as shape edits
@@ -549,6 +554,7 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
       // the slide list changed: every slide is read again
       stopEditing()
       Object.assign(meta, r.meta)
+      cmRef.current?.changed()
       resetSlides(client)
       setSlidesVer((v) => v + 1)
     }
@@ -765,6 +771,7 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
 
   // ---- comments: a thread points at a point of a slide ----
   const cm = useCommentsCtl()
+  cmRef.current = cm
   const cmState = useCommentsState(cm)
   const commentAt = (i: number, x: number, y: number): PendingComment | null => {
     const s = meta.slides[i]
@@ -797,6 +804,11 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
         }
         return out.sort((a, b) => a.k[0] - b.k[0] || a.k[1] - b.k[1] || a.k[2] - b.k[2])
       },
+      locate: (drafts) => drafts.map((p) => {
+        const a = p.at
+        const i = a && 'slide' in a ? meta.slides.findIndex((s) => s.path === a.slide) : -1
+        return i >= 0 ? { quote: cm.t.pptx.slideNumber(meta.firstNumber + i, cm.t.locale), at: a } : null
+      }),
       reveal: (id) => {
         const t = cm.threads().find((x) => x.root.id === id)
         const x = t && slideOf(t)
@@ -820,6 +832,19 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
   }, [cm, cmState])
 
   // ---- slideshow keys ----
+  // when the show ends the editor is on the slide last shown. The view is still the size the full screen gave it at that
+  // moment and takes its own back a little later, so the slide is gone to again while the sizes settle
+  const shownLast = useRef<{ slide: number; until: number } | null>(null)
+  const endShow = (slide: number) => {
+    shownLast.current = { slide, until: performance.now() + 1000 }
+    setPresenting(null)
+    setSelected(null)
+  }
+  useEffect(() => {
+    const to = shownLast.current
+    if (presenting !== null || !to || performance.now() > to.until) return
+    go(to.slide)
+  }, [presenting, pitch, size.h]) // eslint-disable-line react-hooks/exhaustive-deps
   // the keyboard comes back to the slides when the show ends (left on the page, the next F5 would be the browser's)
   const wasPresenting = useRef(false)
   useEffect(() => {
@@ -1028,7 +1053,7 @@ export function PptxView({ client, onStatus, initialZoom = 'fit', thumbnails = t
           />
         )}
         {ctxMenu && <ContextMenu x={ctxMenu.x} y={ctxMenu.y} items={ctxMenu.items} onClose={() => setCtxMenu(null)} />}
-        {presenting !== null && <Presenter client={client} meta={meta} start={presenting} onClose={() => setPresenting(null)} />}
+        {presenting !== null && <Presenter client={client} meta={meta} start={presenting} onClose={endShow} />}
       </div>
     </div>
   )

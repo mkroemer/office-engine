@@ -2,6 +2,7 @@
  * Regressions from the QA pass of 18/11/2026 on v0.14.0 (ids as in its report: C1…C21 critical, P1-/P2-/N1- per tester).
  */
 import { describe, expect, test } from 'bun:test'
+import { findAll } from '../src/core/find'
 import { at, book, openBook, rows } from './xlsx-builder'
 
 const cellsOf = (xml: string, r: number) => [...(new RegExp(`<row r="${r}"[^>]*>(.*?)</row>`).exec(xml)?.[1] ?? '').matchAll(/<c r="([A-Z]+\d+)"/g)].map((m) => m[1])
@@ -762,6 +763,64 @@ describe('xlsx: sorting a selection (N1-008, P2-035)', () => {
   })
 })
 
+describe('xlsx: sorting inside a table with a total row (#415)', () => {
+  const R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+  // a title, the table B3:D7 under it (header, three rows, totals) and a note in the column beside it
+  const mk = () =>
+    book({
+      sheets: [
+        {
+          name: 'S',
+          rows: rows([
+            [null, 'Stock'],
+            [],
+            [null, 'Item', 'Qty', 'Line'],
+            [null, 'Alpha', 2, { f: 'T[[#This Row],[Qty]]*30', v: 60 }, 'note'],
+            [null, 'Gamma', 4, { f: 'T[[#This Row],[Qty]]*30', v: 120 }],
+            [null, 'Beta', 3, { f: 'T[[#This Row],[Qty]]*30', v: 90 }],
+            [null, 'Total', { f: 'SUBTOTAL(109,T[Qty])', v: 9 }, { f: 'SUBTOTAL(109,T[Line])', v: 270 }],
+          ]),
+          tail: '<tableParts count="1"><tablePart r:id="rId1"/></tableParts>',
+        },
+      ],
+      parts: {
+        'xl/worksheets/_rels/sheet1.xml.rels': `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${R}/table" Target="../tables/table1.xml"/></Relationships>`,
+        'xl/tables/table1.xml':
+          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="T" displayName="T" ref="B3:D7" totalsRowCount="1"><autoFilter ref="B3:D6"/><tableColumns count="3"><tableColumn id="1" name="Item"/><tableColumn id="2" name="Qty"/><tableColumn id="3" name="Line"/></tableColumns></table>',
+      },
+      types: '<Override PartName="/xl/tables/table1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/>',
+    })
+  const table = { range: { r0: 2, c0: 1, r1: 5, c1: 3 }, header: true }
+
+  test('the range is the table less its totals, from a cell, a column or the whole table', async () => {
+    const o = await openBook(await mk())
+    for (const picked of [
+      { r0: 3, c0: 2, r1: 3, c1: 2 },
+      { r0: 6, c0: 1, r1: 6, c1: 1 },
+      { r0: 0, c0: 2, r1: 1_048_575, c1: 2 },
+      { r0: 2, c0: 1, r1: 6, c1: 3 },
+    ]) {
+      expect(await o.engine.call('xlsx.region', [0, picked])).toEqual(table)
+    }
+    // outside its columns: the block of filled cells, as before
+    expect(await o.engine.call('xlsx.region', [0, { r0: 3, c0: 4, r1: 3, c1: 4 }])).toMatchObject({ range: { c0: 1, c1: 4, r1: 6 } })
+  })
+
+  test('sorted so, the total row stays and the calculated column keeps its values', async () => {
+    const o = await openBook(await mk())
+    // as the view does it: the rows of the region under its header
+    const { range } = (await o.engine.call('xlsx.region', [0, { r0: 3, c0: 2, r1: 3, c1: 2 }])) as typeof table
+    await o.engine.call('xlsx.sheetOp', [0, { op: 'sort', range: { ...range, r0: range.r0 + 1 }, col: 2, desc: true }])
+    const shown = async (r: number) => [await o.shown(0, r, 1), await o.shown(0, r, 2), await o.shown(0, r, 3)]
+    expect([await shown(3), await shown(4), await shown(5), await shown(6)]).toEqual([
+      ['Gamma', '4', '120'],
+      ['Beta', '3', '90'],
+      ['Alpha', '2', '60'],
+      ['Total', '9', '270'],
+    ])
+  })
+})
+
 describe('xlsx: what points at cells follows them (P2-009, P2-010, P2-011)', () => {
   const R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
   const mk = () =>
@@ -960,6 +1019,55 @@ describe('xlsx: sheets, replace (P2-011 links, P2-018, P2-019, P2-023 / N1-017)'
     await o.engine.call('xlsx.replace', [0, 'abc', "$'X$`"])
     await o.engine.call('xlsx.replace', [0, 'USD', '$1'])
     expect([await o.shown(0, 0, 0), await o.shown(0, 1, 0), await o.shown(0, 2, 0)]).toEqual(['$&$&', "$'X$`", '$1 5'])
+  })
+
+  test('Find and Replace take an accented letter for the same one, stored composed or decomposed', async () => {
+    const nfc = 'Hà Nội'.normalize('NFC')
+    const nfd = nfc.normalize('NFD')
+    const o = await openBook(await book({ sheets: [{ name: 'S', rows: rows([[nfd], [nfc], [`${nfd}, x${nfd.toUpperCase()} y`], ['Ha Noi']]) }] }))
+    const found = async (q: string, opts = {}) => ((await o.engine.call('xlsx.find', [0, q, opts])) as any[]).map((m) => m.r)
+    for (const q of [nfc, nfd]) {
+      expect(await found(q)).toEqual([0, 1, 2])
+      expect(await found(q.toUpperCase(), { matchCase: true })).toEqual([2])
+      expect(await found(q, { whole: true })).toEqual([0, 1])
+    }
+    // an accent is not dropped: a letter without it is another one
+    expect(await found('Ha Noi')).toEqual([3])
+    await o.engine.call('xlsx.replace', [0, nfc, 'Huế', { matchCase: true }, { r: 2, c: 0 }])
+    expect(await o.shown(0, 2, 0)).toBe(`Huế, x${nfd.toUpperCase()} y`)
+    await o.engine.call('xlsx.replace', [0, nfc, 'Huế'])
+    await o.engine.call('xlsx.replace', [0, 'HUẾ'.normalize('NFD'), 'Vinh', { whole: true }])
+    expect([await o.shown(0, 0, 0), await o.shown(0, 1, 0), await o.shown(0, 2, 0), await o.shown(0, 3, 0)]).toEqual(['Vinh', 'Vinh', 'Huế, xHuế y', 'Ha Noi'])
+  })
+
+  test('Replace leaves the marks that do not compose with the letter it found', async () => {
+    const cells = ['\u0e01\u0e34\u0e19', '\u0915\u0940', 'x\u0302 e\u0301\u0e34', 'q\u0307\u0323', 'e\u0301']
+    const o = await openBook(await book({ sheets: [{ name: 'S', rows: rows(cells.map((c) => [c])) }] }))
+    // Thai and Devanagari vowel signs, a circumflex on x, marks stored out of order on q
+    for (const q of ['\u0e01', '\u0915', 'x', 'q', '\u00e9']) await o.engine.call('xlsx.replace', [0, q, 'X'])
+    // a letter whose accent composes is another letter
+    await o.engine.call('xlsx.replace', [0, 'e', '!'])
+    expect(await Promise.all(cells.map((_, r) => o.shown(0, r, 0)))).toEqual(['X\u0e34\u0e19', 'X\u0940', 'X\u0302 X\u0e34', 'X\u0307\u0323', 'X'])
+  })
+
+  test('Find and Replace take the two small sigmas for one letter, as the capital is', async () => {
+    const cells = ['ΟΔΟΣ', 'οδος', 'Οδός Αθηνάς', 'Οδός Αθηνάς'.normalize('NFD'), 'ΣΟΦΟΣ']
+    const o = await openBook(await book({ sheets: [{ name: 'S', rows: rows(cells.map((c) => [c])) }] }))
+    const found = async (q: string, opts: object = {}) => ((await o.engine.call('xlsx.find', [0, q, opts])) as any[]).map((m) => m.r)
+    expect(await found('οδος')).toEqual([0, 1])
+    expect(await found('ΟΔΟΣ', { whole: true })).toEqual([0, 1])
+    expect(await found('ΟΔΌΣ')).toEqual([2, 3])
+    expect(await found('ς', { matchCase: true })).toEqual([1, 2, 3])
+    for (const q of ['οδος', 'ΟΔΌΣ', 'σοφοσ']) await o.engine.call('xlsx.replace', [0, q, 'X'])
+    expect(await Promise.all(cells.map((_, r) => o.shown(0, r, 0)))).toEqual(['X', 'X', 'X Αθηνάς', 'X Αθηνάς'.normalize('NFD'), 'X'])
+  })
+
+  test('a letter under hundreds of marks is found without cutting it mark by mark', () => {
+    const text = 'a' + '\u0323\u0301'.repeat(400) + ' b'
+    const t = performance.now()
+    for (let i = 0; i < 20; i++) expect(findAll(text, 'b')).toEqual([[802, 803]])
+    expect(performance.now() - t).toBeLessThan(1000)
+    expect(findAll(text, 'A' + '\u0323\u0301'.repeat(400))).toEqual([[0, 801]])
   })
 
   test('the last sheet that shows is not deleted; a deleted sheet takes the calculation chain with it', async () => {

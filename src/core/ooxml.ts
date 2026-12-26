@@ -69,7 +69,7 @@ export class Part {
   private links = new Map<string, string>()
   constructor(readonly path: string) {}
 
-  /** relationship id of a target, the same one for the same target (relationship types are the officeDocument ones: image, hyperlink…) */
+  /** relationship id of a target, the same one for the same target (relationship types are the officeDocument ones: image, hyperlink…; others by their whole address) */
   rel(type: string, target: string, external = false): string {
     const key = `${type} ${target}`
     let id = this.links.get(key)
@@ -80,7 +80,7 @@ export class Part {
   /** a relationship of its own, whether or not the target has one: for references counted by their position */
   addRel(type: string, target: string, external = false): string {
     const id = `rId${this.rels.length + 1}`
-    this.rels.push(`<Relationship Id="${id}" Type="${REL_NS}/${type}" Target="${escAttr(target)}"${external ? ' TargetMode="External"' : ''}/>`)
+    this.rels.push(`<Relationship Id="${id}" Type="${type.includes(':') ? type : `${REL_NS}/${type}`}" Target="${escAttr(target)}"${external ? ' TargetMode="External"' : ''}/>`)
     return id
   }
 
@@ -174,11 +174,16 @@ export class OoxmlPack {
 
   /** writes the ZIP blob: `[Content_Types].xml` and `_rels/.rels` first, as Office does, then the parts as added */
   pack(extraRootRels = ''): Promise<Blob> {
+    return writeZip(this.parts(extraRootRels), this.mime)
+  }
+
+  /** the files of the package, not packed */
+  parts(extraRootRels = ''): Map<string, PartData> {
     const overrides = [...this.overrides].map(([path, type]) => `<Override PartName="/${path}" ContentType="${type}"/>`).join('')
     const types =
       `${XML_HEAD}<Types xmlns="${CT_NS}"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
       `<Default Extension="xml" ContentType="application/xml"/>${[...this.defaults].join('')}${overrides}</Types>`
-    return writeZip(new Map<string, PartData>([['[Content_Types].xml', types], ['_rels/.rels', rootRelsXml(this.main, extraRootRels)], ...this.files]), this.mime)
+    return new Map<string, PartData>([['[Content_Types].xml', types], ['_rels/.rels', rootRelsXml(this.main, extraRootRels)], ...this.files])
   }
 }
 

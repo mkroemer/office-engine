@@ -43,10 +43,17 @@ jobs:
           npm pack --dry-run
           for pkg in packages/*; do (cd "$pkg" && npm pack --dry-run); done
 
+  # The browser tests run as ten jobs side by side, about four minutes each: as one job they took 25 of the 30 minutes
+  # a job may take, and more with every new spec. `bun test --shard` deals the spec files out by how long each took
+  # (`e2e/timings.json`), so a new spec file needs nothing here.
   e2e:
-    name: Browser tests
+    name: Browser tests (${{ matrix.shard }}/10)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     steps:
       - uses: actions/checkout@v7
 
@@ -68,6 +75,6 @@ jobs:
           python scripts/fixtures.py --large-deck
 
       - run: bun run build
-      - run: set -o pipefail; bun run test:e2e --retry=1 2>&1 | tee e2e.log
+      - run: set -o pipefail; bun run test:e2e --shard=${{ matrix.shard }}/10 --timings=e2e/timings.json --retry=1 2>&1 | tee e2e.log
       - if: success() || failure()
         run: bash scripts/retried.sh e2e.log

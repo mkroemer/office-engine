@@ -701,6 +701,10 @@ export const en = {
     hideSlide: 'Hide slide',
     insertTextBox: 'Insert text box',
     presentFrom: 'Present from this slide',
+    endShow: 'End show',
+    previousSlide: 'Previous slide',
+    nextSlide: 'Next slide',
+    endOfShow: 'End of slide show, click to exit',
     lineSpacing: 'Line spacing',
     fillColor: 'Fill color',
     borderColor: 'Border color',
@@ -767,6 +771,9 @@ export const en = {
     deleteThreadText: 'The comment and its replies are removed for everyone.',
     saveFailed: (message: string) => `Couldn't save the comment: ${message}`,
     textGone: 'The commented text is no longer there',
+    openDraft: 'Open draft',
+    unplaced: 'Select where this comment belongs, then choose Comment again.',
+    unsent: 'Unsent draft',
   },
 
   collab: {

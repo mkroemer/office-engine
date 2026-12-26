@@ -697,6 +697,10 @@ export const zhCn: Strings = {
     hideSlide: '隐藏幻灯片',
     insertTextBox: '插入文本框',
     presentFrom: '从此幻灯片开始放映',
+    endShow: '结束放映',
+    previousSlide: '上一张幻灯片',
+    nextSlide: '下一张幻灯片',
+    endOfShow: '放映结束，单击退出',
     lineSpacing: '行距',
     fillColor: '填充颜色',
     borderColor: '边框颜色',
@@ -763,6 +767,9 @@ export const zhCn: Strings = {
     deleteThreadText: '该批注及其回复将对所有人删除。',
     saveFailed: (message: string) => `无法保存批注：${message}`,
     textGone: '被批注的文本已不存在',
+    openDraft: '打开草稿',
+    unplaced: '请选中此批注应在的位置，然后再次选择“添加批注”。',
+    unsent: '未发送的草稿',
   },
 
   collab: {

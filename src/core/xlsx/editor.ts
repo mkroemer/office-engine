@@ -10,6 +10,7 @@ import {
   clone, el, escAttr, escText, relIdAttrs, getAttr, isNode, kidOf, kidsOf, local, parseRaw, prefixOf, rootEl, serialize, setAttr, setOrdered, textContent,
   type RChild, type RNode,
 } from '../raw'
+import { comparable, findAll } from '../find'
 import { decodeEntities, parseXml } from '../xml'
 import { BUILTIN_FORMATS, isDateFormat } from './numfmt'
 import { readTyped, type TypedNumber } from '../number-input'
@@ -62,6 +63,8 @@ export interface Change {
   sheet: number
   cells: CellChange[]
   range: Range
+  /** `range` stands for the sheet or its filter, not for cells that changed (see `XlsxEditResult.sheetwide`) */
+  sheetwide?: boolean
   /**
    * what the change did to the layout (merges, sizes, hidden rows, panes, filter): only the keys it touched, each with its
    * value before and after (see `layout.ts`: undoing puts back those keys and leaves what others set on the others)
@@ -105,6 +108,7 @@ export type XEntry = [type: number, value: unknown, style: number, text?: string
 export interface XRec {
   sheet: string
   range: Range
+  sheetwide?: boolean
   cells: { key: number; prev: XEntry | null; next: XEntry | null; prevF?: string; nextF?: string; prevD?: boolean; nextD?: boolean }[]
   lay?: LayoutDelta
   rules?: { sheet: string; range?: Range; before: DataValidation[]; after: DataValidation[] }[]
@@ -1286,7 +1290,7 @@ export class XlsxEditor {
     this.apply(d, ch.cells, which)
     if (ch.lay) applyDelta(d, ch.lay, which)
     const recalc = ch.full || ch.others?.length || ch.sort ? this.recalcAll() : ch.filtered ? [...new Set([...this.lastRecalc, ...this.recalcFiltered()])] : this.lastRecalc
-    return { sheet: ch.sheet, range: ch.range, layout: ch.full || ch.lay ? this.layout(ch.sheet) : undefined, recalc, ...(this.lastGrown ? { grown: this.lastGrown } : {}) }
+    return { sheet: ch.sheet, range: ch.range, ...(ch.sheetwide ? { sheetwide: true } : {}), layout: ch.full || ch.lay ? this.layout(ch.sheet) : undefined, recalc, ...(this.lastGrown ? { grown: this.lastGrown } : {}) }
   }
 
   undo(): XlsxEditResult | null {
@@ -1358,6 +1362,7 @@ export class XlsxEditor {
       sheet: ch.sheet,
       cells,
       range: ch.range,
+      sheetwide: ch.sheetwide,
       // (only the keys the change touched, and only those that still hold what it left there: see `restoreDelta`)
       lay: ch.lay && restoreDelta(d, ch.lay, which),
       full: ch.full ? { before: snapshot(d), after: which === 'prev' ? ch.full.before : ch.full.after } : undefined,
@@ -1467,6 +1472,7 @@ export class XlsxEditor {
     if (ch.sort) out.sort = ch.sort
     if (ch.cm) out.cm = ch.cm
     if (ch.filtered) out.filtered = true
+    if (ch.sheetwide) out.sheetwide = true
     return out
   }
 
@@ -1621,6 +1627,7 @@ export class XlsxEditor {
       ch.cm = { before: was, after: now }
     }
     if (x.filtered) ch.filtered = true
+    if (x.sheetwide) ch.sheetwide = true
     if (!ok) return undefined
     // (a sheet read by pages: the rows of the change are in memory before it is applied)
     const d = this.sheet(sheet)
@@ -1714,9 +1721,9 @@ export class XlsxEditor {
     const lay = (fn: () => void, range = all): XlsxEditResult => {
       const before = layoutState(d)
       fn()
-      const ch: Change = { sheet, cells: [], range, lay: layoutDelta(before, layoutState(d)) }
+      const ch: Change = { sheet, cells: [], range, ...(range === all ? { sheetwide: true } : {}), lay: layoutDelta(before, layoutState(d)) }
       this.newStep(ch)
-      return { sheet, range, layout: this.layout(sheet) }
+      return { sheet, range, ...(range === all ? { sheetwide: true } : {}), layout: this.layout(sheet) }
     }
     switch (op.op) {
       case 'insertRows':
@@ -1746,7 +1753,7 @@ export class XlsxEditor {
         const cm = this.shiftComments(this.wb.sheets[sheet].path, axis, op.at, delta)
         this.formulaTouched = true
         const recalc = this.recalcAll()
-        const ch: Change = { sheet, cells: [], range: all, full: { before, after: snapshot(d) }, cm }
+        const ch: Change = { sheet, cells: [], range: all, sheetwide: true, full: { before, after: snapshot(d) }, cm }
         // the lists of the other sheets that name cells of this one
         for (const o of others) {
           if (o.d === d || !o.d.validations.length) continue
@@ -1764,7 +1771,7 @@ export class XlsxEditor {
           ch.book = { before: book, after: { names: this.wb.names, tables: this.wb.tables, pivots: this.wb.pivots } }
         }
         this.newStep(ch)
-        return { sheet, range: all, layout: this.layout(sheet), recalc }
+        return { sheet, range: all, sheetwide: true, layout: this.layout(sheet), recalc }
       }
       case 'merge':
       case 'unmerge': {
@@ -1932,7 +1939,7 @@ export class XlsxEditor {
     d.filter = next && { ...next }
     d.filterCols = cols
     d.dirtyFilter = true
-    this.newStep({ sheet, cells: [], range, lay: layoutDelta(before, layoutState(d)), filtered: true })
+    this.newStep({ sheet, cells: [], range, sheetwide: true, lay: layoutDelta(before, layoutState(d)), filtered: true })
     const filtered: [number, number][] = []
     for (let i = 0; i < n && filtered.length <= FILTER_RUNS_MAX; i++) {
       if (!hide[i]) continue
@@ -1994,6 +2001,10 @@ export class XlsxEditor {
    */
   async region(sheet: number, range: Range): Promise<{ range: Range; header: boolean }> {
     const d = this.sheet(sheet)
+    // inside a table (in its columns, over its rows) it is the table, less its total row, which stays where it is
+    const on = this.wb.sheets[sheet]?.name
+    const [t, more] = this.wb.tables.filter((t) => t.sheet === on && range.c0 >= t.c0 && range.c1 <= t.c1 && range.r0 <= t.r1 && range.r1 >= t.r0)
+    if (t && !more) return { range: { r0: t.r0, c0: t.c0, r1: t.r1 - t.totals, c1: t.c1 }, header: t.headers > 0 }
     const last = Math.max(d.maxRow, d.rows.length - 1)
     const R: Range = { r0: Math.min(range.r0, Math.max(0, last)), c0: Math.min(range.c0, Math.max(0, d.maxCol)), r1: Math.min(range.r1, Math.max(0, last)), c1: Math.min(range.c1, Math.max(0, d.maxCol)) }
     R.r1 = Math.max(R.r0, R.r1)
@@ -2201,15 +2212,20 @@ export class XlsxEditor {
   async replace(sheet: number, query: string, by: string, opts: FindOptions = {}, at?: { r: number; c: number }): Promise<XlsxEditResult | null> {
     await this.ready()
     const d = this.sheet(sheet)
-    const re = new RegExp(opts.whole ? `^${escRe(query)}$` : escRe(query), opts.matchCase ? 'g' : 'gi')
+    const q = comparable(query, opts.matchCase)
     const inputs: CellInput[] = []
     const cells = at ? [at] : await this.wb.find(sheet, query, opts, 1e9)
     for (const { r, c } of cells) {
       const f = d.formulas.get(r * MAX_COL + c)
       const raw = opts.formulas && f ? '=' + f : (await this.wb.cell(sheet, r, c, false))?.value
       if (raw === undefined || (f && !opts.formulas)) continue
-      // (the text to put, as it is: "$&" and "$1" mean nothing here)
-      const next = raw.replace(re, () => by)
+      let next = raw
+      if (opts.whole) {
+        if (comparable(raw, opts.matchCase) === q) next = by
+      } else {
+        // from the last match on, so that the positions of the others stay
+        for (const [from, to] of findAll(raw, query, Infinity, opts.matchCase).reverse()) next = next.slice(0, from) + by + next.slice(to)
+      }
       if (next !== raw) inputs.push({ r, c, input: next })
     }
     return inputs.length ? this.setCells(sheet, inputs) : null
@@ -3787,5 +3803,3 @@ class RowPatcher {
 const bare = (row: RNode) => row.c.every((c) => !isNode(c) && !c.trim()) && /^\s*r="\d+"\s*$/.test(row.a)
 
 const localName = (q: string) => q.slice(q.indexOf(':') + 1)
-
-const escRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')

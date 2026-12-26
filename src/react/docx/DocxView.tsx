@@ -15,12 +15,12 @@ import { PromptDialog, Toast, type PromptSpec } from '../common/Dialog'
 import { domFromPos, getSel, opInsert, paraRanges, posFromDom, selPoints } from '../edit/input'
 import { download, Icon, pickFiles } from '../edit/Toolbar'
 import { runsText, type RRun, type Sel } from '../edit/rich'
-import { DocxEditor, type CommentRange, type DocState, type FormatState } from './DocxEditor'
-import { markCss, useCommentsCtl, useCommentsState, type CommentHost, type PlacedThread } from '../comments/Comments'
+import { DocxEditor, type CommentParas, type CommentRange, type DocState, type FormatState } from './DocxEditor'
+import { markCss, useCommentsCtl, useCommentsState, type CommentHost, type CommentsCtl, type PlacedThread } from '../comments/Comments'
 import { COMMENT_KEYS } from '../comments/CommentsPanel'
 import { DocxToolbar, styleChoices, type ImageActions } from './DocxToolbar'
 import { FindBar, type Match } from './FindBar'
-import { findAll } from './find'
+import { findAll } from '../../core/find'
 import { swapHighlight } from './highlight'
 import { HeaderFooterDialog } from './HeaderFooterDialog'
 import { PageSetupDialog } from './PageSetupDialog'
@@ -96,6 +96,8 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
   const [pageDlg, setPageDlg] = useState(false)
   /** header / footer dialog, opened on that part */
   const [hfDlg, setHfDlg] = useState<HFKind | null>(null)
+  // an OpenDocument file saved as one: its page styles, headers and footers are kept as they are, changes are not tracked
+  const nativeOdt = client.info?.ext === 'odt'
   const openHF = useCallback((k: HFKind) => setHfDlg(k), [])
   const [done, setDone] = useState<{ error?: string } | null>(null)
   const [zoom, setZoom] = useState<Zoom>(initialZoom)
@@ -103,7 +105,16 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
   const scroll = useLongScroll(scrollRef, '.de-page')
   const pagesRef = useRef<HTMLDivElement>(null)
   const [domSel, setDomSel] = useState<number[]>([])
-  const editor = useMemo(() => new DocxEditor(client, st, bump), [client, st, bump])
+  // (the comments controller, for the editor to tell of each change as it is made)
+  const cmRef = useRef<CommentsCtl | null>(null)
+  const editor = useMemo(
+    () =>
+      new DocxEditor(client, st, () => {
+        cmRef.current?.changed()
+        bump()
+      }),
+    [client, st, bump],
+  )
   const colResize = useCallback((bi: number, cols: number[]) => editor.setColumnWidths(bi, cols), [editor])
   const isEditing = viewer.editable && !!done && !done.error
   const [find, setFind] = useState<{ open: boolean; q: string; idx: number; tick: number }>({ open: false, q: '', idx: 0, tick: 0 })
@@ -953,6 +964,7 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
 
   // ---- comments: threads mark their text; the panel asks the editor where they are ----
   const cm = useCommentsCtl()
+  cmRef.current = cm
   // tracked changes are signed like comments: the collaboration user, else "Me"
   editor.author = () => cm?.me.name ?? 'Me'
   const cmState = useCommentsState(cm)
@@ -986,6 +998,14 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
         return r ? { quote: r.quote, range: r } : null
       },
       attach: (id, p) => editor.markComment(id, p.range as CommentRange),
+      keep: (p) => editor.commentParas(p.range as CommentRange),
+      // (a draft in the open box is not looked at: it is posted by the range taken when it was started. One put away has
+      // a place only while its paragraphs read as they did then)
+      locate: (drafts) => {
+        const away = drafts.filter((d) => d.away && d.kept)
+        const same = away.length ? editor.parasUntouched(away.map((d) => d.kept as CommentParas)) : []
+        return drafts.map((d) => (!d.away || same[away.indexOf(d)] ? d : null))
+      },
       placed: (threads) => {
         const places = editor.commentPlaces()
         const order = new Map([...places.keys()].map((id, i) => [id, i]))
@@ -1003,7 +1023,9 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
   const cmMarks = cm ? cm.threads().filter((t) => !t.root.done || t.root.id === cmState.active).map((t) => t.root.id) : []
   // the text a thread being written covers stays highlighted while the box has the focus
   useIsoLayoutEffect(() => {
-    const range = cmState.draft?.range as CommentRange | undefined
+    // (a draft that is not shown, or has no place, marks nothing)
+    const draft = cmState.open && cm?.canComment && !cmState.draft?.unplaced ? cmState.draft : null
+    const range = draft?.range as CommentRange | undefined
     const root = pagesRef.current
     const a = range && editor.posOf(range.a)
     const f = range && editor.posOf(range.f)
@@ -1234,7 +1256,7 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
                 docStyle={docStyle}
                 editing={isEditing}
                 colResize={colResize}
-                onHF={isEditing && done ? openHF : undefined}
+                onHF={isEditing && done && !nativeOdt ? openHF : undefined}
                 lines={st.lines}
                 avail={availPx}
               />
@@ -1306,8 +1328,9 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
           painter={painter}
           onLink={askLink}
           image={imageActions}
-          onPageSetup={done ? () => setPageDlg(true) : undefined}
-          onHeaderFooter={done ? () => setHfDlg('header') : undefined}
+          onPageSetup={done && !nativeOdt ? () => setPageDlg(true) : undefined}
+          onHeaderFooter={done && !nativeOdt ? () => setHfDlg('header') : undefined}
+          noTracking={nativeOdt}
           onNotice={setToast}
         />
       )}
