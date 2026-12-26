@@ -13,6 +13,8 @@ export function FindBar(props: {
   query: string
   index: number
   count: number
+  /** there are more matches than `count` */
+  more?: boolean
   editable: boolean
   onQuery: (q: string) => void
   onNav: (d: 1 | -1) => void
@@ -48,7 +50,7 @@ export function FindBar(props: {
             }
           }}
         />
-        <span className="de-find-count">{props.query ? (props.count ? `${Math.min(props.index + 1, props.count)} / ${props.count}` : '0 / 0') : ''}</span>
+        <span className="de-find-count">{props.query ? (props.count ? `${Math.min(props.index + 1, props.count)} / ${props.count}${props.more ? '+' : ''}` : '0 / 0') : ''}</span>
         <Btn icon="up" title={t.find.prev} onClick={() => props.onNav(-1)} disabled={!props.count} />
         <Btn icon="down" title={t.find.next} onClick={() => props.onNav(1)} disabled={!props.count} />
         {props.editable && <Btn icon="replace" title={t.find.replace} active={showRep} onClick={() => setShowRep((v) => !v)} />}

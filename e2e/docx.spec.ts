@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
+import { parasToDocx } from '../src/core/convert'
 import { BlobSource } from '../src/core/source'
 import type { Paragraph } from '../src/core/docx/types'
 import { ZipArchive } from '../src/core/zip'
@@ -194,6 +195,27 @@ describe('docx editing', () => {
     const text = (await docxParas((await v.save()).bytes)).map(paraText).join('\n')
     expect(text).not.toMatch(/\bregion\b/)
     expect(text).toContain('area')
+  })
+
+  test('replace all goes past the matches shown', async () => {
+    const paras = Array.from({ length: 5200 }, (_, i) => ({ runs: [{ text: `Alpha item ${i + 1}` }] }))
+    const bytes = Buffer.from(await (await parasToDocx(paras)).arrayBuffer())
+    const v = await viewer({ src: 'gen/long.docx', editable: true, onSave: true }, {
+      setup: (x) => x.page.route('**/gen/long.docx', (r) => r.fulfill({ body: bytes })),
+    })
+    await v.page.locator('.de-ebar').waitFor()
+    await v.btn('Find & replace').click()
+    const count = v.page.locator('.de-find-count')
+    await v.page.locator('.de-find input[aria-label="Find"]').fill('Alpha')
+    await v.page.locator('.de-find-count', { hasText: '1 / 5000+' }).waitFor()
+    await v.btn('Replace').click()
+    await v.page.locator('.de-find input[aria-label="Replace with"]').fill('Omega')
+    await v.page.locator('.de-find button', { hasText: 'All' }).click()
+    await v.page.locator('.de-find-count', { hasText: '0 / 0' }).waitFor()
+    expect(await count.innerText()).toBe('0 / 0')
+    const text = (await docxParas((await v.save()).bytes)).map(paraText)
+    expect(text.filter((t) => t.startsWith('Omega item ')).length).toBe(5200)
+    expect(v.errors).toEqual([])
   })
 
   test('context menu offers clipboard and insert actions', async () => {

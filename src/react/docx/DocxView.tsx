@@ -40,6 +40,8 @@ const GAP = 16
 const PAD = 24
 // Stay below browser element-height limits, as the spreadsheet view does.
 const MAX_SCROLL_PX = 12_000_000
+/** matches of Find kept to be shown and stepped through */
+const MAX_SHOWN_MATCHES = 5000
 
 const started = new WeakSet<DocumentClient>()
 
@@ -601,12 +603,10 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
   })
 
   // ---- find ----
-  const matches = useMemo<Match[]>(() => {
-    const q = find.q
-    if (!find.open || !q) return []
+  const collectMatches = (q: string, max: number): Match[] => {
     const out: Match[] = []
     const scan = (p: Paragraph, pa: string, bi: number) => {
-      for (const [a, b] of findAll(runsText(p.runs as RRun[]), q, 5000 - out.length)) out.push({ pa, a, b, bi })
+      for (const [a, b] of findAll(runsText(p.runs as RRun[]), q, max - out.length)) out.push({ pa, a, b, bi })
     }
     st.blocks.forEach((b, bi) => {
       if (editable(b)) scan(b, String(bi), bi)
@@ -614,8 +614,15 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
         b.rows.forEach((r, ri) => r.cells.forEach((c, ci) => c.blocks.forEach((x, pi) => editable(x) && scan(x, `${bi}.${ri}.${ci}.${pi}`, bi))))
     })
     return out
+  }
+  // the matches shown: one more than the limit tells that the list is cut
+  const found = useMemo<Match[]>(
+    () => (find.open && find.q ? collectMatches(find.q, MAX_SHOWN_MATCHES + 1) : []),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [find.q, find.open, version])
+    [find.q, find.open, version],
+  )
+  const moreMatches = found.length > MAX_SHOWN_MATCHES
+  const matches = useMemo(() => (moreMatches ? found.slice(0, MAX_SHOWN_MATCHES) : found), [found, moreMatches])
 
   const gotoMatch = (idx: number) => {
     const m = matches[idx]
@@ -1242,6 +1249,7 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
           query={find.q}
           index={find.idx}
           count={matches.length}
+          more={moreMatches}
           editable={isEditing}
           onQuery={(q) => {
             dropJump()
@@ -1251,7 +1259,8 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
           onClose={() => setFind({ open: false, q: find.q, idx: 0 })}
           onReplace={(text, all) => {
             if (!matches.length) return
-            if (all) [...matches].reverse().forEach((m) => replaceMatch(m, text))
+            // (all: over the whole document, not only the matches shown)
+            if (all) collectMatches(find.q, Infinity).reverse().forEach((m) => replaceMatch(m, text))
             else replaceMatch(matches[Math.min(find.idx, matches.length - 1)], text)
           }}
         />
