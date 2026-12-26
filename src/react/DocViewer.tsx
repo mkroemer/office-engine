@@ -259,6 +259,7 @@ function Viewer(props: DocViewerProps) {
           label: p.label,
           ok: p.open,
           secret: true,
+          unasked: true,
           onOk: resolve,
           onCancel: () => resolve(null),
         }

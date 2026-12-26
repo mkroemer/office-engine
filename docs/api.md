@@ -545,7 +545,7 @@ const pdfjs = async () => {
 
 A .docx, .xlsx or .pptx encrypted with a password (see [what is read](features.md#password-protected-files)) opens once it is given.
 
-**The viewer** asks for it with the dialog it asks for a PDF file's (your `Dialog`, with `components`), again after a wrong one, also when `headless`. The document is `loading` meanwhile. `onError` is not called for a wrong password; it is called once when the dialog is cancelled, with an error whose `code` is `'password-required'`, and the viewer says that the file is protected.
+**The viewer** asks for it with the dialog it asks for a PDF file's (your `Dialog`, with `components`), again after a wrong one, also when `headless`. The document is `loading` meanwhile. While a field of your page outside the viewer has the focus (the user is typing there when you change `src`), the dialog leaves it there, and takes it when the user clicks or tabs into the viewer. `onError` is not called for a wrong password; it is called once when the dialog is cancelled, with an error whose `code` is `'password-required'`, and the viewer says that the file is protected.
 
 **A saved file has no password**, whatever the one opened had: `onSave` gets an ordinary Office file. The viewer tells the user when the file opens (if it can be saved) and after the first save; `client.info.encrypted` tells you, for a warning of your own or to encrypt the file again on your side:
 
