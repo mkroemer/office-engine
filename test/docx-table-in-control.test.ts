@@ -55,13 +55,12 @@ const shape = (xml: string): string =>
     .replace(/ *([{}<>[\]]) */g, '$1')
     .trim()
 
-/** saves; the file opened again must show what the editor shows (`anyOrder`: the same blocks). The shape of its body */
-async function check(x: Open, anyOrder = false): Promise<string> {
+/** saves; the file opened again must show what the editor shows. The shape of its body */
+async function check(x: Open): Promise<string> {
   await settle(x.ed)
   const saved = await x.client.call('save')
   const again = await editor(saved)
-  const shown = (st: DocState) => (anyOrder ? st.blocks.map(words).sort().join('\n') : order(st.blocks))
-  expect(shown(again.st)).toBe(shown(x.st))
+  expect(order(again.st.blocks)).toBe(order(x.st.blocks))
   again.client.destroy()
   return shape(await bodyOf(saved))
 }
@@ -617,7 +616,7 @@ function randomBody(rnd: () => number): string {
 }
 
 /** one edit, by the numbers drawn; what it was. `tables`: how many the file has (-1: no paragraphs are joined) */
-function randomStep(x: Open, rnd: () => number, tables: number): string {
+function randomStep(x: Open, rnd: () => number): string {
   const pick = <T>(xs: T[]) => xs[Math.floor(rnd() * xs.length)]
   const ps = x.st.blocks.flatMap((b, i) => (b.t === 'p' ? [i] : []))
   const ts = x.st.blocks.flatMap((b, i) => (b.t === 'tbl' ? [i] : []))
@@ -632,8 +631,7 @@ function randomStep(x: Open, rnd: () => number, tables: number): string {
     const bi = pick(ps)
     const n = runsText((x.st.blocks[bi] as Paragraph).runs as RRun[]).length
     const next = x.st.blocks[bi + 1]
-    // (joined only while every table is there: one brought back into joined paragraphs is another matter, #132)
-    if (r < 0.62 && next?.t === 'p' && ts.length === tables) {
+    if (r < 0.62 && next?.t === 'p') {
       opDelete(x.ed, at(bi, n, bi + 1, 0))
       return `join ${bi}`
     }
@@ -645,29 +643,22 @@ function randomStep(x: Open, rnd: () => number, tables: number): string {
   return r < 0.92 ? 'undo' : 'redo'
 }
 
-const tablesOf = (x: Open) => x.st.blocks.filter((b) => b.t === 'tbl').length
-
 // (`CONTROL_SEEDS=2000 bun test test/docx-table-in-control.test.ts -t random` tries more)
 test('random edits, undo and redo: the file has the editor\'s blocks, and its controls again once all is undone', async () => {
   for (let seed = 1; seed <= Number(process.env.CONTROL_SEEDS ?? 60); seed++) {
     const rnd = random(seed)
     const x = await editor(await bareDocx(randomBody(rnd)))
     const steps = [`seed ${seed}: ${order(x.st.blocks)}`]
-    const tables = tablesOf(x)
     try {
       const was = await check(x)
-      let joined = false
       for (let i = 0; i < 12; i++) {
-        steps.push(`${randomStep(x, rnd, tables)} → ${order(x.st.blocks)}`)
-        joined ||= steps[steps.length - 1].startsWith('join')
+        steps.push(`${randomStep(x, rnd)} → ${order(x.st.blocks)}`)
         if (rnd() < 0.5) await settle(x.ed)
         if (rnd() < 0.4) await check(x)
       }
       while (x.ed.canUndo) x.ed.undo()
       steps.push('all undone')
-      const now = await check(x)
-      // (paragraphs joined over the edge of a control and split again are both on the one side of it, #132)
-      if (!joined) expect(now).toBe(was)
+      expect(await check(x)).toBe(was)
     } catch (e) {
       throw new Error(`${steps.join('\n')}\n${(e as Error).message}`)
     }
@@ -696,14 +687,14 @@ describe('shared', () => {
   }
 
   /** every copy holds, saves and fingerprints the same document */
-  async function same(copies: Copy[], anyOrder = false): Promise<string> {
+  async function same(copies: Copy[]): Promise<string> {
     await idle(...copies)
-    const now = await check(copies[0], anyOrder)
+    const now = await check(copies[0])
     const digest = await copies[0].client.call('collab.digest')
     const xml = await bodyOf(await copies[0].client.call('save'))
     for (const c of copies.slice(1)) {
       expect(order(c.st.blocks)).toBe(order(copies[0].st.blocks))
-      expect(await check(c, anyOrder)).toBe(now)
+      expect(await check(c)).toBe(now)
       expect(await c.client.call('collab.digest')).toBe(digest)
       expect(await bodyOf(await c.client.call('save'))).toBe(xml)
     }
@@ -775,12 +766,11 @@ describe('shared', () => {
       const steps = [`seed ${seed}: ${order(a.st.blocks)}`]
       for (let i = 0; i < 10; i++) {
         const x = rnd() < 0.5 ? a : b
-        steps.push(`${x === a ? 'a' : 'b'}: ${randomStep(x, rnd, -1)} → ${order(x.st.blocks)}`)
+        steps.push(`${x === a ? 'a' : 'b'}: ${randomStep(x, rnd)} → ${order(x.st.blocks)}`)
         if (rnd() < 0.5) await Bun.sleep(rnd() * 8)
       }
       try {
-        // (a table one brings back while the other takes away what stood before it is shown elsewhere than saved: #132)
-        await same([a, b, await join(hub, src, 'c')], true)
+        await same([a, b, await join(hub, src, 'c')])
       } catch (e) {
         throw new Error(`${steps.join('\n')}\n${(e as Error).message}`)
       }

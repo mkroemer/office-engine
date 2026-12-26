@@ -7,7 +7,7 @@
  * place in it is a paragraph and an offset. A join takes out the start of a paragraph, an Enter puts one in: a paragraph
  * is there (with its id, its style) as long as its start is, and holds the text from there to the next start.
  */
-import type { Inline, Paragraph } from '../../core/docx/types'
+import type { Inline, ParaDirty, Paragraph } from '../../core/docx/types'
 import { normalize, placeAfter, plen, runsText, sliceRuns, textDiff, type RRun } from '../edit/rich'
 
 /** what a change replaced: `del` characters at `at` of the paragraphs as one text, by `ins` others */
@@ -161,9 +161,11 @@ export function cutOf(before: Paragraph[], next: Paragraph[], [head, tail]: [num
 
 /** `x` as JSON, whatever order its keys were set in */
 const stable = (x: unknown) => JSON.stringify(x, (_, v: unknown) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))) : v))
-const lookOf = (p: Paragraph) => stable([p.sid, p.pd, p.ps])
+const lookOf = (p: Paragraph, pd = p.pd) => stable([p.sid, pd, p.ps])
+/** what the second half of a split paragraph says besides: the page break before the paragraph stays with the first */
+const half = (pd?: ParaDirty): ParaDirty => ({ ...pd, pageBreak: false })
 /** `p` with the style, list and spacing of `like` */
-const withLook = (p: Paragraph, { sid, pd, ps, lst, ilvl, marker, markSz, markFont, code }: Paragraph): Paragraph => ({ ...p, sid, pd, ps, lst, ilvl, marker, markSz, markFont, code })
+const withLook = (p: Paragraph, { sid, pd, ps, lst, ilvl, marker, markSz, markFont, code }: Paragraph): Paragraph => ({ ...p, sid, pd: p.pd?.pageBreak === false ? half(pd) : pd, ps, lst, ilvl, marker, markSz, markFont, code })
 
 /** whether the change of `before` to `next`, besides replacing `cuts`, gave what it kept another look */
 export function relooked(before: Paragraph[], next: Paragraph[], cuts: Cut[]): boolean {
@@ -277,8 +279,9 @@ function texted(e: ParaEdit, old = false): boolean[] {
   const starts = startsOf(e.next.map(textOf))
   let grown = 0
   return e.cuts.map(([at, del, ins]) => {
-    const p = e.next[starts.indexOf(at + grown + 1)]
-    const text = ins > 1 || (ins === 1 && (!p || (old && (!!p.pb || (p.from ?? p.pid) === p.pid))))
+    const j = starts.indexOf(at + grown + 1)
+    const p = e.next[j]
+    const text = ins > 1 || (ins === 1 && (!p || (old && (isPart(e.next.map((q) => q.pid), j) || (p.from ?? p.pid) === p.pid))))
     grown += ins - del
     return text
   })
@@ -400,7 +403,7 @@ function clear(op: ParaEdit, { text, at, part, now }: PutsIn): boolean {
   const grown = op.cuts.slice(0, first).reduce((n, c) => n + c[2] - c[1], 0)
   if (!ins && x <= p && x + del >= p && now.length - place(now) === placeOf(op.before, op.base, x + del)[1]) return true
   const starts = startsOf(op.next.map(textOf))
-  const old = op.next.some((q, j) => starts[j] > x + grown && starts[j] <= x + grown + ins && (q.pb || (q.from ?? q.pid) === q.pid))
+  const old = op.next.some((q, j) => starts[j] > x + grown && starts[j] <= x + grown + ins && (isPart(op.next.map((p) => p.pid), j) || (q.from ?? q.pid) === q.pid))
   return place(now, Math.min(1, at)) >= 0 && x >= p + (place(now) === at && !old ? 0 : 1)
 }
 
@@ -529,8 +532,9 @@ export function below(theirs: Theirs[], pid: number, at: number): boolean {
   const [op, more] = summed(lasting(theirs))
   if (!op || more || 'pid' in op || op.before[0] !== pid || op.cuts.length !== 1) return false
   const [x, del] = op.cuts[0]
-  const made = op.next[startsOf(op.next.map(textOf)).indexOf(x + 1)]
-  return x === at && !del && !!made && !made.pb && (made.from ?? made.pid) !== made.pid
+  const j = startsOf(op.next.map(textOf)).indexOf(x + 1)
+  const made = op.next[j]
+  return x === at && !del && !!made && !isPart(op.next.map((p) => p.pid), j) && (made.from ?? made.pid) !== made.pid
 }
 
 /** the first `n` parts of paragraph `pid`, which page breaks cut, as the first of `theirs` that is of it found them */
@@ -681,7 +685,7 @@ export function mergeParas(a: ParaEdit, b: ParaEdit, earlier = false, first?: bo
       const p = s.next[j]
       // (the second half of a paragraph that the other gave a style, or made a list item: that too)
       const [mine, theirs] = s === A ? now : [now[1], now[0]]
-      const alike = (s === A ? B : A).look === true && !s.look && mine && theirs && p.from === (mine.from ?? mine.pid) && lookOf(p) === lookOf(mine)
+      const alike = (s === A ? B : A).look === true && !s.look && mine && theirs && p.from === (mine.from ?? mine.pid) && lookOf(p, half(p.pd)) === lookOf(mine, half(mine.pd))
       rows.push({ p: alike ? withLook(p, theirs) : p, part: isPart(s.pids, j), made: true, runs: [] })
     })
 

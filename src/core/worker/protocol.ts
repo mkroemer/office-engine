@@ -257,6 +257,8 @@ export interface Methods {
    * applied the same operations, whatever order it got them in (null: a kind without one). See `Adapter.digest`.
    */
   'collab.digest'(): string | null
+  /** paragraph of a DOCX file → the ids of what a save writes where it stood, for those that are not there alone (for a snapshot, see `docxInit`) */
+  'collab.docx.places'(): Record<number, number[]>
 }
 
 export interface Events {

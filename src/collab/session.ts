@@ -529,8 +529,11 @@ export class CollabSession<Op = unknown> {
   private canonical(b: Batch): { ops: Op[]; were: Before<Op>[][]; sent: Op[]; alike: (Op[] | null)[] } | null {
     // (a batch of a hub that does not check what it relays: no list of ops is no ops)
     const all = Array.isArray(b.ops) ? (b.ops as Op[]) : []
-    const sent = all.filter((op) => this.adapter.takes?.(op) ?? true)
-    if (sent.length < all.length) this.dropped(new Error('Collaboration: operation refused'), all)
+    const sent = all.filter((op) => {
+      const taken = this.adapter.takes?.(op) ?? true
+      if (!taken) this.dropped(new Error('Collaboration: operation refused'), op)
+      return taken
+    })
     let ops = sent.map((o) => o as Op | null)
     if (b.base < b.seq - 1 && (this.log[0]?.seq ?? Infinity) > b.base + 1 && this.rev > b.base) {
       this.fail('Operation is too old to merge; reopen the document')
