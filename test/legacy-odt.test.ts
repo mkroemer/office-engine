@@ -656,6 +656,16 @@ describe('OpenDocument text → DOCX', () => {
     expect(textOf(paras[1])).toBe('Point')
   })
 
+  test('a resolved annotation is a resolved comment', async () => {
+    const note = (attrs: string, text: string) => `<office:annotation${attrs}>${text}</office:annotation>`
+    const bytes = await odt({
+      body: `<text:p>a${note(' loext:resolved="true"', '<text:p>Two</text:p><text:p>lines</text:p>')}b${note(' loext:resolved="false"', '<text:p>Open</text:p>')}c</text:p>`,
+    })
+    const { engine } = await open(bytes)
+    const list = (await engine.call('comments.list', [])) as DocComment[]
+    expect(list.map((c) => [c.text, !!c.done])).toEqual([['Two\nlines', true], ['Open', false]])
+  })
+
   test('flat XML documents', async () => {
     const bytes = flat({
       styles: style('Standard', 'paragraph', ''),
