@@ -10,6 +10,7 @@
  *  - `call`   other document-level worker calls (adding a built-in style, giving a style another look), run in hub order
  *  - `comment` a comment set / deleted (its range is marked in the text, shared with the text)
  */
+import { isBlockId } from '../core/docx/spec'
 import type { Block, HFSetResult, Inline, PageSetResult, Paragraph, StyleInfo } from '../core/docx/types'
 import type { DocumentClient } from '../core/worker/client'
 import type { Methods } from '../core/worker/protocol'
@@ -132,7 +133,24 @@ export function isSharedCall(method: unknown, args: unknown): method is keyof Me
 
 const IMAGE_EXT = /^[a-z0-9]{1,8}$/i
 
-/** throws for a resource / call op that is not of the shape `fetchRes` hands to the worker */
+/** `x`: a list of blocks whose paragraphs and tables (those in cells too) have ids a client can have given them, or the file has */
+function hasIds(x: unknown, inner = false): boolean {
+  return (
+    Array.isArray(x) &&
+    x.every((b: unknown) => {
+      if (!isObj(b)) return false
+      if (b.t === 'p') return isBlockId(b.pid) && (b.from === undefined || isBlockId(b.from))
+      if (b.t !== 'tbl') return true
+      if ((b.tid !== undefined && !isBlockId(b.tid)) || (b.item !== undefined && !(Number.isSafeInteger(b.item) && (b.item as number) >= 0))) return false
+      return (inner || b.tid !== undefined || b.item !== undefined) && Array.isArray(b.rows) && b.rows.every((r) => isObj(r) && Array.isArray(r.cells) && r.cells.every((c) => isObj(c) && hasIds(c.blocks, true)))
+    })
+  )
+}
+
+/**
+ * Throws for an op that is not one a client makes: a resource / call op not of the shape `fetchRes` hands to the worker,
+ * paragraphs or tables under another kind of id (the worker names the tables of the file by the negative ones).
+ */
 function checkOp(op: DocxOp): void {
   const bad = () => new Error(`Collaboration: operation refused (${String((op as { method?: unknown }).method ?? op.t).slice(0, 40)})`)
   if (op.t === 'call') {
@@ -141,7 +159,7 @@ function checkOp(op: DocxOp): void {
     if (!text(op.key, 200) || !(op.bytes instanceof Uint8Array) || typeof op.ext !== 'string' || !IMAGE_EXT.test(op.ext)) throw bad()
   } else if (op.t === 'link') {
     if (!text(op.key, 200) || !text(op.url, 8192)) throw bad()
-  }
+  } else if ((op.t === 'paras' || op.t === 'blocks') && !hasIds(op.next)) throw bad()
 }
 
 const bkey = (b: Block): BKey | null => (b.t === 'p' ? (b.pid !== undefined ? { p: b.pid } : null) : b.t === 'tbl' ? { tid: b.tid, item: b.item } : null)
@@ -759,6 +777,7 @@ export class DocxCollab implements Adapter<DocxOp> {
         return { result }
       }
     }
+    checkOp(op)
     if (!this.host) throw new Error('Document editor not ready')
     if (kind === 'remote' || kind === 'replay') this.capture()
     this.touchedModel = true
