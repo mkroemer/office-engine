@@ -520,8 +520,8 @@ describe('decomposed text', () => {
 })
 
 describe('list bullets', () => {
-  /** Word's default bulleted list: Symbol, Courier New \"o\", two of Wingdings */
-  const LEVELS = [['Symbol', '\uF0B7'], ['Courier New', 'o'], ['Wingdings', '\uF0A7'], ['Wingdings', '\uF0D8']]
+  /** Word's default bulleted list: Symbol, Courier New \"o\", two of Wingdings; and a bullet outside the basic plane */
+  const LEVELS = [['Symbol', '\uF0B7'], ['Courier New', 'o'], ['Wingdings', '\uF0A7'], ['Wingdings', '\uF0D8'], ['Segoe UI Symbol', '\u{1F539}']]
   const parts: DocxParts = {
     files: {
       'word/numbering.xml': wordPart('numbering', `<w:abstractNum w:abstractNumId="0">${LEVELS.map(([font, t], i) => `<w:lvl w:ilvl="${i}"><w:numFmt w:val="bullet"/><w:lvlText w:val="${t}"/><w:rPr><w:rFonts w:ascii="${font}" w:hAnsi="${font}"/></w:rPr></w:lvl>`).join('')}</w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>`),
@@ -538,12 +538,28 @@ describe('list bullets', () => {
   const family = (name: string, chars: string) => ({ family: name, src: buildFont({ family: name, advances: [1000, ...[...chars].map(() => 1000)], chars: [...chars].map((c, i) => [c.codePointAt(0)!, i + 1] as [number, number]) }) })
 
   test('with no font that has them, bullets the built-in font has: never a question mark', async () => {
-    expect(await markers(fonts())).toEqual([['•', 'built-in'], ['o', 'built-in'], ['•', 'built-in'], ['>', 'built-in']])
+    // (the last is one character of two code units: one bullet, not two)
+    expect(await markers(fonts())).toEqual([['•', 'built-in'], ['o', 'built-in'], ['•', 'built-in'], ['>', 'built-in'], ['•', 'built-in']])
   })
 
   test('the text\'s font serves them, and then any declared font', async () => {
     const body = family('Test Em', ' item•◦▪')
-    expect(await markers(new FontBook([body, family('Other', '➢▪')]))).toEqual([['•', 'Test Em'], ['◦', 'Test Em'], ['▪', 'Test Em'], ['➢', 'Other']])
+    expect(await markers(new FontBook([body, family('Other', '➢▪')]))).toEqual([['•', 'Test Em'], ['◦', 'Test Em'], ['▪', 'Test Em'], ['➢', 'Other'], ['•', 'built-in']])
+  })
+
+  test('a bullet no font has is looked for once, not again for every item of the list', async () => {
+    const book = new FontBook(Array.from({ length: 30 }, (_, i) => family(`Family ${i}`, ' item')))
+    let asked = 0
+    const measure = book.measure.bind(book)
+    book.measure = (spec) => {
+      if (spec.text === '◦') asked++
+      return measure(spec)
+    }
+    const item = '<w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>item</w:t></w:r></w:p>'
+    const { input } = await open(item.repeat(40), parts)
+    await docxPages(input, { fonts: book, part: async () => null })
+    // its own font, the text's fonts, each of the 30 families: once (it was all of that for each of the 40 items)
+    expect(asked).toBeLessThan(40)
   })
 })
 

@@ -563,21 +563,37 @@ async function bullet(env: Env, p: Paragraph, marker: ListMarker): Promise<ListM
   const { s } = marker
   const own = runLook(env, s).font
   const text = marker.text.trim()
-  if (!text || (await served(env, text, own, s))) return marker
-  // (a code of the private use area means what its own font says, and something else in any other)
-  if (!/[\uE000-\uF8FF]/.test(text)) {
-    const texts = new Set([...p.runs.map((x) => ('s' in x ? x.s.font : undefined)), p.markFont, env.font])
-    let font = [own, ...[...texts].filter((f) => f && f !== own)].join(', ')
-    let found = await served(env, text, font, s)
-    // (one family at a time: a file is fetched only when it is asked)
-    for (const family of found ? [] : env.fonts.declared()) {
-      font = `${own}, "${family.replace(/"/g, '')}"`
-      if ((found = await served(env, text, font, s))) break
-    }
-    if (found) return { ...marker, s: { ...s, font } }
-  }
-  const plain = marker.text.replace(/\S/g, (c) => (stdCode(c.charCodeAt(0)) === 0x3f && c !== '?' ? (PLAIN_BULLET[c] ?? '•') : c))
+  if (!text) return marker
+  const texts = [...new Set([...p.runs.map((x) => ('s' in x ? x.s.font : undefined)), p.markFont, env.font])].filter((f): f is string => !!f && f !== own)
+  // (found once for a bullet in these fonts: a list has the same one on every item, and each family asked is a file fetched)
+  const key = [text, own, s.b ? 'b' : '', s.i ? 'i' : '', ...texts].join('\0')
+  let known = bulletFonts.get(env)
+  if (!known) bulletFonts.set(env, (known = new Map()))
+  let found = known.get(key)
+  if (!found) known.set(key, (found = bulletFont(env, text, own, texts, s)))
+  const font = await found
+  if (font === own) return marker
+  if (font) return { ...marker, s: { ...s, font } }
+  const plain = marker.text.replace(/\S/gu, (c) => (stdCode(c.codePointAt(0)!) === 0x3f && c !== '?' ? (PLAIN_BULLET[c] ?? '•') : c))
   return plain === marker.text ? marker : { ...marker, text: plain, s: { ...s, caps: false, smallCaps: false } }
+}
+
+/** the font lists bullets were found in, by layout */
+const bulletFonts = new WeakMap<Env, Map<string, Promise<string | undefined>>>()
+
+/** the font list a declared file serves the bullet `text` in: its own, with the text's fonts, or with one declared family; none: undefined */
+async function bulletFont(env: Env, text: string, own: string, texts: string[], s: RunStyle): Promise<string | undefined> {
+  if (await served(env, text, own, s)) return own
+  // (a code of the private use area means what its own font says, and something else in any other)
+  if (/[\uE000-\uF8FF]/.test(text)) return undefined
+  let font = [own, ...texts].join(', ')
+  if (await served(env, text, font, s)) return font
+  // (one family at a time: a file is fetched only when it is asked)
+  for (const family of env.fonts.declared()) {
+    font = `${own}, "${family.replace(/"/g, '')}"`
+    if (await served(env, text, font, s)) return font
+  }
+  return undefined
 }
 
 /** Measures a paragraph's runs (cached by paragraph, field values and the width text boxes are laid out in). */
