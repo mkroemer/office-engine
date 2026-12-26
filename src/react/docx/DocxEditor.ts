@@ -66,6 +66,8 @@ interface Entry {
   selAfter: Sel
   label: string
   t: number
+  /** the shared operations it was made by */
+  ids?: string[]
   /** the paragraph style this entry gave another look ("update style to match"), and the looks to go back and forth */
   style?: { id: string; undo: StyleLook; redo: StyleLook }
   /** a page setup change, and the changes to go back and forth */
@@ -340,8 +342,8 @@ export class DocxEditor implements RichHost<Paragraph> {
   /** paint format: run formatting copied from the caret, applied to the next selection */
   painter: RunSet | null = null
   onPainter?: (on: boolean) => void
-  /** every model change, after it was mirrored to the worker (collaboration hook) */
-  onCommit?: (c: DocxCommit) => void
+  /** every model change, after it was mirrored to the worker (collaboration hook); returns the name of the shared operation */
+  onCommit?: (c: DocxCommit) => string | undefined
 
   constructor(
     private client: DocumentClient,
@@ -607,7 +609,8 @@ export class DocxEditor implements RichHost<Paragraph> {
     // rebase, puts them back as they were, not with the id they took)
     const over = overAlike(before, next, opts.keep)
     const keep = opts.keep && opts.keep[0] >= 0 ? ([opts.keep[0], moved.reduce((n, [p]) => n + plen(p.runs as RRun[]) + 1, opts.keep[1])] as [number, number]) : undefined
-    this.onCommit?.({ kind: 'paras', before: [...before, ...moved.map((m) => m[0])], next: [...next, ...moved.map((m) => m[1])], over, keep })
+    const id = this.onCommit?.({ kind: 'paras', before: [...before, ...moved.map((m) => m[0])], next: [...next, ...moved.map((m) => m[1])], over, keep })
+    if (id && opts.history !== false) (this.history[this.history.length - 1].ids ??= []).push(id)
     // a collaborator's paragraphs may come with the look a style had before it changed
     if (opts.label === 'collab') this.catchUp()
     this.pendingSel = sel
@@ -1921,14 +1924,14 @@ export class DocxEditor implements RichHost<Paragraph> {
     })
     const moving = this.moving
     this.moving = undefined
-    this.onCommit?.({ kind: 'blocks', bi, before: was, next: now, moved: moving })
+    const id = this.onCommit?.({ kind: 'blocks', bi, before: was, next: now, moved: moving })
     if (!history) this.catchUp()
     if (history) {
       const s = sel ?? this.input.lastSel ?? { a: { pa: String(bi), o: 0 }, f: { pa: String(bi), o: 0 } }
       this.history.push({ pas: [], before: [], after: [], blocks: { bi, before, after: next }, selBefore: this.input.lastSel ?? s, selAfter: s, label: 'table', t: Date.now(), made: ++this.tick })
       this.future = []
       this.forget()
-      this.history[this.history.length - 1].moved = moving
+      Object.assign(this.history[this.history.length - 1], { moved: moving, ...(id ? { ids: [id] } : {}) })
     }
     if (sel) this.pendingSel = sel
     this.onDirty?.()

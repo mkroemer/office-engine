@@ -38,8 +38,6 @@ export interface Adapter<Op> {
   transform(op: Op, prior: Op, seen?: boolean): Op | null
   /** ops of another client as they were sent, now merged here: also those of which nothing was left to do */
   arrived?(sent: Op[]): void
-  /** what is sent in place of a local op that is not sequenced yet when nothing of it is left to do; null: nothing */
-  nothing?(op: Op): Op | null
   /**
    * Async work before ops get applied (fetching resources, waiting for IME composition to end…),
    * so that `revert` / `apply` during a rebase can run without yielding to user input.
@@ -614,7 +612,7 @@ export class CollabSession<Op = unknown> {
     const rebase = next.some((o, i) => o !== pending[i].op) || (applied.length > 0 && (this.adapter.conflicts?.(applied, ops) ?? true))
     if (rebase) await this.revertAll(pending)
     for (const op of ops) await this.applyRemote(op)
-    pending.forEach((it, i) => (it.op = next[i] ?? (it.op && (this.adapter.nothing?.(it.op) ?? null))))
+    pending.forEach((it, i) => (it.op = next[i]))
     if (!rebase) return
     for (const it of pending) {
       if (!it.op || (this.adapter.pessimistic?.(it.op) && !it.applied && it.done)) continue

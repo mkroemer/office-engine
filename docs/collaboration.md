@@ -144,6 +144,10 @@ The snapshot's own file, `{seq}.bin`, is the document at `seq`: it is what `file
 
 Given `fresh` (a function that opens another copy of the upload), `compact` applies the `init` it worked out to that copy, as a joining client would. The fingerprint must be the one of the document the history built, or `compact` throws and there is no snapshot. The room then goes on as before: newcomers open the upload and replay the history. The reference server passes it for every snapshot.
 
+### The steps of a DOCX room
+
+Every operation that changes the text of a document has a name (`id`), and a step of an editor's history knows the operations it was made by. When an operation is moved past another that was sequenced first, it says which of the text it took out that one had taken out too (`also`), and, typed inside text that is gone by then, where in it that was (`in`). So the log tells of every character who put it in and who took it out, also where two people did the same at the same moment. An operation without a name (an older editor's) says none of this and is merged as before.
+
 ### XLSX and PPTX snapshots
 
 An XLSX or PPTX snapshot is the document saved at `seq`, and a client joins from it by opening that file (`file?base=S`). The copy it then holds is the copy of a client that was there from the upload: the same fingerprint, and the same bytes when it saves. Three things make that so.
