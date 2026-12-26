@@ -540,10 +540,11 @@ function Viewer(props: DocViewerProps) {
     [setDirty],
   )
   const selectAll = useRef<(() => void) | null>(null)
+  const find = useRef<(() => void) | null>(null)
   // next to its source, the document is a preview: it is edited through the source (a source file's code is edited as text)
   const docEditable = editing && canEdit && !codeShown && !isCode
   const api = useMemo<ViewerApi>(
-    () => ({ bar: barEl, editable: docEditable, setDirty: setDocDirty, save, canDownload: allowDownload, client, fileOps, selectAll, ctl: viewCtl, headless }),
+    () => ({ bar: barEl, editable: docEditable, setDirty: setDocDirty, save, canDownload: allowDownload, client, fileOps, selectAll, find, ctl: viewCtl, headless }),
     [barEl, docEditable, setDocDirty, save, allowDownload, client, viewCtl, headless],
   )
 
@@ -627,6 +628,32 @@ function Viewer(props: DocViewerProps) {
     doc.addEventListener('keydown', on)
     return () => doc.removeEventListener('keydown', on)
   }, [captureSelectAll])
+
+  // Ctrl/⌘+F after a click on something of the viewer that takes no focus (its title): the key goes to the page then. It is
+  // the viewer's only when the reader was last in the viewer: the page around it keeps the browser's find.
+  useEffect(() => {
+    const root = rootRef.current
+    if (!root) return
+    const doc = root.ownerDocument
+    let here = false
+    const on = (e: Event) => {
+      here = e.composedPath().includes(root)
+    }
+    const key = (e: KeyboardEvent) => {
+      if (!here || e.defaultPrevented || !(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== 'f') return
+      if ((e.target !== doc.body && e.target !== doc.documentElement) || !find.current) return
+      e.preventDefault()
+      find.current()
+    }
+    doc.addEventListener('pointerdown', on, true)
+    doc.addEventListener('focusin', on, true)
+    doc.addEventListener('keydown', key)
+    return () => {
+      doc.removeEventListener('pointerdown', on, true)
+      doc.removeEventListener('focusin', on, true)
+      doc.removeEventListener('keydown', key)
+    }
+  }, [])
 
   // Ctrl/⌘+Alt+M: comment on the selection — from the viewer, or the page around it when nothing else has the focus
   // (a click on a slide shape leaves it on the page)
@@ -754,6 +781,11 @@ function Viewer(props: DocViewerProps) {
       if (isTextEntry(e.target) || !selectAll.current) return
       e.preventDefault()
       selectAll.current()
+    } else if (k === 'f') {
+      // not from a dialog (it keeps the keyboard), nor from the source beside the document (it is not what the bar searches)
+      if (!find.current || (e.target as HTMLElement).closest?.('[role=dialog], .de-src')) return
+      e.preventDefault()
+      find.current()
     } else if (k === 'p' && !allowDownload) {
       // with downloads disabled, the browser must not print (save) the page either: with or without the File menu
       e.preventDefault()

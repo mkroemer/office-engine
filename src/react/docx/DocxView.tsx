@@ -5,7 +5,7 @@ import { registerHost } from '../../collab/hosts'
 import { safeHref } from '../../core/url'
 import type { DocumentClient } from '../../core/worker/client'
 import { claimFocus, lowerIndex, useForceUpdate, useIsoLayoutEffect, useSize } from '../common/hooks'
-import { useFileOps, useSelectAll, useViewer } from '../common/Slots'
+import { useFileOps, useFind, useSelectAll, useViewer } from '../common/Slots'
 import { Status } from '../common/Status'
 import { ZoomControl, type Zoom } from '../common/ZoomControl'
 import { useViewCommands, useControllerObserved } from '../controller'
@@ -108,7 +108,8 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
   const editor = useMemo(() => new DocxEditor(client, st, bump), [client, st, bump])
   const colResize = useCallback((bi: number, cols: number[]) => editor.setColumnWidths(bi, cols), [editor])
   const isEditing = viewer.editable && !!done && !done.error
-  const [find, setFind] = useState<{ open: boolean; q: string; idx: number }>({ open: false, q: '', idx: 0 })
+  const [find, setFind] = useState<{ open: boolean; q: string; idx: number; tick: number }>({ open: false, q: '', idx: 0, tick: 0 })
+  const openFind = () => setFind((f) => ({ ...f, open: true, tick: f.tick + 1 }))
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null)
   const [prompt, setPrompt] = useState<PromptSpec | null>(null)
   const [toast, setToast] = useState<string | null>(null)
@@ -513,6 +514,14 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
     else if (pagesRef.current) getSel(pagesRef.current)?.selectAllChildren(pagesRef.current)
   })
 
+  useFind(openFind)
+  const closeFind = () => {
+    setFind((f) => ({ ...f, open: false, idx: 0 }))
+    // the keyboard goes back to where it was in the document (a caret on a page not shown stays there, without a scroll)
+    if (!isEditing) scrollRef.current?.focus({ preventScroll: true })
+    else if (!editor.input.restore(editor.input.caret)) pagesRef.current?.focus({ preventScroll: true })
+  }
+
   // keyboard first: shortcuts and typing work without a click (a focused host page control keeps the focus)
   const rendered = pages.some((p) => p.end > p.start)
   useEffect(() => {
@@ -535,7 +544,7 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
         return true
       }
       if (mod && e.key.toLowerCase() === 'f') {
-        setFind((f) => ({ ...f, open: true }))
+        openFind()
         return true
       }
       if (mod && e.key === 'Enter') {
@@ -1136,9 +1145,10 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
         onKeyDownCapture={dropJump}
         onWheelCapture={dropJump}
         onKeyDown={(e) => {
+          // DocxView without DocViewer has no other way to Find while reading; DocViewer skips a key taken here
           if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
             e.preventDefault()
-            setFind((f) => ({ ...f, open: true }))
+            openFind()
           }
         }}
       >
@@ -1254,10 +1264,11 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
           editable={isEditing}
           onQuery={(q) => {
             dropJump()
-            setFind({ open: true, q, idx: 0 })
+            setFind((f) => ({ ...f, open: true, q, idx: 0 }))
           }}
           onNav={(d) => matches.length && gotoMatch((find.idx + d + matches.length) % matches.length)}
-          onClose={() => setFind({ open: false, q: find.q, idx: 0 })}
+          onClose={closeFind}
+          tick={find.tick}
           onReplace={(text, all) => {
             if (!matches.length) return
             // (all: over the whole document, not only the matches shown)
@@ -1270,7 +1281,7 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
         <DocxToolbar
           editor={editor}
           styles={meta?.styles ?? []}
-          onFind={() => setFind((f) => ({ ...f, open: true }))}
+          onFind={openFind}
           outline={outline}
           onOutline={headless ? undefined : () => setOutline((o) => !o)}
           painter={painter}
