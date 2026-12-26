@@ -83,6 +83,8 @@ interface Entry {
   moved?: Moved
   /** see `ReplaceOpts.keep` (typing gone on with: of all of it) */
   keep?: [head: number, tail: number]
+  /** the step as it was made, once it was undone or made again in another text */
+  own?: Pick<Entry, 'before' | 'after' | 'keep'>
   /** paragraphs a page break cuts: which part of its paragraph the first one is (none: the first) */
   part?: number
   /**
@@ -237,6 +239,8 @@ const overAlike = (before: Paragraph[], next: Paragraph[], keep: [number, number
 
 /** `keep` for an undo or redo of `e` that is not of just its paragraphs: nothing, when the edit replaced more than they tell */
 const overAll = (e: Entry): [number, number] | undefined => (overAlike(e.before, e.after, e.keep) ? [0, 0] : undefined)
+
+const ownOf = ({ own, before, after, keep }: Entry) => own ?? { before, after, keep }
 
 /** whether `b` are the paragraphs `a`, with the same text */
 const sameText = (a: Paragraph[], b: (Paragraph | undefined)[]) =>
@@ -1459,6 +1463,8 @@ export class DocxEditor implements RichHost<Paragraph> {
     if (pas.length !== 1 || to.length !== 1 || to[0].pid !== from[0].pid) return exact
     const cur = this.para(pas[0])
     if (exact) return exact
+    const again = this.going === 'redo' && cur && this.asMade(e, cur)
+    if (again) return this.write(e, pas, again.runs, again.at)
     // (they deleted some of the same text; or the step puts text back, and where it goes is not told from the text)
     const theirs = this.since(e).filter((x) => x.pids.includes(from[0].pid!))
     const text = runsText(from[0].runs as RRun[])
@@ -1467,19 +1473,35 @@ export class DocxEditor implements RichHost<Paragraph> {
     const edits = theirs.flatMap((x) => x.edit ?? [])
     // (the text is what the step left: whoever typed it, there is one place for it; or it starts with that, and the step's is before its end)
     const now = cur ? runsText(cur.runs as RRun[]) : ''
-    const again = mine && (now === text ? !mine.del && level(edits) : now.startsWith(text) && mine.at < text.length)
-    const puts = cur?.runs.length && mine?.ins && !again
+    const same = mine && (now === text ? !mine.del && level(edits) : now.startsWith(text) && mine.at < text.length)
+    const puts = cur?.runs.length && mine?.ins && !same
     const step = puts && (!from[0].pb || e.part) ? { text, at: mine.at, part: e.part ?? 0, now } : undefined
     if (theirs.some((x) => x.edit === null) || (puts && spread(edits, from[0].pid!, step))) return undefined
     // (the step's part after a page break is in this one only when they took out the break, and made none)
     if (!cur || (this.isPart(pas[0]) !== !!e.part && !(Math.min(...longer) < 0 && Math.max(...longer) <= 0)) || !this.holds(e, from[0], to[0])) return undefined
     const r = rebaseRuns(cur.runs as RRun[], from[0].runs as RRun[], to[0].runs as RRun[])
     if (!r) return undefined
-    const next: Paragraph = { ...cur, runs: r.runs as Paragraph['runs'], edited: true }
-    const at = { pa: pas[0], o: r.at }
+    return this.write(e, pas, r.runs, r.at)
+  }
+
+  /** what `cur` is with the text the step `e` typed, when all is as it was before that: the place is the one it had */
+  private asMade({ own }: Entry, cur: Paragraph): { runs: RRun[]; at: number } | undefined {
+    if (!own?.keep || own.before.length !== 1 || own.after.length !== 1 || own.before[0].pid !== cur.pid || runsText(own.before[0].runs as RRun[]) !== runsText(cur.runs as RRun[])) return undefined
+    const [at, tail] = own.keep
+    const put = own.after[0].runs as RRun[]
+    const end = plen(put) - tail
+    if (end <= at || at + tail !== plen(cur.runs as RRun[])) return undefined
+    const [left, right] = splitRuns(cur.runs as RRun[], at)
+    return { runs: normalize([...left, ...splitRuns(splitRuns(put, end)[0], at)[1], ...right]), at: end }
+  }
+
+  /** an undo or redo of `e` that makes the paragraph at `pas` hold `runs`: the entry for the other stack */
+  private write(e: Entry, pas: string[], runs: RRun[], o: number): Entry {
+    const cur = this.para(pas[0])!
+    const at = { pa: pas[0], o }
     const sel = { a: at, f: at }
-    this.replace(pas, [next], sel, { history: false, label: 'undo', want: true, keep: overAll(e), step: e.made })
-    return { ...e, pas, before: [this.para(pas[0])!], after: [cur], selBefore: sel, selAfter: sel, at: ++this.tick, keep: overAll(e) }
+    this.replace(pas, [{ ...cur, runs: runs as Paragraph['runs'], edited: true }], sel, { history: false, label: 'undo', want: true, keep: overAll(e), step: e.made })
+    return { ...e, own: ownOf(e), pas, before: [this.para(pas[0])!], after: [cur], selBefore: sel, selAfter: sel, at: ++this.tick, keep: overAll(e) }
   }
 
   /** the same for an entry that joined or split paragraphs: see `mergeStep`; `changed`: a step here changed them since */
@@ -1553,7 +1575,7 @@ export class DocxEditor implements RichHost<Paragraph> {
     const keep: [number, number] | undefined = edit.cuts.length === 1 ? [x, edit.base.reduce((n, t) => n + t.length + 1, -1) - x - del] : undefined
     const pas = at.slice(first, first + was.length)
     this.replace(pas, edit.next, sel, { history: false, label: 'undo', want: true, keep, step: e.made })
-    return { ...e, pas, before: edit.next, after: was, selBefore: sel, selAfter: sel, at: ++this.tick, keep, ...((moved && !part) || first ? { part: undefined } : {}) }
+    return { ...e, own: ownOf(e), pas, before: edit.next, after: was, selBefore: sel, selAfter: sel, at: ++this.tick, keep, ...((moved && !part) || first ? { part: undefined } : {}) }
   }
 
   /** the edits made now are an undo's or a redo's */

@@ -15,7 +15,7 @@ import { DocumentClient } from '../src/core/worker/client'
 import { DocxEditor, type DocState } from '../src/react/docx/DocxEditor'
 import { opDelete, opEnter, opInsert } from '../src/react/edit/input'
 import { runsText, sliceRuns, textDiff, type RRun, type Sel } from '../src/react/edit/rich'
-import { bareDocx, para } from './docx-builder'
+import { bareDocx, para, table } from './docx-builder'
 
 /** half an emoji, or what a file has in its place */
 const HALF = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]|\ufffd/
@@ -285,6 +285,51 @@ describe('changes made one after the other, and by three', () => {
         close()
       }
   })
+})
+
+describe('undo and redo of typing where others changed the text at the same moment', () => {
+  type Then = [who: number, what: 'undo' | 'redo', want: string]
+  const cases: [name: string, doc: string, edits: [from: number, to: number, text: string][][], order: number[], start: string, then: Then[]][] = [
+    ['an emoji typed over, then that and a letter in one step, another typing after it', 'a😀c', [[[1, 3, 'X'], [1, 3, 'Y']], [[3, 3, 'Z']]], [0, 1], 'aYZ', [[0, 'undo', 'a😀Zc'], [0, 'redo', 'aYZ']]],
+    ['typed over with an emoji in it, two typing before and after that', 'a😀c', [[[0, 3, 'X']], [[1, 1, 'Y']], [[3, 3, 'Z']]], [0, 1, 2], 'XYZc', [[0, 'undo', 'aY😀Zc'], [0, 'redo', 'XYZc'], [0, 'undo', 'aY😀Zc']]],
+    ['typed before and over text in one step, two typing in that at one place', 'abcd', [[[2, 2, 'X'], [2, 5, 'Y']], [[2, 2, 'Q']], [[2, 2, 'R']]], [0, 1, 2], 'abYQR', [[0, 'undo', 'abQRcd'], [0, 'redo', 'abYQR']]],
+    ['typed before and over text in one step, two typing in that', 'abcd', [[[2, 2, 'X'], [2, 5, 'Y']], [[2, 2, 'Q']], [[3, 3, 'R']]], [0, 1, 2], 'abYQR', [[0, 'undo', 'abQcRd'], [0, 'redo', 'abYQR']]],
+    ['typed before and over text in one step, two typing in that and after it', 'abcd', [[[2, 2, 'X'], [2, 5, 'Y']], [[2, 2, 'Q']], [[4, 4, 'R']]], [0, 1, 2], 'abYQR', [[0, 'undo', 'abQcdR'], [0, 'redo', 'abYQR']]],
+    ['typed where the other deletes all, which comes back in between', 'abc', [[[1, 1, 'X']], [[0, 3, '']]], [0, 1], 'X', [[0, 'undo', ''], [1, 'undo', 'abc'], [0, 'redo', 'aXbc']]],
+  ]
+  for (const [name, doc, edits, order, start, then] of cases)
+    for (const cell of [false, true])
+      test(`${name}${cell ? ', in a cell' : ''}`, async () => {
+        const src = cell ? table([[doc]]) + para('e') : para(doc)
+        const { all, quiet, close } = await roomOn(['A', 'B', 'C'].slice(0, edits.length), src)
+        const pa = cell ? '0.0.0.0' : '0'
+        const text = (x: Copy) => {
+          const b = x.st.blocks[0]
+          const p = b.t === 'tbl' ? b.rows[0].cells[0].blocks[0] : b
+          return p.t === 'p' ? runsText(p.runs as RRun[]) : ''
+        }
+        const check = async (want: string) => {
+          await quiet()
+          for (const x of all) {
+            expect(text(x)).toBe(want)
+            const again = await load(await x.client.call('save'))
+            expect(text(again)).toBe(want)
+            again.client.destroy()
+          }
+        }
+        for (const who of order)
+          for (const [from, to, t] of edits[who]) {
+            const sel = { a: { pa, o: from }, f: { pa, o: to } }
+            if (t) opInsert(all[who].ed, sel, t, { label: 'type' })
+            else opDelete(all[who].ed, sel)
+          }
+        await check(start)
+        for (const [who, what, want] of then) {
+          all[who].ed[what]()
+          await check(want)
+        }
+        close()
+      })
 })
 
 describe('text typed over at the same moment as a paragraph is split there', () => {

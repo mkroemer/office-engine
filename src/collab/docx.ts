@@ -551,6 +551,51 @@ function intoMerged<T extends Extract<DocxOp, { t: 'text' | 'paras' }>>(op: T, p
   return to === undefined ? op : { ...op, into: to }
 }
 
+/**
+ * What the ops of a step took out on either side of a place in the text, of what was there before them: the place is
+ * after `left` characters of that (paragraph starts too), and before `right`. `list`: something put in at the place, as
+ * it was before it was moved past each of those ops
+ */
+function sidesOf(list: [op: Text, by: DocxOp][]): { left?: number; right?: number } {
+  let [left, right] = [0, 0]
+  // what the ops made so far put in, of the text as it is now
+  let own: [from: number, to: number][] = []
+  for (const [k, [op, by]] of list.entries()) {
+    const e = by.t === 'paras' ? editOf(by) : undefined
+    const i = e ? e.before.indexOf(op.pid) : 0
+    if (!(by.t === 'text' || e) || i < 0 || (e && own.length)) return {}
+    const at = op.at + (e ? e.base.slice(0, i).reduce((n, t) => n + t.length + 1, 0) : 0)
+    let gone = 0
+    const cuts = e ? e.cuts : parts(by as Text).map((p): Cut => {
+      const cut: Cut = [p.at - gone, p.del, plen(p.ins as RRun[])]
+      gone += cut[2] - cut[1]
+      return cut
+    })
+    const theirs = (from: number, to: number) => own.reduce((n, [a, z]) => n - Math.max(0, Math.min(z, to) - Math.max(a, from)), Math.max(0, to - from))
+    for (const [x, del] of cuts) {
+      left += theirs(x, Math.min(x + del, at))
+      right += theirs(Math.max(x, at), x + del)
+    }
+    const next = list[k + 1]?.[0]
+    if (!next) break
+    if (e || next.pid !== op.pid) {
+      if (cuts.some(([x, del]) => x <= at && x + del >= at)) return {}
+      continue
+    }
+    const now: typeof own = []
+    let grown = 0
+    let from = 0
+    for (const [x, del, ins] of [...cuts, [Infinity, 0, 0]]) {
+      for (const [a, z] of own) if (Math.min(z, x) > Math.max(a, from)) now.push([Math.max(a, from) + grown, Math.min(z, x) + grown])
+      if (ins) now.push([x + grown, x + grown + ins])
+      grown += ins - del
+      from = x + del
+    }
+    own = now
+  }
+  return { left, right }
+}
+
 /** the text of paragraph `pid` as a change of paragraphs found it (its page-break parts as lines); undefined: not in it */
 function foundIn(op: Extract<DocxOp, { t: 'paras' }>, pid: number): string | undefined {
   const parts = op.base?.filter((_, i) => op.before[i] === pid)
@@ -1130,7 +1175,7 @@ export class DocxCollab implements Adapter<DocxOp> {
       }
       const was = runs.flatMap(({ step, of }): Was[] => {
         const [[op]] = of
-        if (op.t === 'text') return of.some(([x]) => x.t !== 'text' || x.del || this.places.get(x) === 'lost') || !of.some(([x, by]) => by.t !== 'text' || (x.t === 'text' && x.at >= by.at && x.at <= by.at + by.del)) ? [] : [{ step, pid: op.pid, at: op.at }]
+        if (op.t === 'text') return of.some(([x]) => x.t !== 'text' || x.del || this.places.get(x) === 'lost') || !of.some(([x, by]) => by.t !== 'text' || (x.t === 'text' && x.at >= by.at && x.at <= by.at + by.del)) ? [] : [{ step, pid: op.pid, at: op.at, ...sidesOf(of as [Text, DocxOp][]) }]
         const [last] = of[of.length - 1]
         const e = last.t === 'paras' && editOf(last)
         return e ? putAt(e).map((x) => ({ step, ...x })) : []

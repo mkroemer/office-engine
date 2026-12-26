@@ -215,6 +215,9 @@ export interface Was {
   pid?: number
   at?: number
   rest?: number
+  /** how much of what the step took out was before the place, and after it */
+  left?: number
+  right?: number
 }
 
 /** `step`: the step of its author's history a change is of (an id no other step in the room has); `back`: it is an undo or a redo of it */
@@ -449,24 +452,30 @@ const whole = (text: string, o: number) => (/^[\ud800-\udbff][\udc00-\udfff]/.te
 /**
  * Whether what `b` did cannot be told from what `a`, a step taken back, puts back or takes out, at the same place; `first`:
  * whether `a` puts in what comes first there, where that is known (`b` was made right before, or after, what `a` puts back,
- * or in it)
+ * or in it). `only`: theirs before `b` are not of these paragraphs
  */
-function mixed(a: ParaEdit, b: ParaEdit & { was?: Was[] }, made?: number): { mixed: boolean; first?: boolean | Within } {
+function mixed(a: ParaEdit, b: ParaEdit & { was?: Was[] }, made?: number, only = true): { mixed: boolean; first?: boolean | Within } {
   const j = b.before.findIndex((pid) => a.before.includes(pid))
   const shift = startsOf(a.base)[a.before.indexOf(b.before[j])] - startsOf(b.base)[j]
   // (only the start of a paragraph put back: text next to it is none of the step's)
   const text = texted(a)
   const starts = startsOf(a.next.map(textOf))
-  const { pid, at, rest } = b.was?.filter((x) => x.step === made).pop() ?? {}
-  const places = pid === undefined || b.cuts.length !== 1 || b.cuts[0][1] ? [] : a.next.flatMap((p, k) => (p.pid === pid ? [starts[k] + whole(textOf(p), at ?? textOf(p).length - rest!)] : []))
+  const { pid, at, rest, left, right } = b.was?.filter((x) => x.step === made).pop() ?? {}
+  // (told by what of the step's own text is before it, whatever else they put in that; else by the place in the whole paragraph)
+  const own = left !== undefined && left + right! === a.cuts.reduce((n, c) => n + c[2], 0) ? left : undefined
+  const known = pid !== undefined && b.cuts.length === 1 && !b.cuts[0][1] && (own !== undefined || only || at === undefined)
+  const places = known ? a.next.flatMap((p, k) => (p.pid === pid ? [starts[k] + whole(textOf(p), at ?? textOf(p).length - rest!)] : [])) : []
   let grown = 0
+  let put = 0
   let first: boolean | Within | undefined
-  for (const [x, del, ins] of places.length ? a.cuts : []) {
+  for (const [x, del, ins] of known ? a.cuts : []) {
     const y = b.cuts[0][0] + shift
     const from = x + grown
+    const mine = own === undefined ? undefined : own - put
     grown += ins - del
+    put += ins
     if (!ins || (y !== x && y !== x + del)) continue
-    const n = places.includes(from + ins) ? ins : places.includes(from) ? 0 : (places.find((g) => g > from && g < from + ins) ?? NaN) - from
+    const n = mine !== undefined ? (mine <= ins ? mine : NaN) : places.includes(from + ins) ? ins : places.includes(from) ? 0 : (places.find((g) => g > from && g < from + ins) ?? NaN) - from
     if (n === ins) first = true
     else if (n >= 0) first = n || y > x ? { in: 'a', n } : false
   }
@@ -505,6 +514,7 @@ export function mergeStep(from: Paragraph[], to: Paragraph[], theirs: Theirs[], 
   let edit: ParaEdit = step
   const left = new Map<Theirs, Theirs | null>(theirs.map((op) => [op, null]))
   const all = lasting(theirs)
+  let only = true
   for (const [k, op] of all.entries()) {
     const { before } = edit
     if (!('pid' in op ? before.includes(op.pid) : op.before.some((pid) => before.includes(pid)))) {
@@ -513,7 +523,8 @@ export function mergeStep(from: Paragraph[], to: Paragraph[], theirs: Theirs[], 
     }
     const typed = 'pid' in op && typedIn(slim(op, edit), edit)
     const b = 'pid' in op ? typed && { ...typed, was: op.was } : op
-    const place = b ? mixed(edit, b, made) : undefined
+    const place = b ? mixed(edit, b, made, only) : undefined
+    only &&= !!b && !b.cuts.length
     if (!b || !place || place.mixed) return undefined
     const { first } = place
     const moved = mergeParas(edit, b, true, first ?? 'text')
