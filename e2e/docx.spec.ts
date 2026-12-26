@@ -228,6 +228,45 @@ describe('docx editing', () => {
     await v.page.keyboard.press('Escape')
   })
 
+  test('two viewers on one page highlight their own matches', async () => {
+    const v = await viewer({ src: 'samples/sample.docx' })
+    await v.page.evaluate(() => window.__overlap(1))
+    const [first, second] = [0, 1].map((i) => v.page.locator('.de-root').nth(i))
+    await second.locator('.de-page-inner').first().waitFor()
+    /** the ranges highlighted in each viewer */
+    const shown = () =>
+      v.page.evaluate(() => {
+        const reg = (CSS as unknown as { highlights: Map<string, Set<Range>> }).highlights
+        const ranges = ['de-find', 'de-find-cur'].flatMap((name) => [...(reg.get(name) ?? [])])
+        return [...document.querySelectorAll('.de-root')].map((root) => ranges.filter((r) => root.contains(r.startContainer)).length)
+      })
+    const find = async (root: typeof first) => {
+      await root.locator('.de-page-inner').first().click()
+      await v.page.keyboard.press('Control+f')
+      await root.locator('.de-find input').first().fill('document')
+      await root.locator('.de-find-count', { hasText: '1 / ' }).waitFor()
+    }
+    await find(first)
+    const [n] = await shown()
+    expect(n).toBeGreaterThan(0)
+    await find(second)
+    expect(await shown()).toEqual([n, n])
+    await v.page.keyboard.press('Escape')
+    await second.locator('.de-find').waitFor({ state: 'detached' })
+    expect(await shown()).toEqual([n, 0])
+    // a viewer that goes takes its own away
+    await find(second)
+    await v.page.evaluate(() => window.__overlap(2))
+    await v.page.waitForFunction(() => document.querySelectorAll('.de-root').length === 1)
+    expect(await shown()).toEqual([n])
+    const total = await v.page.evaluate(() => {
+      const reg = (CSS as unknown as { highlights: Map<string, Set<Range>> }).highlights
+      return ['de-find', 'de-find-cur'].reduce((sum, name) => sum + (reg.get(name)?.size ?? 0), 0)
+    })
+    expect(total).toBe(n)
+    expect(v.errors).toEqual([])
+  })
+
   test('update style to match: the style takes the look of the selection, its other paragraphs follow, undo takes it back', async () => {
     const v = await open()
     const look = (text: string) =>

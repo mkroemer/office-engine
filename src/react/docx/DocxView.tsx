@@ -21,6 +21,7 @@ import { COMMENT_KEYS } from '../comments/CommentsPanel'
 import { DocxToolbar, styleChoices, type ImageActions } from './DocxToolbar'
 import { FindBar, type Match } from './FindBar'
 import { findAll } from './find'
+import { swapHighlight } from './highlight'
 import { HeaderFooterDialog } from './HeaderFooterDialog'
 import { PageSetupDialog } from './PageSetupDialog'
 import { mergeSource } from '../../core/plainmerge'
@@ -644,28 +645,30 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
   }
 
   // highlight visible matches (CSS Custom Highlight API)
+  const shownRanges = useRef<Record<string, readonly Range[]>>({})
+  const showRanges = (name: string, ranges: readonly Range[]) => {
+    shownRanges.current[name] = swapHighlight(name, shownRanges.current[name] ?? [], ranges)
+  }
+  useEffect(
+    () => () => {
+      for (const name of Object.keys(shownRanges.current)) showRanges(name, [])
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  )
   useIsoLayoutEffect(() => {
-    const H = (globalThis as unknown as { Highlight?: new (...r: Range[]) => unknown }).Highlight
-    const reg = (CSS as unknown as { highlights?: Map<string, unknown> }).highlights
-    if (!H || !reg) return
     const root = pagesRef.current
-    if (!root || !matches.length) {
-      reg.delete('de-find')
-      reg.delete('de-find-cur')
-      return
-    }
     const all: Range[] = []
-    let curR: Range[] | undefined
-    matches.forEach((m, i) => {
+    let curR: Range[] = []
+    if (root) matches.forEach((m, i) => {
       if (m.bi < (pages[first]?.start ?? 0) || m.bi >= (pages[last]?.end ?? 0)) return
       // a match over the end of a page: one range on each page
       const rs = paraRanges(root, m.pa, m.a, m.b)
       if (i === find.idx) curR = rs
       else all.push(...rs)
     })
-    reg.set('de-find', new H(...all))
-    if (curR?.length) reg.set('de-find-cur', new H(...curR))
-    else reg.delete('de-find-cur')
+    showRanges('de-find', all)
+    showRanges('de-find-cur', curR)
   })
 
   const replaceMatch = (m: Match, text: string) => opInsert(editor, { a: { pa: m.pa, o: m.a }, f: { pa: m.pa, o: m.b } }, text)
@@ -986,24 +989,20 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
   const cmMarks = cm ? cm.threads().filter((t) => !t.root.done || t.root.id === cmState.active).map((t) => t.root.id) : []
   // the text a thread being written covers stays highlighted while the box has the focus
   useIsoLayoutEffect(() => {
-    const H = (globalThis as unknown as { Highlight?: new (...r: Range[]) => unknown }).Highlight
-    const reg = (CSS as unknown as { highlights?: Map<string, unknown> }).highlights
-    if (!H || !reg) return
     const range = cmState.draft?.range as CommentRange | undefined
     const root = pagesRef.current
     const a = range && editor.posOf(range.a)
     const f = range && editor.posOf(range.f)
     const da = root && a && domFromPos(root, a)
     const df = root && f && domFromPos(root, f)
-    if (!da || !df) return void reg.delete('de-cm-draft')
+    if (!da || !df) return showRanges('de-cm-draft', [])
     // within one paragraph, a range on each page it is on
-    if (a!.pa === f!.pa) return void reg.set('de-cm-draft', new H(...paraRanges(root!, a!.pa, Math.min(a!.o, f!.o), Math.max(a!.o, f!.o))))
+    if (a!.pa === f!.pa) return showRanges('de-cm-draft', paraRanges(root!, a!.pa, Math.min(a!.o, f!.o), Math.max(a!.o, f!.o)))
     const r = document.createRange()
     r.setStart(da[0], da[1])
     r.setEnd(df[0], df[1])
-    reg.set('de-cm-draft', new H(r))
+    showRanges('de-cm-draft', [r])
   })
-  useEffect(() => () => void (CSS as unknown as { highlights?: Map<string, unknown> }).highlights?.delete('de-cm-draft'), [])
 
   // ---- outline ----
   const titleId = meta?.styles?.find((x) => x.canon === 'title')?.id
