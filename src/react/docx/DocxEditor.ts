@@ -16,6 +16,7 @@ import { cellsIn, deleteCol, deleteRow, distributeCols, gridOf, insertCol, inser
 import { changeSpans, hasChanges, resolveRuns, trackEdit } from './track'
 import { keepCells, mergedInto } from './cells'
 import type { Lines } from './paginate'
+import { withMarkers } from './markers'
 import { collapsed, deleteRange, formatRange, linkSpan, markRange, normalize, placeAfter, plen, rebaseRuns, replacedAlike, rlen, runAt, runsText, shiftPa, splitRuns, stillIn, textDiff, type Pos, type RRun, type Sel } from '../edit/rich'
 
 /** a place in a paragraph that survives edits elsewhere: paragraph id, page-break part, offset */
@@ -823,6 +824,22 @@ export class DocxEditor implements RichHost<Paragraph> {
     return out
   }
 
+  /** `locate` for every paragraph at once */
+  private places(): Map<number, { list: Block[]; index: number; pa: string }[]> {
+    const out = new Map<number, { list: Block[]; index: number; pa: string }[]>()
+    const scan = (list: Block[], pa: string) =>
+      list.forEach((b, index) => {
+        if (b.t !== 'p' || b.pid === undefined) return
+        const at = { list, index, pa: pa + index }
+        const locs = out.get(b.pid)
+        if (locs) locs.push(at)
+        else out.set(b.pid, [at])
+      })
+    scan(this.st.blocks, '')
+    this.st.blocks.forEach((b, bi) => b.t === 'tbl' && b.rows.forEach((r, ri) => r.cells.forEach((c, ci) => scan(c.blocks, `${bi}.${ri}.${ci}.`))))
+    return out
+  }
+
   private put(pa: string, p: Paragraph) {
     const c = this.container(pa)
     if (!c) return
@@ -868,10 +885,15 @@ export class DocxEditor implements RichHost<Paragraph> {
     }
     // list numbering changes anywhere in the document. A paragraph converted above but written again since gets its
     // marker with that later write's conversion (the marker it has then may be this one, so it is not in that answer's).
-    for (const [k, m] of Object.entries(res.markers)) {
+    const inner = new Map<number, EditResult['markers'][number]>()
+    const markers = Object.entries(res.markers)
+    const places = markers.length ? this.places() : undefined
+    for (const [k, m] of markers) {
       const pid = Number(k)
       if (pid in res.blocks && again(pid)) continue
-      for (const loc of this.locate(pid)) {
+      const locs = places!.get(pid)
+      if (!locs) inner.set(pid, m)
+      for (const loc of locs ?? []) {
         const p = loc.list[loc.index] as Paragraph
         if ((loc.list[loc.index - 1] as Paragraph | undefined)?.pid === p.pid) continue
         const q = { ...p, marker: m ? { text: m.text, s: m.s, tab: m.tab } : undefined, lst: m?.lst }
@@ -880,6 +902,16 @@ export class DocxEditor implements RichHost<Paragraph> {
         touched = true
       }
     }
+    // (those in a table or a text box inside: no address leads to them)
+    if (inner.size)
+      for (const [bi, b] of this.st.blocks.entries()) {
+        const now = withMarkers(b, inner, (was, p) => this.converted(was, p))
+        if (now === b) continue
+        this.renumbered.set(now, this.unnumbered(b))
+        this.estimate(b, now, true)
+        this.st.blocks[bi] = now
+        touched = true
+      }
     if (!touched) return false
     if (sel && !this.pendingSel && (rebuilt.has(sel.a.pa) || rebuilt.has(sel.f.pa))) {
       this.pendingSel = sel
@@ -2215,6 +2247,14 @@ export class DocxEditor implements RichHost<Paragraph> {
    */
   private version = new WeakMap<Paragraph, number>()
   private versions = 0
+
+  /** a block that took new list numbers inside (see `withMarkers`) → the block it was before the first of them */
+  private renumbered = new WeakMap<Block, Block>()
+
+  /** the block `b` is but for the list numbers inside it: `b` itself, when nothing else made it */
+  unnumbered(b: Block): Block {
+    return this.renumbered.get(b) ?? b
+  }
 
   /** `now` takes the place of `was`, whose content it has */
   private converted(was: Paragraph, now: Paragraph) {
