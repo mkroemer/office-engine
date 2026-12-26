@@ -73,6 +73,7 @@ The app reads `DocViewer` props from the query string (`?src=samples/sample.docx
 |----------------------------|------------------------------------------------------------------------------------------------------------------------------------------|
 | `viewer.spec.ts`           | rendering of the 3 formats, outline, zoom, sheet tabs, thumbnails, slideshow, props, errors                                              |
 | `legacy.spec.ts`           | .doc / .xls / .ppt / .rtf / OpenDocument samples: converted, shown, edited, saved as OOXML                                               |
+| `odt-save.spec.ts`         | .odt edited and saved as .odt (`nativeOdf`): the bytes, File menu, a room joined later                                                   |
 | `docx.spec.ts`             | typing, formatting, styles, lists, colors, fonts, links, tables, images, find & replace, undo                                            |
 | `docx-page.spec.ts`        | page setup: size, orientation, margins, columns; refused values; numbers typed in a locale                                               |
 | `docx-split.spec.ts`       | paragraphs and tables split across pages: layout, caret, editing, header rows                                                            |
