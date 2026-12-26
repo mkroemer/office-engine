@@ -9,6 +9,15 @@ describe('safeHref', () => {
       expect(safeHref(u)).toBe(u)
   })
 
+  // (the trim of its ends took the square of the length: over 10 s here)
+  test('a target with a long run of spaces inside is read once', () => {
+    const u = 'a' + ' '.repeat(200_000) + 'a'
+    const from = performance.now()
+    expect(safeHref(u)).toBe(u)
+    expect(safeHref('  javascript:x')).toBeUndefined()
+    expect(performance.now() - from).toBeLessThan(1000)
+  })
+
   test('script, data and other schemes are dropped, however they are disguised', () => {
     for (const u of [
       'javascript:alert(1)',
