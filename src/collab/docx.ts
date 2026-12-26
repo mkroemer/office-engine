@@ -21,7 +21,7 @@ import { hadOf } from './docx-brought'
 import { domFromPos, paraRanges } from '../react/edit/input'
 import { cutOf, mergeParas, paraEdit, putAt, relooked, typedIn, untold, type Cut, type ParaEdit, type StepOf, type Theirs, type Was } from '../react/docx/merge'
 import { notElsewhere } from '../react/docx/tables'
-import { normalize, plen, runsText, sliceRuns, splitRuns, type Pos, type RRun, type Sel } from '../react/edit/rich'
+import { normalize, plen, runsText, sliceRuns, splitRuns, textDiff, type Pos, type RRun, type Sel } from '../react/edit/rich'
 import { across, keeps, largest, parts, type Kept, type Splice } from './docx-text'
 import { watchHost } from './hosts'
 import type { Adapter, ApplyResult, Before } from './session'
@@ -567,14 +567,9 @@ function joinOf(op: DocxOp): { gone: number[]; pid: number; text: string } | und
 
 /** maps an offset through an edit of the text, using the common prefix / suffix */
 function mapByDiff(o: number, before: string, after: string): number {
-  if (before === after) return o
-  let pre = 0
-  while (pre < before.length && pre < after.length && before[pre] === after[pre]) pre++
-  let suf = 0
-  while (suf < before.length - pre && suf < after.length - pre && before[before.length - 1 - suf] === after[after.length - 1 - suf]) suf++
-  if (o <= pre) return o
-  if (o >= before.length - suf) return after.length - (before.length - o)
-  return after.length - suf
+  const d = textDiff(before, after)
+  if (!d || o <= d.at) return o
+  return o >= d.at + d.del ? o - d.del + d.ins : d.at + d.ins
 }
 
 const sameProps = (a: Paragraph, b: Paragraph) =>
