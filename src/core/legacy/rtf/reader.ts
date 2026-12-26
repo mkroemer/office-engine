@@ -486,6 +486,8 @@ export class RtfReader {
   unicode(n: number) {
     const code = n < 0 ? n + 65536 : n
     if (code === 9) this.char('\t')
+    else if (code === 0x2028) this.char('\n')
+    else if (code === 0x2029) this.par()
     else if (code >= 0x20 || code === 0) {
       if (code) this.char(String.fromCharCode(code))
     }

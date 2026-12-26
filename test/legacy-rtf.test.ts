@@ -256,6 +256,15 @@ describe('paragraph formatting', () => {
 
 const LISTS = String.raw`{\*\listtable{\list\listtemplateid1\listhybrid{\listlevel\levelnfc0\leveljc0\levelfollow0\levelstartat1{\leveltext\'02\'00.;}{\levelnumbers\'01;}\fi-360\li720}{\listlevel\levelnfc4\leveljc0\levelfollow0\levelstartat1{\leveltext\'03(\'01);}{\levelnumbers\'02;}\fi-360\li1440}\listid10}{\list\listtemplateid2{\listlevel\levelnfc23\leveljc0\levelfollow0\levelstartat1{\leveltext\'01\u-3913 ?;}{\levelnumbers;}\f2\fi-360\li720}\listid20}}{\*\listoverridetable{\listoverride\listid10\listoverridecount0\ls1}{\listoverride\listid20\listoverridecount0\ls2}{\listoverride\listid10\listoverridecount1{\lfolevel\listoverridestartat\levelstartat5}\ls3}}`
 
+describe('Unicode separators', () => {
+  test('a line separator breaks the line, a paragraph separator ends the paragraph', async () => {
+    const rtf = doc(String.raw`\pard\uc0 line one\uc0\u8232 line two\uc0\u8233 next\par{\uc1\u8232 ?}x\par`)
+    const { paras } = await open(rtf)
+    expect(texts(paras)).toEqual(['line one\nline two', 'next', '\nx'])
+    expect(await part(rtf)).toContain('<w:t xml:space="preserve">line one</w:t><w:br/><w:t xml:space="preserve">line two</w:t>')
+  })
+})
+
 describe('lists', () => {
   test('list tables and overrides', async () => {
     const { paras } = await open(
