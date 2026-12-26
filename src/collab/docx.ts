@@ -746,10 +746,19 @@ export class DocxCollab implements Adapter<DocxOp> {
   // ---------------------------------------------------------------- adapter
 
   transform(op: DocxOp, prior: DocxOp): DocxOp | null {
-    const r = this.past(op, prior)
+    let r = this.past(op, prior)
     // (moved past another edit: what it leaves was told of the text before that)
-    return r && r !== op && 'keep' in r ? ({ ...r, keep: undefined } as DocxOp) : r
+    if (r && r !== op && 'keep' in r) r = { ...r, keep: undefined } as DocxOp
+    if (r?.t === 'blocks' && op.t === 'blocks') {
+      const known = this.carried.get(op) ?? true
+      if (prior.t === 'blocks') this.carried.set(r, false)
+      else if (r !== op || !known) this.carried.set(r, known)
+    }
+    return r
   }
+
+  /** changes of blocks moved past others: whether all they were moved past is text that is in them now (see `blocksOverText`) */
+  private carried = new WeakMap<DocxOp, boolean>()
 
   private past(op: DocxOp, prior: DocxOp): DocxOp | null {
     if (op.t === 'blocks' && prior.t === 'text') return blocksOverText(op, prior)
@@ -873,14 +882,16 @@ export class DocxCollab implements Adapter<DocxOp> {
     this.touchedModel = true
     this.suppress++
     try {
-      const undo = kind === 'replay' || op.back === true ? this.ed.takingBack(() => this.run(op)) : this.run(op)
+      const run = () => (kind === 'replay' && this.carried.get(op) ? this.ed.retaking(() => this.run(op)) : this.run(op))
+      const undo = kind === 'replay' || op.back === true ? this.ed.takingBack(run) : run()
       // the editor's own undo steps of these paragraphs keep what the collaborator did in them
       if (kind === 'remote' && undo) {
         this.ed.remoteEdit(undo.flatMap((s) => (s.t === 'paras' ? [...s.before, ...s.next].flatMap((p) => (p.pid !== undefined ? [p.pid] : [])) : [])), joinOf(op))
         this.brought(op, undo)
       }
-      // (made at the same time as an edit of this copy's of the same paragraphs, whichever came first)
-      if (undo && (op.t === 'paras' || op.t === 'blocks') && (kind === 'replay' || this.unseen(op))) this.ed.mixed(pidsOf(undo.flatMap((s) => [...s.before, ...s.next] as Block[])))
+      // (made at the same time as an edit of this copy's of the same paragraphs, whichever came first; not where this one has
+      // the other's text in it, and that is all: which characters are which is known then)
+      if (undo && (op.t === 'paras' || op.t === 'blocks') && (kind === 'replay' ? !this.carried.get(op) : this.unseen(op))) this.ed.mixed(pidsOf(undo.flatMap((s) => [...s.before, ...s.next] as Block[])))
       if (kind === 'remote' && undo && op.t === 'blocks' && Array.isArray(op.set)) {
         const set = new Set(op.set)
         this.ed.remoteStep(op.next.filter((b): b is Paragraph => b.t === 'p' && b.pid !== undefined && set.has(b.pid)))

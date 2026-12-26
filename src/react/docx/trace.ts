@@ -235,6 +235,22 @@ export class Trace {
     return undefined
   }
 
+  /** the character, or the start of the paragraph, that the edit which put `s` in found before it */
+  origin(s: Span): Mark | undefined {
+    const holds = (x: string | Span) => typeof x === 'object' && x.id <= s.id && s.id < x.id + x.n
+    for (let i = this.log.length - 1; i >= 0; i--) {
+      const at = this.log[i].find((h) => h.put.length && holds(h.put[0]))
+      // (not one that only moved it)
+      if (at && !this.log[i].some((h) => h.out.some(holds))) return at.prev
+    }
+    return undefined
+  }
+
+  /** the characters followed that are in the document */
+  there(): Span[] {
+    return all([...this.now.values()].flat())
+  }
+
   /** the log was cut short: the paragraphs neither it nor `more`, what the history knows, has anything of are followed no longer */
   sweep(more: () => Hunk[]) {
     if (!this.short) return
@@ -819,6 +835,11 @@ function has(spans: Span[], s: Span): boolean {
   return lo < spans.length && spans[lo].id < s.id + s.n
 }
 
+/** what of `x` is among the characters `chars` (see `Trace.there`) and `units` */
+export function among(x: Items, chars: Span[], units: Set<string>): Items {
+  return { chars: cutter([chars])(x.chars).filter((s) => has(chars, s)), units: x.units.filter((u) => units.has(u)) }
+}
+
 function minus(a: Items, b: Items): Items {
   const atoms = cutter([a.chars, b.chars])
   const there = new Set<string | number>([...atoms(b.chars).map((s) => s.id), ...b.units])
@@ -870,7 +891,16 @@ export function rerun(
   if (now.some((b) => b.t !== 'p' && !holds(b))) return undefined
   const nowIds = trace.of(now)
   const kill = side === 'before' ? step.put : step.took
-  const atoms = cutter([items(to, toIds), items(was, wasIds), items(now, nowIds), step.known, kill, step.out].map((x) => x.chars))
+  // what others typed: what it was put in after
+  const typedAt = new Map<number, Mark>()
+  for (const s of now.length ? cutter([step.known.chars])([...nowIds.values()].flat()) : []) {
+    if (has(step.known.chars, s)) continue
+    let mark = trace.origin(s)
+    for (let k = 0; k < 100 && typeof mark === 'number' && !has(step.known.chars, { id: mark, n: 1 }); k++) mark = trace.origin({ id: mark, n: 1 })
+    if (mark !== undefined) typedAt.set(s.id, mark)
+  }
+  const marks = [...typedAt.values()].flatMap((m) => (typeof m === 'number' ? [{ id: m, n: 1 }] : []))
+  const atoms = cutter([...[items(to, toIds), items(was, wasIds), items(now, nowIds), step.known, kill, step.out].map((x) => x.chars), marks])
   const setOf = (x: Items) => new Set<string | number>([...atoms(x.chars).map((s) => s.id), ...x.units])
   const [dies, comes, known] = [kill, step.out, step.known].map(setOf)
   const list = (blocks: Block[], ids: Spans, live: boolean): Item[] =>
@@ -901,7 +931,7 @@ export function rerun(
     else if (placed.has(id)) before = id
   }
   const own = [...(more.get(undefined) ?? []), ...order.flatMap((x) => [x, ...(more.get(x.id) ?? [])])]
-  const lines = paragraphs(arrange(own, present, known, dies, side))
+  const lines = paragraphs(arrange(own, present, known, dies, side, typedAt))
   // a section break and a table need a paragraph after them (not a break at the end of the document): one that would go stays
   const spare = present.filter((x) => typeof x.id === 'string' && x.unit.pid !== undefined && !lines.some((y) => y.head.unit.pid === x.unit.pid))
   for (let i = 0; spare.length && i < lines.length; i++) {
@@ -943,7 +973,7 @@ function add<K>(to: Map<K, Item[]>, k: K, x: Item) {
 }
 
 /** `all` that stays of a step and comes back, with what of `present` others put in between */
-function arrange(all: Item[], present: Item[], known: Set<number | string>, dies: Set<number | string>, side: 'before' | 'after'): Item[] {
+function arrange(all: Item[], present: Item[], known: Set<number | string>, dies: Set<number | string>, side: 'before' | 'after', typedAt: Map<number, Mark>): Item[] {
   const lines: Item[][] = []
   for (const x of present) text(x) ? lines[lines.length - 1].push(x) : lines.push([x])
   // a paragraph that goes: text others joined to it stays there, with what they typed. (Typed only, it goes with what is
@@ -957,6 +987,8 @@ function arrange(all: Item[], present: Item[], known: Set<number | string>, dies
   }
   const own = all.filter((x) => !leaves.has(x))
   const ours = new Set(own.map((x) => x.id))
+  // (typed text comes after what it was typed after, when that comes back now)
+  const back = new Map(own.flatMap((x) => (x.live ? [] : [[x.id, x] as const])))
   const home = new Map<Item, Item>()
   own.reduce<Item | undefined>((head, x) => (text(x) ? (head && home.set(x, head), head) : x), undefined)
   // what others typed stays after what it follows. What they joined to the step's text goes on following all that comes back
@@ -977,7 +1009,7 @@ function arrange(all: Item[], present: Item[], known: Set<number | string>, dies
       } else if (!dies.has(x.id) && !leaves.has(x)) {
         join ||= k > last && text(x) && !known.has(x.id) && (x.id as number) < TYPED
         if (join) add(joined, after, x)
-        else add(typed, near, x)
+        else add(typed, (text(x) && back.get(typedAt.get(x.id as number)!)) || near, x)
       }
     })
     if (leaves.has(head)) apart.push({ list: line.filter((x) => leaves.has(x)), after })

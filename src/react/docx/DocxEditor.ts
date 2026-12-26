@@ -16,7 +16,7 @@ import { cellsIn, deleteCol, deleteRow, distributeCols, gridOf, idsOf, insertCol
 import { changeSpans, hasChanges, resolveRuns, trackEdit } from './track'
 import { keepCells, mergedInto } from './cells'
 import type { Lines } from './paginate'
-import { leaves, rerun, Trace, type Hunk, type Keep, type Span, type Step } from './trace'
+import { among, leaves, rerun, Trace, type Hunk, type Keep, type Span, type Step } from './trace'
 import { withMarkers } from './markers'
 import { collapsed, deleteRange, formatRange, linkSpan, markRange, normalize, placeAfter, plen, rebaseRuns, replacedAlike, rlen, runAt, runsText, shiftPa, sliceRuns, splitRuns, stillIn, textDiff, type Pos, type RRun, type Sel } from '../edit/rich'
 
@@ -1186,6 +1186,26 @@ export class DocxEditor implements RichHost<Paragraph> {
       if (e.blocks?.step?.known.units.some((u) => ids.has(u))) e.blocks.step = undefined
       if (e.did && [...e.before, ...e.after].some((p) => ids.has('p' + p.pid))) e.did = undefined
     }
+  }
+
+  /**
+   * makes a change of blocks again (`run`) that was moved past others' edits (collaboration hook): what it took out is only
+   * what those had left there
+   */
+  retaking<T>(run: () => T): T {
+    if (!this.trace.on) return run()
+    const units = () => new Set(this.st.blocks.flatMap(idsOf))
+    const [chars, had] = [this.trace.there(), units()]
+    const out = run()
+    const [now, has] = [this.trace.there(), units()]
+    for (const { blocks } of this.steps()) {
+      if (!blocks?.step) continue
+      const was = among(blocks.step.out, chars, had)
+      const stays = among(was, now, has)
+      const size = (x: typeof was) => x.units.length + x.chars.reduce((n, s) => n + s.n, 0)
+      if (size(stays) < size(was)) blocks.step = { ...blocks.step, out: was }
+    }
+    return out
   }
 
   /** the blocks [from, to) and the parts next to them of the paragraphs they begin and end with */

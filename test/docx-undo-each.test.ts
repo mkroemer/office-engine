@@ -96,6 +96,32 @@ describe('deletions over a table, undone and redone in turn with those of anothe
     })
 })
 
+/** the other's edit reaches the hub first, and the deletion takes its text along: undone, that is in its own paragraph again (#141) */
+describe('a deletion made at the same moment as an edit of what is left, both undone and redone', () => {
+  const sect = para('abc', '<w:sectPr><w:pgSz w:w="10000" w:h="15840"/></w:sectPr>')
+  const edits: [name: string, edit: (x: E) => void, both: string, without: string, all: string][] = [
+    ['the next paragraph joined to it', (x) => opDelete(x.ed, at(2, 3, 3, 0)), 'afghi', 'defghi', 'def | ghi | End'],
+    ['text typed in it', (x) => opInsert(x.ed, at(2, 2), 'X'), 'aXf', 'deXf', 'def | ghi | End'],
+  ]
+  for (const [name, edit, both, without, all] of edits)
+    for (const over of ['[t]', '§'])
+      test(`${name}, over ${over === '§' ? 'a section break' : 'a table'}`, async () => {
+        const tail = name.startsWith('text') ? ' | ghi | End' : ' | End'
+        const r = await two(await bareDocx((over === '§' ? sect : para('abc') + T) + para('def') + para('ghi') + para('End')))
+        edit(r.b)
+        opDelete(r.a.ed, at(0, 1, 2, 2))
+        const mid = over === '§' ? ' | §' : ''
+        expect(await r.shown()).toBe(both + mid + tail)
+        r.a.ed.undo()
+        expect(await r.shown()).toBe(`abc | ${over} | ${without}${tail}`)
+        r.b.ed.undo()
+        expect(await r.shown()).toBe(`abc | ${over} | ${all}`)
+        r.b.ed.redo()
+        expect(await r.shown()).toBe(`abc | ${over} | ${without}${tail}`)
+        r.close()
+      })
+})
+
 /**
  * The document as items in order: ^ the start of a paragraph, letters, [t] a table, § a section break, which a deletion
  * leaves. Each letter is there once, so there is no guessing by what a text reads like.
