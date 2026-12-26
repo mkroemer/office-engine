@@ -651,7 +651,7 @@ export const en = {
     imageOf: (ext: string) => `${ext} image`,
     media: 'media',
     present: 'Present',
-    presentTitle: 'Present (F5)',
+    presentTitle: 'Present (⇧F5)',
     fromCurrent: 'From current slide',
     fromStart: 'From beginning',
     commentHint: 'Select a shape, or right-click the slide where the comment goes.',

@@ -179,6 +179,62 @@ describe('pptx editing', () => {
     expect(await v.page.evaluate(() => document.fullscreenElement?.className)).toBe('de-present')
     expect(await v.page.locator('.de-present-n').innerText()).toMatch(/^2\s*\//)
   })
+
+  describe('F5 and Shift+F5', () => {
+    /** slide 3 current, and a record of whether the page's F5 was taken from the browser */
+    const atSlide3 = async () => {
+      const v = await open()
+      await v.page.evaluate(() => {
+        ;(window as any).f5 = []
+        window.addEventListener('keydown', (e) => e.key === 'F5' && (window as any).f5.push(e.defaultPrevented))
+      })
+      await v.page.locator('.de-thumb').nth(2).click()
+      await v.page.waitForFunction(() => document.querySelector('.de-bar')?.textContent?.includes('Slide 3 of 5'))
+      return v
+    }
+    /** presses `key`, and tells the slide the show starts at; the show is closed again */
+    const startsAt = async (v: Viewer, key: string) => {
+      await v.page.keyboard.press(key)
+      await v.page.locator('.de-present').waitFor({ timeout: 5000 })
+      const n = (await v.page.locator('.de-present-n').innerText()).replace(/\s/g, '')
+      await v.page.keyboard.press('Escape')
+      await v.page.locator('.de-present').waitFor({ state: 'detached' })
+      return n
+    }
+    const taken = (v: Viewer) => v.page.evaluate(() => (window as any).f5)
+
+    test('F5 starts at the first slide, also again after a show', async () => {
+      const v = await atSlide3()
+      expect(await startsAt(v, 'F5')).toBe('1/5')
+      expect(await startsAt(v, 'F5')).toBe('1/5')
+      expect(await taken(v)).toEqual([true, true])
+    })
+
+    test('Shift+F5 starts at the current slide', async () => {
+      const v = await atSlide3()
+      expect(await startsAt(v, 'Shift+F5')).toBe('3/5')
+    })
+
+    test('F5 while typing in a text box starts the show and keeps the text', async () => {
+      const v = await atSlide3()
+      await v.page.locator('.de-slide-frame[data-slide="3"]').getByText('A free text box').first().click()
+      await v.page.locator('.de-txt-edit').waitFor()
+      await v.page.keyboard.press('ControlOrMeta+a')
+      await v.page.keyboard.type('Typed before the show')
+      expect(await startsAt(v, 'F5')).toBe('1/5')
+      expect(await taken(v)).toEqual([true])
+      expect(await v.page.locator('.de-slide-frame[data-slide="3"]').innerText()).toContain('Typed before the show')
+      expect(JSON.stringify((await (await saved(v)).slide(2)).els)).toContain('Typed before the show')
+      expect(v.errors).toEqual([])
+    })
+
+    test('F5 with a toolbar button focused starts the show', async () => {
+      const v = await atSlide3()
+      await v.btn('Slide background').focus()
+      expect(await startsAt(v, 'F5')).toBe('1/5')
+      expect(await taken(v)).toEqual([true])
+    })
+  })
 })
 
 describe('pptx thumbnails', () => {
