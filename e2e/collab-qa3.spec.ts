@@ -217,7 +217,7 @@ describe('QA 3: the sheet list changed by a collaborator (#429)', () => {
     await tab(a, 'Notes').click()
     await a.page.waitForTimeout(400)
     await a.typeCell('B5', 'to undo')
-    for (let i = 0; i < 2; i++) await a.page.keyboard.press('Control+z')
+    for (let i = 0; i < 2; i++) await a.page.keyboard.press('ControlOrMeta+z')
     await a.page.waitForTimeout(800)
     // (adding the sheet is no step of the history: it stays)
     expect(await tabs(a)).toEqual(['Sales', 'Sheet4', 'Notes', 'Data'])
