@@ -674,13 +674,20 @@ async function ensureLevel(doc: DocxDocument, numId: string, ilvl: number) {
   doc.numbering = new Numbering(parseXml(out), doc.theme)
 }
 
+/** whether a paragraph's changes may reach the list it is in (nearly every paragraph made by an Enter says it has no page break) */
+const mayList = (x: ParaSpec) => !!x.pd && Object.keys(x.pd).some((k) => k !== 'pageBreak')
+
 async function applyParaDirty(doc: DocxDocument, pPr: RNode, pd: ParaDirty, W: string) {
   const val = W + 'val'
   const put = (l: string, node: RNode | undefined) => setOrdered(pPr, node, l, PPR_ORDER)
   if (pd.style !== undefined) put('pStyle', pd.style && pd.style !== doc.styles.defaultPara ? el(W + 'pStyle', { [val]: pd.style }) : undefined)
   if (pd.align !== undefined) put('jc', pd.align ? jcEl(W, pd.align) : undefined)
   putSpacing(pPr, W, pd)
-  if (pd.pageBreak !== undefined) put('pageBreakBefore', pd.pageBreak ? el(W + 'pageBreakBefore') : undefined)
+  if (pd.pageBreak !== undefined) {
+    // (turned off in so many words only where the style would turn it on)
+    const off = pd.pageBreak === false && doc.styles.para(readStyle(pPr)).ps.pageBreakBefore
+    put('pageBreakBefore', pd.pageBreak ? el(W + 'pageBreakBefore') : off ? el(W + 'pageBreakBefore', { [val]: '0' }) : undefined)
+  }
   if (pd.indL !== undefined) {
     const ind = clone(kidOf(pPr, 'ind') ?? el(W + 'ind'))
     setAttr(ind, W + 'start', undefined)
@@ -1485,7 +1492,7 @@ export async function applyEdit(doc: DocxDocument, op: EditOp): Promise<EditResu
   doc.markEdited()
   // list numbering only needs recomputing when list paragraphs or paragraph properties are involved
   const involved = [op.anchor, ...op.list.map((x) => x.pid), ...(op.remove ?? [])]
-  const listy = op.list.some((x) => x.pd) || involved.some((pid) => doc.info.get(pid)?.num)
+  const listy = op.list.some(mayList) || involved.some((pid) => doc.info.get(pid)?.num)
   const listPids = op.list.map((s) => s.pid)
   for (const pid of [...listPids, ...(op.remove ?? [])]) if (pid !== op.anchor || op.beside) detach(doc, pid)
   let at: Place = anchor
@@ -1872,7 +1879,7 @@ export async function applyTable(doc: DocxDocument, op: TableOp): Promise<EditRe
   const pids = paras.map((p) => p.spec.pid)
   // the paragraphs it held: a list among them numbered the lists after it
   const was = (op.item !== undefined ? (doc.itemTables.get(op.item) ?? doc.itemParas.get(placeOfTable(op.item).item)) : doc.newTables.get(op.tid)) ?? []
-  const listy = paras.some((p) => p.spec.pd) || was.some((pid) => doc.info.get(pid)?.num)
+  const listy = paras.some((p) => mayList(p.spec)) || was.some((pid) => doc.info.get(pid)?.num)
   if (op.item !== undefined) {
     const id = fileTable(op.item)
     const own = homeOf(doc, op.item)

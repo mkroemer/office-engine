@@ -323,7 +323,7 @@ export interface Paragraph {
   caret?: Inline
 }
 
-/** null (alignment, spacing): the paragraph stops setting the property itself, its style decides. */
+/** null (alignment, spacing, page break): the paragraph stops setting the property itself, its style decides. */
 export interface ParaDirty {
   style?: string
   align?: 'left' | 'center' | 'right' | 'justify' | 'distribute' | null
@@ -335,7 +335,8 @@ export interface ParaDirty {
   /** spacing before / after in pt */
   before?: number | null
   after?: number | null
-  pageBreak?: boolean
+  /** "page break before"; false: none, also when the style has it */
+  pageBreak?: boolean | null
 }
 
 export type SpecRun =

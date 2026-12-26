@@ -265,6 +265,12 @@ export type DocxCommit = { kind: 'paras'; before: Paragraph[]; next: Paragraph[]
 const listOf = (p: Paragraph | undefined): 'bullet' | 'number' | undefined => (!p ? undefined : p.pd?.list !== undefined ? (p.pd.list === 'none' ? undefined : p.pd.list) : p.lst)
 const levelOf = (p: Paragraph): number => p.pd?.ilvl ?? p.ilvl ?? 0
 
+/**
+ * The changes of `p` given the style `style`: that one says whether a page starts at the paragraph. "No page break"
+ * (`pageBreak: false`, as the second half of a split has it) was said of the style it had.
+ */
+const restyled = (p: Paragraph, style: string): ParaDirty => ({ ...p.pd, style, ...(p.pd?.pageBreak === false && style !== p.sid ? { pageBreak: null } : {}) })
+
 export class DocxEditor implements RichHost<Paragraph> {
   readonly input: RichInput
   private pendSel: Sel | null = null
@@ -443,10 +449,15 @@ export class DocxEditor implements RichHost<Paragraph> {
       ver: 0,
       caret: right.length ? undefined : ((runAt(left, plen(left)) as Inline | undefined) ?? p.caret),
     }
+    // The page break before the paragraph stays with its first half, at the start of a paragraph too: what is on its page
+    // stays there. The second half is written from the same paragraph of the file, or has the style that sets the break.
+    // (Said of every one: whether there is a break to keep away is the engine's to know. A style picked a moment ago
+    // has not been answered yet, and of a paragraph a page break in its text cuts, the first part has the property.)
+    b.pd = { ...b.pd, pageBreak: false }
     if (atEnd) {
       const next = this.styles.find((s) => s.id === p.sid)?.next
       if (next && next !== p.sid) {
-        b.pd = { ...(b.pd ?? {}), style: next }
+        b.pd = restyled(b, next)
         b.sid = next
       }
     }
@@ -828,6 +839,9 @@ export class DocxEditor implements RichHost<Paragraph> {
         const was = l.list[l.index] as Paragraph
         const p = { ...paras[i], from: was.from, orig: was.orig, pd: was.pd, edited: was.edited, keepSect: was.keepSect, ver: was.ver, pb: was.pb }
         this.put(l.pa, p)
+        // (the first part starts a page when the file says so: the property set or taken off, another style; the others
+        // follow a page break in the text)
+        if (i === 0) p.pb = paras[0].pb
         // converted with the styles as they are by now
         this.lookAt.set(p, this.styleGen)
         this.converted(was, p)
@@ -1447,7 +1461,7 @@ export class DocxEditor implements RichHost<Paragraph> {
     if (!r) return
     const next = r.pas.map((pa) => {
       const p = this.para(pa)!
-      const pd = { ...(p.pd ?? {}), ...patch }
+      const pd = { ...(patch.style !== undefined ? restyled(p, patch.style) : p.pd), ...patch }
       return { ...p, pd, ps: { ...p.ps, ...optimistic }, edited: true, sid: patch.style ?? p.sid }
     })
     this.replace(r.pas, next, sel, { label: 'para', want: true })
@@ -1723,7 +1737,7 @@ export class DocxEditor implements RichHost<Paragraph> {
   private emptyPara(tpl: Paragraph): Paragraph {
     return {
       t: 'p', ps: { ...tpl.ps, indFirst: undefined, indL: undefined }, runs: [], markSz: tpl.markSz, markFont: tpl.markFont,
-      pid: this.nextPid++, from: tpl.from ?? tpl.pid, orig: [], edited: true, keepSect: false, pd: { style: '', list: 'none' }, sid: undefined,
+      pid: this.nextPid++, from: tpl.from ?? tpl.pid, orig: [], edited: true, keepSect: false, pd: { style: '', list: 'none', pageBreak: false }, sid: undefined,
     }
   }
 
@@ -1752,8 +1766,9 @@ export class DocxEditor implements RichHost<Paragraph> {
     const mk = (tpl: { blocks: Block[] }) => {
       const p = tpl.blocks.find((b): b is Paragraph => b.t === 'p') ?? (this.st.blocks.find((b) => b.t === 'p' && b.pid !== undefined) as Paragraph)
       // (what the template cell's paragraph changes of the one it was made from comes along: a cell of a table made in a
-      // heading has the heading's paragraph properties, and its own style taken off; without it, the new cell was a heading)
-      return { ...this.emptyPara(p), pd: p.pd ?? {}, ps: p.ps, sid: p.sid }
+      // heading has the heading's paragraph properties, and its own style taken off; without it, the new cell was a heading;
+      // not a page break before it)
+      return { ...this.emptyPara(p), pd: { ...p.pd, pageBreak: false }, ps: p.ps, sid: p.sid }
     }
     let next: Table | null = t
     let caret = `${bi}.${ri}.${ci}.0`
@@ -1848,7 +1863,7 @@ export class DocxEditor implements RichHost<Paragraph> {
     const g = gridOf(t).cells.find((c) => c.ri === ri && c.ci === ci)?.g ?? 0
     const next = unmergeCell(t, ri, ci, (tpl) => {
       const p = tpl.blocks.find((b): b is Paragraph => b.t === 'p') ?? (this.st.blocks.find((b) => b.t === 'p' && b.pid !== undefined) as Paragraph)
-      return { ...this.emptyPara(p), pd: {}, ps: p.ps, sid: p.sid }
+      return { ...this.emptyPara(p), pd: { pageBreak: false }, ps: p.ps, sid: p.sid }
     })
     if (!next) return false
     this.putTable(bi, t, next, ri, g)
@@ -2048,21 +2063,27 @@ export class DocxEditor implements RichHost<Paragraph> {
 
   private pasteParas(sel: Sel, paras: PastedPara[]) {
     const lines = paras.map((p) => p.runs as RRun[])
-    const headingId = (n: number) => this.styles.find((s) => s.name.toLowerCase() === `heading ${n}`)?.id
+    const headingOf = (p: PastedPara | undefined) => (p?.heading ? this.styles.find((s) => s.name.toLowerCase() === `heading ${p.heading}`)?.id : undefined)
+    const into = this.para(ordered(this, sel)[0].pa)?.sid
     const props = paras.map((p, i) => {
       // a paragraph after a list item is split from it and would stay an item
       const leaves = !p.list && i > 0 && !!paras[i - 1].list
-      if (!p.heading && !p.list && !leaves) return undefined
+      const h = headingOf(p)
+      // one after a heading is split from it too, and would be one: it has the style of the paragraph pasted into, unless
+      // the heading's style says which one follows
+      const over = h || i === 0 ? undefined : headingOf(paras[i - 1])
+      if (!h && !p.list && !leaves && !over) return undefined
       return (q: Paragraph) => {
-        const pd: ParaDirty = { ...(q.pd ?? {}) }
-        const h = p.heading ? headingId(p.heading) : undefined
-        if (h) pd.style = h
+        const plain = over !== undefined && q.sid === over
+        const pd: ParaDirty = h ? restyled(q, h) : plain ? { ...q.pd, style: into ?? '', pageBreak: false } : { ...q.pd }
+        // (a heading after a heading is not the second half of it: its style says whether it starts a page)
+        if (h && i > 0) pd.pageBreak = null
         if (p.list) {
           pd.list = p.list
           if (p.level) pd.ilvl = p.level
           else delete pd.ilvl
         } else if (leaves) pd.list = 'none'
-        return { ...q, pd, sid: h ?? q.sid, edited: true }
+        return { ...q, pd, sid: plain ? into : (h ?? q.sid), edited: true }
       }
     })
     opInsertRuns(this, sel, lines, { label: 'paste' }, props as unknown as ((p: RichParaLike) => RichParaLike)[])
@@ -2418,7 +2439,7 @@ export class DocxEditor implements RichHost<Paragraph> {
     // to the style reaches this text too; kept where dropping it would show (it overrides a table or character style).
     const ref = runLook((runAt(src.runs as RRun[], o) as (Inline & { t: 'text' }) | undefined)?.s)
     const refP = paraLook(src.ps)
-    const plain = cur.map((p): Paragraph => ({ ...p, pd: { ...(p.pd ?? {}), style: id }, sid: id, edited: true }))
+    const plain = cur.map((p): Paragraph => ({ ...p, pd: restyled(p, id), sid: id, edited: true }))
     const tidy = plain.map((p): Paragraph => {
       const pd: ParaDirty = { ...p.pd }
       const own = paraLook(p.ps)
