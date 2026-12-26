@@ -22,6 +22,7 @@ import { domFromPos, paraRanges } from '../react/edit/input'
 import { cutOf, mergeParas, paraEdit, putAt, relooked, typedIn, untold, type Cut, type ParaEdit, type StepOf, type Theirs, type Was } from '../react/docx/merge'
 import { notElsewhere } from '../react/docx/tables'
 import { normalize, plen, runsText, sliceRuns, splitRuns, type Pos, type RRun, type Sel } from '../react/edit/rich'
+import { across, keeps, largest, parts, type Kept, type Splice } from './docx-text'
 import { watchHost } from './hosts'
 import type { Adapter, ApplyResult, Before } from './session'
 import { applyComment, revertComment, type CommentOp } from './comments'
@@ -40,9 +41,9 @@ export type DocxOp =
   /**
    * `over`: the edit replaced more than the op says, characters by the same ones (see `replacedAlike`); only told, for `hadOf`.
    * `look`: `ins` is the text it replaces, looking another way: it goes with that text, where typing stays. `into`: a merge
-   * of cells left the paragraph out, empty (`into` of `blocks`): it is put back after this one. `step`, `back`: see `StepOf`
+   * of cells left the paragraph out, empty (`into` of `blocks`): it is put back after this one. `kept`: see `Splice`. `step`, `back`: see `StepOf`
    */
-  | ({ t: 'text'; pid: number; at: number; del: number; ins: Inline[]; over?: boolean; look?: boolean; into?: number } & StepOf)
+  | ({ t: 'text'; pid: number; at: number; del: number; ins: Inline[]; over?: boolean; look?: boolean; into?: number; kept?: Kept[] } & StepOf)
   /**
    * `base`: the text of each paragraph of `before` as the op found it, by which a concurrent edit of their text is
    * carried into `next`. `over`: as above. `missed`: those of `before` another op wrote anew that this one was moved
@@ -157,7 +158,7 @@ const isNumber = (x: unknown) => typeof x === 'number'
 
 /** whether a change of the document's blocks is of the shape an editor gives it (see `Adapter.takes`) */
 function isChange(op: { t?: unknown } & Record<string, unknown>): boolean {
-  if (op.t === 'text') return typeof op.pid === 'number' && count(op.at) && count(op.del) && list(op.ins, isRun)
+  if (op.t === 'text') return typeof op.pid === 'number' && count(op.at) && count(op.del) && list(op.ins, isRun) && keeps(op as unknown as Splice)
   if (op.t === 'paras') return list(op.before, isNumber) && (op.before as unknown[]).length > 0 && (op.base == null || list(op.base, (t) => typeof t === 'string')) && list(op.next, (p) => isBlock(p) && (p as Block).t === 'p' && isNumber((p as Paragraph).pid))
   if (op.t === 'blocks') return list(op.before, isObj) && (op.prev == null || isObj(op.prev)) && list(op.next, isBlock)
   return true
@@ -260,6 +261,18 @@ export function diffRuns(a: Inline[], b: Inline[]): { at: number; del: number; i
   return { at: pre, del: x.length - pre - suf, ins: mid as Inline[] }
 }
 
+/** the same of an edit of one paragraph that left only `head` and `tail` characters in place: that is which of equal ones it was of */
+function editedAt(before: Paragraph, next: Paragraph, keep?: [head: number, tail: number]) {
+  const d = diffRuns(before.runs, next.runs)
+  const [cut] = (d && keep && cutOf([before], [next], keep)) ?? []
+  if (!cut) return d
+  const [at, del, n] = cut
+  const ins = sliceRuns(next.runs as RRun[], at, at + n) as Inline[]
+  if (diffRuns(spliceRuns(before.runs, at, del, ins), next.runs)) return d
+  const r = diffRuns(sliceRuns(before.runs as RRun[], at, at + del) as Inline[], ins)
+  return r && { ...r, at: at + r.at }
+}
+
 export function spliceRuns(runs: Inline[], at: number, del: number, ins: Inline[]): Inline[] {
   const n = plen(runs as RRun[])
   const a = Math.max(0, Math.min(at, n))
@@ -278,6 +291,7 @@ const SEP = '\n'
 
 type Paras = Extract<DocxOp, { t: 'paras' }>
 type Text = Extract<DocxOp, { t: 'text' }>
+const keptIn = (op: Text) => op.kept?.reduce((k, [, , n]) => k + n, 0) ?? 0
 
 const editOf = (op: Paras) => paraEdit(op.before, op.base, op.next, op.cuts, op.look === true)
 
@@ -369,12 +383,9 @@ function textOverParas(op: Text, prior: Paras): DocxOp | null {
   const put = sliceRuns(r.next[0].runs as RRun[], at, at + ins) as Inline[]
   // (typed over text of which only the same characters are left: not those with another look)
   const over = !r.look && del > 0 && runsText(put as RRun[]) === r.base[0].slice(at, at + del)
-  const { look: _l, ...rest } = op
+  const { look: _l, kept: _k, ...rest } = op
   return { ...rest, pid: r.before[0], at, del, ins: put, ...(over ? { over } : {}), ...(r.look ? { look: true } : {}) }
 }
-
-/** a stretch of a paragraph's text: of what was there before two ops (`base`), or of what one of them put in */
-type Piece = { of: 'base' | Text; from: number; to: number }
 
 /** reads `text` from its start: each call the next `n` characters */
 function reader<P extends { from: number; to: number }>(text: P[]): (n: number) => P[] {
@@ -392,14 +403,6 @@ function reader<P extends { from: number; to: number }>(text: P[]): (n: number) 
     }
     return out
   }
-}
-
-/** `text` with [at, at + del) replaced */
-function patched(text: Piece[], at: number, del: number, ins: Piece[]): Piece[] {
-  const read = reader(text)
-  const head = read(at)
-  read(del)
-  return [...head, ...ins, ...read(Infinity)]
 }
 
 /** farther on than any text goes: what a peer says is there is not counted past it */
@@ -482,7 +485,10 @@ function replaced(ops: DocxOp[], asked: (op: DocxOp) => boolean, spend: Spend): 
   }
   return ops.map((op) => {
     if (!asked(op)) return []
-    if (op.t === 'text') return textOf(op.pid).change(inReach(op).at, inReach(op).del, plen(op.ins as RRun[]), op.look)
+    if (op.t === 'text') {
+      const { at, del } = inReach(op)
+      return parts({ ...op, at, del }).flatMap((p) => textOf(op.pid).change(p.at, p.del, plen(p.ins as RRun[]), op.look))
+    }
     const e = op.t === 'paras' && editOf(op)
     if (!e) return []
     // (the parts of a paragraph a page break cuts are one text)
@@ -531,52 +537,6 @@ function met(a: DocxOp[], b: DocxOp[]): (op: DocxOp) => boolean {
   }
 }
 
-/**
- * Text typed in a paragraph (`op`), as the ops made after `later` see it: the change that makes of the paragraph with
- * `later` in it what `op`, then `later` moved past it (`moved`), made. To the character: a change of paragraphs made
- * after `later` says what it found in them, and is not merged when that is not what was there.
- */
-function textSeen(op: Text, later: Text, moved: Text): Text | null {
-  const whole = (t: Text): Piece[] => [{ of: t, from: 0, to: plen(t.ins as RRun[]) }]
-  // (the text around the two is the same in both)
-  const from = Math.min(op.at, later.at)
-  const text: Piece[] = [{ of: 'base', from, to: Math.max(op.at + op.del, later.at + later.del) }]
-  // (what `moved` puts: see `DocxCollab.transform`)
-  const alone = moved.ins === later.ins
-  const put = alone ? whole(later) : plen(later.ins as RRun[]) === later.del ? patched(whole(later), op.at - later.at, op.del, whole(op)) : [...whole(later), ...whole(op)]
-  const a = patched(text, later.at - from, later.del, whole(later))
-  const b = patched(patched(text, op.at - from, op.del, whole(op)), moved.at - from, moved.del, put)
-  let at = from
-  const same = (x: Piece | undefined, y: Piece | undefined, end: 'from' | 'to') => !!x && !!y && x.of === y.of && x[end] === y[end]
-  while (same(a[0], b[0], 'from')) {
-    const k = Math.min(a[0].to - a[0].from, b[0].to - b[0].from)
-    at += k
-    for (const t of [a, b]) if (t[0].to - t[0].from === k) t.shift(); else t[0] = { ...t[0], from: t[0].from + k }
-  }
-  while (same(a[a.length - 1], b[b.length - 1], 'to')) {
-    const [x, y] = [a[a.length - 1], b[b.length - 1]]
-    const k = Math.min(x.to - x.from, y.to - y.from)
-    for (const t of [a, b]) {
-      const z = t.pop()!
-      if (z.to - z.from > k) t.push({ ...z, to: z.to - k })
-    }
-  }
-  // (a look is one still when it puts just what it takes: its own text is that at its place)
-  const chars = (t: Piece[]) => {
-    const out: [of: string, from: number, to: number][] = []
-    for (const p of t) {
-      const [of, from] = [p.of === later ? 'later' : 'base', p.from + (p.of === op ? op.at : 0)]
-      const last = out[out.length - 1]
-      if (last?.[0] === of && last[2] === from) last[2] += p.to - p.from
-      else out.push([of, from, from + p.to - p.from])
-    }
-    return out.join()
-  }
-  const { look: _l, ...rest } = op
-  const ins = b.flatMap((p) => (p.of === 'base' ? [] : sliceRuns(p.of.ins as RRun[], p.from, p.to))) as Inline[]
-  return a.length || ins.length ? { ...(op.look && chars(a) === chars(b) ? op : rest), at, del: a.reduce((k, p) => k + p.to - p.from, 0), ins: normalize(ins as RRun[]) as Inline[] } : null
-}
-
 /** A change of paragraphs that a change of blocks sequenced first took apart or joined: see `parasInBlocks` */
 function parasOverBlocks(op: Extract<DocxOp, { t: 'paras' }>, prior: Extract<DocxOp, { t: 'blocks' }>): DocxOp | null {
   const { cut, text, to } = parasInBlocks(op, prior)
@@ -603,13 +563,6 @@ function joinOf(op: DocxOp): { gone: number[]; pid: number; text: string } | und
   const kept = uniq(op.next.map((p) => p.pid!))
   const text = kept.length === 1 ? foundIn(op, kept[0]) : undefined
   return text === undefined ? undefined : { gone: uniq(op.before).filter((pid) => pid !== kept[0]), pid: kept[0], text }
-}
-
-/** `x` (a position in the text before `prior` replaced [at, at+del) by `ins` chars) after it */
-function mapPos(x: number, at: number, del: number, ins: number, end: boolean): number {
-  if (x < at || (x === at && (del > 0 || end))) return x
-  if (x >= at + del) return x - del + ins
-  return at + ins
 }
 
 /** maps an offset through an edit of the text, using the common prefix / suffix */
@@ -890,11 +843,8 @@ export class DocxCollab implements Adapter<DocxOp> {
       const step = stepOf({ back: c.back, step: this.site && c.step !== undefined ? `${this.site}.${c.step}` : undefined })
       const { before: b, next: n } = this.whole(c.before, c.next)
       if (b.length === 1 && n.length === 1 && b[0].pid !== undefined && sameProps(b[0], n[0]) && this.locate(b[0].pid).length === 1) {
-        const d = diffRuns(b[0].runs, n[0].runs)
+        const d = editedAt(b[0], n[0], c.keep)
         if (!d) return
-        // (which of equal characters it was, the edit knows better)
-        const [cut] = (c.keep && cutOf(b, n, c.keep)) ?? []
-        if (cut && cut[1] === d.del && cut[2] === plen(d.ins as RRun[])) Object.assign(d, { at: cut[0], ins: sliceRuns(n[0].runs as RRun[], cut[0], cut[0] + cut[2]) })
         const look = !c.over && runsText(d.ins as RRun[]) === runsText(sliceRuns(b[0].runs as RRun[], d.at, d.at + d.del))
         this.push({ t: 'text', pid: b[0].pid, at: d.at, del: d.del, ins: d.ins.map((r) => this.tag(r)), ...(c.over ? { over: true } : {}), ...(look ? { look } : {}), ...step }, [{ t: 'paras', before: b, next: n }])
         return
@@ -958,14 +908,10 @@ export class DocxCollab implements Adapter<DocxOp> {
   }
 
   private moved(op: DocxOp, prior: DocxOp, seen: boolean): DocxOp | null {
-    if (op.t === 'blocks' && prior.t === 'text') return blocksOverText(op, prior)
+    if (op.t === 'blocks' && prior.t === 'text') return parts(prior).reduce(blocksOverText, op)
     if (op.t === 'blocks' && prior.t === 'paras') return blocksOverParas(op, prior)
     if (op.t === 'paras' && prior.t === 'text') return parasOverText(op, prior)
     if (op.t === 'paras' && prior.t === 'paras') return parasOverParas(op, prior, seen)
-    if (seen && op.t === 'text' && prior.t === 'text' && op.pid === prior.pid) {
-      const [a, b] = [inReach(op), inReach(prior)]
-      return textSeen(a, b, this.transform(b, a) as Text)
-    }
     if (op.t === 'paras' && prior.t === 'blocks') {
       // (a paragraph it only kept in place is as it was, those in the cells of a table it changed too)
       const kept = new Set([...prior.before.flatMap((k) => ('p' in k ? [k.p] : [])), ...(toldBy(prior).cells ? pidsOf(prior.next.filter((b) => b.t === 'tbl' && prior.before.some((k) => matches(b, k)))) : [])])
@@ -975,23 +921,10 @@ export class DocxCollab implements Adapter<DocxOp> {
     }
     if (op.t !== 'text') return op
     if (prior.t === 'text' && prior.pid === op.pid) {
-      const pins = plen(prior.ins as RRun[])
-      const at = mapPos(op.at, prior.at, prior.del, pins, false)
-      const end = op.del ? Math.max(at, mapPos(op.at + op.del, prior.at, prior.del, pins, true)) : at
-      // what the other put inside the range this op replaces is not part of what it replaces (the range now holds it):
-      // it stays. At its place when the op puts back as many characters as it takes (text given another look), else
-      // after what the op puts (the text around it was deleted or typed over).
-      const inside = pins > 0 && prior.at >= op.at && prior.at + prior.del <= op.at + op.del && (prior.del > 0 || (prior.at > op.at && prior.at < op.at + op.del))
-      if (inside) {
-        const k = prior.at - op.at
-        const ins = plen(op.ins as RRun[]) === op.del ? spliceRuns(op.ins, k, prior.del, prior.ins) : (normalize([...op.ins, ...prior.ins] as RRun[]) as Inline[])
-        return { ...op, at, del: end - at, ins }
-      }
-      // (of a look, some of what it is of has another text now: it puts back what it had of that)
-      const { look: _l, ...rest } = op
-      const as = op.look && prior.at < op.at + op.del && prior.at + prior.del > op.at ? rest : op
+      const [a, b] = [inReach(op), inReach(prior)]
+      const r = seen ? across(b, a)[1] : across(a, b)[0]
       // (one next to what the other took out is another op by it too: its place was before that, see `Theirs.was`)
-      return as === op && at === op.at && end - at === op.del && !(prior.del > 0 && (prior.at === op.at || prior.at + prior.del === op.at)) ? op : { ...as, at, del: end - at }
+      return r === a && prior.del > 0 && (prior.at === op.at || prior.at + prior.del === op.at) ? { ...r } : r
     }
     if (prior.t === 'paras' && (prior.before.includes(op.pid) || prior.next.some((p) => p.pid === op.pid))) {
       // the paragraph was rewritten: the splice goes where its place is now (without the text the paragraphs had: kept, clamped, while the paragraph still exists)
@@ -999,6 +932,8 @@ export class DocxCollab implements Adapter<DocxOp> {
     }
     if (prior.t === 'blocks') {
       const placed = textOverBlocks(op, prior)
+      // (what it keeps goes with the rest, when that is in one place still)
+      if (op.kept && placed !== undefined && placed?.del !== op.del) return textOverBlocks(largest(op), prior) ?? null
       if (placed !== undefined) return placed
       if (prior.before.some((k) => 'p' in k && k.p === op.pid) && !pidsOf(prior.next).includes(op.pid)) return null
       return intoMerged(op, op.pid, prior)
@@ -1178,8 +1113,8 @@ export class DocxCollab implements Adapter<DocxOp> {
   landed(ops: (DocxOp | null)[], were: Before<DocxOp>[][], sent: DocxOp[], alike: (DocxOp[] | null)[]) {
     if (!this.host) return
     // (what gives its text another look takes none out, however much of it is left)
-    const gone = (op: DocxOp) => (op.t === 'text' ? (op.look ? 0 : op.del) : op.t === 'paras' ? (editOf(op)?.cuts.reduce((n, [, del]) => n + del, 0) ?? NaN) : 0)
-    const puts = (op: DocxOp) => (op.t === 'text' ? !op.look && op.ins.length > 0 : op.t !== 'paras' || !!editOf(op)?.cuts.some(([, , ins]) => ins))
+    const gone = (op: DocxOp) => (op.t === 'text' ? (op.look ? 0 : op.del - keptIn(op)) : op.t === 'paras' ? (editOf(op)?.cuts.reduce((n, [, del]) => n + del, 0) ?? NaN) : 0)
+    const puts = (op: DocxOp) => (op.t === 'text' ? !op.look && plen(op.ins as RRun[]) > keptIn(op) : op.t !== 'paras' || !!editOf(op)?.cuts.some(([, , ins]) => ins))
     // when the steps here were made that `ops` are of
     const made = (ops: DocxOp[] | null) =>
       ops?.flatMap((op) => {
@@ -1189,13 +1124,23 @@ export class DocxCollab implements Adapter<DocxOp> {
     // where it put something in before a step here was made, for the steps it may be next to
     const place = (list: Before<DocxOp>[]): { was?: Was[] } => {
       if (!list.length) return {}
-      const was = list.flatMap(([op, by]): Was[] => {
-        const [step] = made([by])
-        if (op.t === 'text') return op.del || this.places.get(op) === 'lost' || (by.t === 'text' && (op.at < by.at || op.at > by.at + by.del)) ? [] : [{ step, pid: op.pid, at: op.at }]
-        const e = op.t === 'paras' && editOf(op)
+      // (of the ops that made a step, one after the other, or undid it: where it was before the first)
+      const runs: { step: number; of: Before<DocxOp>[] }[] = []
+      for (const x of list) {
+        const [step] = made([x[1]])
+        const last = runs[runs.length - 1]
+        if (step === undefined) continue
+        if (last?.step === step && !stepOf(x[1] as StepOf).back && !stepOf(last.of[0][1] as StepOf).back) last.of.push(x)
+        else runs.push({ step, of: [x] })
+      }
+      const was = runs.flatMap(({ step, of }): Was[] => {
+        const [[op]] = of
+        if (op.t === 'text') return of.some(([x]) => x.t !== 'text' || x.del || this.places.get(x) === 'lost') || !of.some(([x, by]) => by.t !== 'text' || (x.t === 'text' && x.at >= by.at && x.at <= by.at + by.del)) ? [] : [{ step, pid: op.pid, at: op.at }]
+        const [last] = of[of.length - 1]
+        const e = last.t === 'paras' && editOf(last)
         return e ? putAt(e).map((x) => ({ step, ...x })) : []
       })
-      return { was: was.filter((x) => x.step !== undefined) }
+      return { was }
     }
     this.ed.remoteCuts(
       ops.flatMap((op, i): { pids: number[]; edit?: Theirs | null; shared: (number | undefined)[] }[] => {
@@ -1212,7 +1157,7 @@ export class DocxCollab implements Adapter<DocxOp> {
         if (op ? Number.isNaN(gone(op)) : puts(sent[i])) shared.push(undefined)
         const none = (pids: number[]) => (pids.length && shared.length ? [{ pids, edit: null, shared }] : [])
         if (!op || !pids.length) return none([...pids, ...older])
-        if (op.t === 'text') return [{ pids, edit: { pid: op.pid, at: op.at, del: op.del, ins: op.ins, ...(op.over === true ? { over: true } : {}), ...(op.look ? { look: true } : {}), ...stepOf(op), ...place(were[i]) }, shared }, ...none(older)]
+        if (op.t === 'text') return [{ pids, edit: { pid: op.pid, at: op.at, del: op.del, ins: op.ins, ...(op.over === true ? { over: true } : {}), ...(op.look ? { look: true } : {}), ...(op.kept ? { kept: op.kept } : {}), ...stepOf(op), ...place(were[i]) }, shared }, ...none(older)]
         const edit = op.t === 'paras' ? editOf(op) : undefined
         return [{ pids, shared, edit: edit && { ...edit, ...(op.t === 'paras' ? stepOf(op) : {}), ...place(were[i]) } }, ...none(older)]
       }),

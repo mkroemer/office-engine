@@ -553,6 +553,56 @@ describe('collab docx: an undo that takes nothing of the other person along, or 
       })
   })
 
+  test('text typed over is there still when the other typed over, deleted or joined the text next to it', async () => {
+    const over = (a: number, b: number, t: string): Step => (c) => opInsert(c.ed, at(0, a, 0, b), t)
+    const cases: [src: string, a: Step[], b: Step[], typed: string[]][] = [
+      [para('abc'), [over(1, 3, 'Z')], [del(0, 1, 0, 2), over(0, 2, 'Y')], ['YZ']],
+      [para('abc'), [over(1, 3, 'Z')], [del(0, 1, 0, 2)], ['aZ']],
+      [para('abc'), [over(1, 3, 'Z')], [over(0, 2, 'Y')], ['YZ']],
+      [para('ab') + para('c'), [type(0, 1, 'X')], [over(0, 2, '😀'), del(0, 2, 1, 0)], ['😀Xc']],
+    ]
+    for (const [doc, a, b, typed] of cases)
+      for (const first of [[0, 1], [1, 0]])
+        await room(doc, 2, async (copies, hub, src) => {
+          await race(copies, first, [all(...a), all(...b)])
+          await same(copies, typed, hub, src)
+        })
+  })
+
+  test('made bold by one while the other types over or deletes some of it: no text comes back or is there twice', async () => {
+    const over = (a: number, b: number): Step => (c) => opInsert(c.ed, at(0, a, 0, b), 'p')
+    const bold = (a: number, b: number): Step => (c) => ((c.ed.input.lastSel = at(0, a, 0, b)), c.ed.toggle('b'))
+    for (const [a, b, typed] of [
+      [over(1, 3), [0, 2], 'apd'],
+      [over(1, 3), [2, 4], 'apd'],
+      [over(1, 3), [1, 3], 'apd'],
+      [over(1, 3), [0, 4], 'apd'],
+      [over(0, 4), [1, 2], 'p'],
+      [del(0, 1, 0, 3), [0, 4], 'ad'],
+      [del(0, 1, 0, 2), [0, 3], 'acd'],
+      [type(0, 1, 'p'), [0, 3], 'apbcd'],
+    ] as [Step, [number, number], string][])
+      for (const first of [[0, 1], [1, 0]])
+        await room(para('abcd'), 2, async (copies, hub, src) => {
+          await race(copies, first, [a, bold(...b)])
+          await same(copies, [typed], hub, src)
+          copies[0].ed.undo()
+          await settle(copies)
+          await same(copies, ['abcd'], hub, src)
+        })
+  })
+
+  test('two steps of typing over in one, undone: what the other typed behind the text is behind it still', async () => {
+    for (const first of [[0, 1], [1, 0]])
+      await room(para('ab'), 2, async (copies, hub, src) => {
+        await race(copies, first, [(c) => (opInsert(c.ed, at(0, 0, 0, 2), 'X', { label: 'type' }), opInsert(c.ed, at(0, 0, 0, 1), 'Y', { label: 'type' })), type(0, 2, 'Z')])
+        await same(copies, ['YZ'], hub, src)
+        copies[0].ed.undo()
+        await settle(copies)
+        await same(copies, ['abZ'], hub, src)
+      })
+  })
+
   test('steps in one paragraph changed at the same moment: only what gives back text they deleted too is left out', async () => {
     // `+1p`: p typed at 1, `-1,3`: that deleted, `=0,2u`: u typed over it, `*0,2`: that made bold; places in characters
     const edits = (l: string, cs: string[]): Step => (c) => {
@@ -1003,18 +1053,18 @@ describe('collab docx: ops of other editors', () => {
       expect(text(adapter.transform(join(wrong), typed))).toEqual(told)
   })
 
-  test('an op that gives text another look is told as one as long as it puts back what it takes, and no longer', () => {
+  test('an op that gives text another look is told as one, of what is left of that text and what was typed in it', () => {
     const op = (at: number, del: number, t: string, look?: boolean): DocxOp => ({ t: 'text', pid: 1, at, del, ins: t ? line(t) : [], ...(look ? { look } : {}) })
     const look = op(0, 3, 'abc', true)
     type Told = [at: number, del: number, ins: string, look: boolean]
     const is = (r: DocxOp | null): Told | false => r?.t === 'text' && [r.at, r.del, runsText(r.ins as RRun[]), !!r.look]
     for (const [prior, later, seen] of [
       [op(4, 1, 'X'), [0, 3, 'abc', true], [0, 3, 'abc', true]],
-      // (typed inside: it is of that text too, but not where that text goes after it)
-      [op(1, 0, 'X'), [0, 4, 'aXbc', true], [0, 4, 'abcX', false]],
+      // (typed inside: it is of that text too)
+      [op(1, 0, 'X'), [0, 4, 'aXbc', true], [0, 4, 'aXbc', true]],
       [op(1, 1, 'X'), [0, 3, 'aXc', true], undefined],
-      // (some of its text is gone: it puts that back)
-      [op(2, 2, ''), [0, 2, 'abc', false], undefined],
+      // (some of its text is gone: it is of what is left)
+      [op(2, 2, ''), [0, 2, 'ab', true], undefined],
     ] as [DocxOp, Told, Told | undefined][]) {
       expect(is(adapter.transform(look, prior))).toEqual(later)
       if (seen) expect(is(adapter.transform(look, prior, true))).toEqual(seen)

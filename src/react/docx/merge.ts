@@ -207,7 +207,7 @@ export function textEdit(pid: number, text: string, at: number, del: number, ins
  * a change a collaborator made: of paragraphs, or `ins` in place of `del` characters at `at` of one. `was`: where they put
  * something in, there being an edit here that they did not know of
  */
-export type Theirs = (ParaEdit | { pid: number; at: number; del: number; ins: Inline[]; over?: boolean; look?: boolean }) & StepOf & { was?: Was[] }
+export type Theirs = (ParaEdit | { pid: number; at: number; del: number; ins: Inline[]; over?: boolean; look?: boolean; kept?: [from: number, to: number, n: number][] }) & StepOf & { was?: Was[] }
 
 /** a place before the step `step` was made: a paragraph, and how much text of it is before the place, or after it */
 export interface Was {
@@ -226,12 +226,22 @@ export interface StepOf {
 /** the text op `op` as a change of the paragraphs of `e`, which has its paragraph once (a page break does not cut it) */
 export function typedIn(op: Exclude<Theirs, ParaEdit>, e: ParaEdit): ParaEdit | undefined {
   const i = e.before.indexOf(op.pid)
-  return i < 0 || e.before.includes(op.pid, i + 1) ? undefined : textEdit(op.pid, e.base[i], op.at, op.del, op.ins, op.over === true)
+  if (i < 0 || e.before.includes(op.pid, i + 1)) return undefined
+  const r = textEdit(op.pid, e.base[i], op.at, op.del, op.ins, op.over === true)
+  if (!op.kept || !r.cuts.length || op.at + op.del > e.base[i].length) return r
+  // (not what it only kept, see `Splice`)
+  let [d, k] = [0, 0]
+  const cuts = [...op.kept, [op.del, plen(op.ins as RRun[]), 0]].map(([from, to, n]): Cut => {
+    const cut: Cut = [op.at + d, from - d, to - k]
+    ;[d, k] = [from + n, to + n]
+    return cut
+  })
+  return { ...r, cuts: cuts.filter(([, del, ins]) => del || ins) }
 }
 
 /** `op` without the text of the paragraph that it put in again around its own (not where they typed the same: `over`) */
 function slim(op: Exclude<Theirs, ParaEdit>, e: ParaEdit): typeof op {
-  const d = op.over ? undefined : textDiff(e.base[e.before.indexOf(op.pid)]?.slice(op.at, op.at + op.del) ?? '', runsText(op.ins as RRun[]))
+  const d = op.over || op.kept ? undefined : textDiff(e.base[e.before.indexOf(op.pid)]?.slice(op.at, op.at + op.del) ?? '', runsText(op.ins as RRun[]))
   return d ? { ...op, at: op.at + d.at, del: d.del, ins: sliceRuns(op.ins as RRun[], d.at, d.at + d.ins) as Inline[] } : op
 }
 
@@ -330,7 +340,7 @@ function together(a: Theirs, b: Theirs): ParaEdit | undefined {
     if (!text.startsWith(put, a.at)) return undefined
     // (what it took out is not known: one character stands for it)
     const was = text.slice(0, a.at) + (a.del ? '\uFFFE' : '') + text.slice(a.at + put.length)
-    const e = typedIn({ ...a, del: Math.min(a.del, 1), over: true }, { ...b, base: b.base.map((t, k) => (k === i ? was : t)) })
+    const e = typedIn({ ...a, del: Math.min(a.del, 1), over: true, kept: undefined }, { ...b, base: b.base.map((t, k) => (k === i ? was : t)) })
     return e && together(e, b)
   }
   const pids = a.next.map((p) => p.pid!)
