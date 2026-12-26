@@ -279,6 +279,13 @@ describe('aggregates & statistics', () => {
       ['RANK(31,A1:A5)', E('#N/A')],
     ]))
 
+  test('COUNTIF "<>" counts a formula that gives an empty text', () => {
+    const p = makeProvider({ Sheet1: { F1: 'x', F2: '=""' /* F3 empty */ } })
+    for (const f of ['COUNTIF(F1:F3,"<>")', 'COUNTIFS(F1:F3,"<>")', 'COUNTA(F1:F3)']) expect(ev(f, 'J20', p), f).toBe(2)
+    expect(ev('COUNTIF(F1:F3,"")', 'J20', p)).toBe(2)
+    expect(ev('COUNTIF(F1:F3,"=")', 'J20', p)).toBe(1)
+  })
+
   test('SUMPRODUCT & array formulas', () =>
     checks([
       ['SUMPRODUCT({1,2},{3,4})', 11],
