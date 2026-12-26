@@ -45,6 +45,155 @@ describe('QA 3: a dialog keeps the keyboard and gives it back', () => {
   })
 })
 
+type V = Viewer
+/** 30 presses each way never leave the dialog */
+async function trapped(v: V) {
+  for (const key of ['Tab', 'Shift+Tab']) {
+    for (let i = 0; i < 30; i++) {
+      await v.page.keyboard.press(key)
+      expect([key, i, (await active(v)).inDialog]).toEqual([key, i, true])
+    }
+  }
+}
+const editing = async (viewport?: { width: number; height: number }) => {
+  const v = await viewer({ src: 'samples/sample.docx', editable: true, onSave: true }, { viewport })
+  await v.page.locator('.de-ebar').waitFor()
+  await v.page.waitForTimeout(400)
+  return v
+}
+/** a toolbar button by its label, under "More" where the toolbar is too narrow for it */
+async function tool(v: V, label: string) {
+  const b = v.page.locator(`button[aria-label^="${label}"]`)
+  if (!(await b.first().isVisible())) await v.page.locator('button[aria-label="More tools"]').click()
+  return b.first()
+}
+/** a letter typed with no click lands where the caret was: the keyboard is back in the text */
+async function typesOn(v: V) {
+  await v.page.keyboard.type('!')
+  await v.page.waitForTimeout(200)
+  expect(await v.page.locator('.de-page-inner').first().innerText()).toContain('Quarterly Report!')
+}
+const focused = (v: V, selector: string) => v.page.evaluate((q) => !!document.activeElement?.matches(q), selector)
+
+describe('the dialogs of a document are the shared one (#371, #183, #449)', () => {
+  for (const [button, name] of [['Page setup', 'Page setup'], ['Header & footer', 'Header and footer']]) {
+    test(`${button}: from the keyboard the focus goes in, stays in, and comes back to the button`, async () => {
+      const v = await editing()
+      await (await tool(v, button)).focus()
+      await v.page.keyboard.press('Enter')
+      const dlg = v.page.getByRole('dialog', { name, exact: true })
+      await dlg.waitFor()
+      expect(await dlg.getAttribute('aria-modal')).toBe('true')
+      expect((await active(v)).inDialog).toBe(true)
+      // the first field, not a button
+      expect(await focused(v, 'select, textarea, input')).toBe(true)
+      await trapped(v)
+      // a click on the box itself (its title) keeps the keyboard in it
+      await dlg.locator('.de-dialog-title').click()
+      await v.page.keyboard.press('Shift+Tab')
+      expect((await active(v)).inDialog).toBe(true)
+      await dlg.locator('.de-dialog-title').click()
+      await v.page.keyboard.press('Escape')
+      await dlg.waitFor({ state: 'detached' })
+      await v.page.waitForTimeout(100)
+      expect(await focused(v, `button[aria-label^="${button}"]`)).toBe(true)
+      // the button has the keyboard: it opens the dialog again
+      await v.page.keyboard.press('Enter')
+      await dlg.waitFor()
+      expect(v.errors).toEqual([])
+    })
+
+    test(`${button}: opened by the mouse and applied, the keyboard is back in the text`, async () => {
+      const v = await editing()
+      await v.selectText('Quarterly Report', 'end')
+      await (await tool(v, button)).click()
+      const dlg = v.page.getByRole('dialog', { name, exact: true })
+      await dlg.getByRole('button', { name: 'Apply' }).click()
+      await dlg.waitFor({ state: 'detached' })
+      await v.page.waitForTimeout(100)
+      expect(await focused(v, '.de-pages')).toBe(true)
+      await typesOn(v)
+    })
+
+    test(`${button}: on a short screen Apply is scrolled into view and clicked`, async () => {
+      const v = await editing({ width: 844, height: 390 })
+      await (await tool(v, button)).click()
+      const dlg = v.page.getByRole('dialog', { name, exact: true })
+      const apply = dlg.getByRole('button', { name: 'Apply' })
+      await apply.scrollIntoViewIfNeeded()
+      const box = (await apply.boundingBox())!
+      expect(box.y + box.height).toBeLessThanOrEqual(390)
+      expect((await dlg.locator('.de-dialog-title').boundingBox())!.y).toBeGreaterThanOrEqual(0)
+      await v.page.mouse.click(box.x + box.width / 2, box.y + box.height / 2)
+      await dlg.waitFor({ state: 'detached' })
+    })
+  }
+
+  test('a press beside a dialog with changes does not drop them; without changes it closes', async () => {
+    const v = await editing()
+    const dlg = v.page.getByRole('dialog', { name: 'Header and footer' })
+    await (await tool(v, 'Header & footer')).click()
+    await dlg.locator('textarea').fill('kept')
+    await v.page.mouse.click(10, 990)
+    expect(await dlg.locator('textarea').inputValue()).toBe('kept')
+    expect((await active(v)).inDialog).toBe(true)
+    await v.page.keyboard.press('Escape')
+    await dlg.waitFor({ state: 'detached' })
+    await (await tool(v, 'Header & footer')).click()
+    await dlg.waitFor()
+    await v.page.mouse.click(10, 990)
+    await dlg.waitFor({ state: 'detached' })
+  })
+
+  test('a press closes only when it starts and ends beside the dialog', async () => {
+    const v = await editing()
+    await v.selectText('Quarterly Report')
+    await v.page.keyboard.press('ControlOrMeta+k')
+    const dlg = v.page.locator('.de-dialog')
+    const field = (await dlg.locator('input').boundingBox())!
+    const inField = [field.x + 10, field.y + field.height / 2] as const
+    for (const [from, to] of [[inField, [10, 990]], [[10, 990], inField]] as const) {
+      await v.page.mouse.move(...(from as [number, number]))
+      await v.page.mouse.down()
+      await v.page.mouse.move(...(to as [number, number]))
+      await v.page.mouse.up()
+      expect(await dlg.count()).toBe(1)
+    }
+    await v.page.mouse.click(10, 990)
+    await dlg.waitFor({ state: 'detached' })
+  })
+
+  test('Document details: the focus goes in, stays in, and comes back', async () => {
+    const v = await editing()
+    await v.page.locator('.de-bar .de-file').focus()
+    await v.page.keyboard.press('Enter')
+    const highlighted = v.page.locator('.de-dd-hi .de-dd-text')
+    for (let i = 0; i < 20 && (await highlighted.innerText()) !== 'Document details'; i++) await v.page.keyboard.press('ArrowDown')
+    await v.page.keyboard.press('Enter')
+    const dlg = v.page.getByRole('dialog', { name: 'Document details' })
+    await dlg.waitFor()
+    expect(await dlg.getAttribute('aria-modal')).toBe('true')
+    expect((await active(v)).inDialog).toBe(true)
+    await trapped(v)
+    await v.page.keyboard.press('Escape')
+    await dlg.waitFor({ state: 'detached' })
+    await v.page.waitForTimeout(100)
+    expect(await focused(v, '.de-file')).toBe(true)
+    const n = await saves(v)
+    await v.page.keyboard.press('ControlOrMeta+s')
+    await v.waitEvent('save', n + 1)
+    // opened by the mouse, from the text: back in the text, where typing goes on
+    await v.selectText('Quarterly Report', 'end')
+    await v.menu('Document details')
+    await dlg.getByRole('button', { name: 'Close' }).click()
+    await dlg.waitFor({ state: 'detached' })
+    await v.page.waitForTimeout(100)
+    expect(await focused(v, '.de-pages')).toBe(true)
+    await typesOn(v)
+    expect(v.errors).toEqual([])
+  })
+})
+
 describe('QA 3: presentations', () => {
   test('after a click on a thumbnail the slides have the keyboard: Ctrl+S saves', async () => {
     const v = await viewer({ src: 'samples/sample.pptx', editable: true, onSave: true })

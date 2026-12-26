@@ -1,6 +1,7 @@
 import { createContext, useContext, useLayoutEffect, useMemo, useRef, type ComponentType, type FormEvent, type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject } from 'react'
 import type { DropOption, IconName, Icons } from './edit/Toolbar'
 import { IconsProvider } from './edit/Toolbar'
+import { isTextEntry } from './common/hooks'
 import { StringsProvider, type Locale, type StringsOverride } from './strings'
 
 /**
@@ -121,59 +122,127 @@ export function OfficeUIProvider(props: { icons?: Icons; components?: Partial<UI
 const FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]), [contenteditable="true"]'
 
 /**
- * A dialog keeps the keyboard while it is open and gives it back when it closes: Tab goes round inside it (behind it
- * Escape would no longer reach it), and the focus returns to where it was, else to the document, so that the
- * viewer's keys (Ctrl+S, Ctrl+F…) work again without a click.
+ * Whether a field outside the viewer around `el` has the focus: the user is typing in the host page. (A dialog nobody
+ * asked for leaves the focus there. A button of the host that was only clicked, as the one that opened the file, gives
+ * the keyboard up.)
  */
-function useDialogFocus(back: RefObject<HTMLDivElement | null>) {
+export function focusElsewhere(el: Element): boolean {
+  const root = el.closest('.de-root')
+  const doc = el.ownerDocument
+  if (!root) return false
+  // framed in a page that has the focus: what has it there cannot be seen from here
+  if (doc.defaultView !== doc.defaultView?.top && !doc.hasFocus()) return true
+  // down through shadow roots: the page only names the element that holds one
+  let last: Element | null = null
+  for (let at = doc.activeElement; at; at = at.shadowRoot?.activeElement ?? null) {
+    if (root.contains(at)) return false
+    last = at
+  }
+  return isTextEntry(last)
+}
+
+/**
+ * A dialog keeps the keyboard while it is open and gives it back when it closes: the focus goes to its first field, Tab
+ * goes round inside it (behind it Escape would no longer reach it), and the focus returns to where it was, else to the
+ * document, so that the viewer's keys (Ctrl+S, Ctrl+F…) work again without a click. With `unasked`, a focus outside
+ * the viewer stays where it is until the user clicks or tabs into the viewer.
+ */
+function useDialogFocus(back: RefObject<HTMLDivElement | null>, unasked?: boolean) {
   // what has the focus as the dialog is first drawn: before a field of it takes it
   const before = useRef<Element | null | undefined>(undefined)
   if (before.current === undefined) before.current = typeof document === 'undefined' ? null : document.activeElement
+  const activeIn = (el: Element) => (el.getRootNode() as Document | ShadowRoot).activeElement
+  const enter = () => {
+    const el = back.current
+    const first = ['.de-dialog-body :is(input, select, textarea):not(:disabled)', '.de-btn-primary:not(:disabled)', FOCUSABLE, '.de-dialog']
+    for (const q of first) {
+      const to = el?.querySelector<HTMLElement>(q)
+      if (to) return to.focus()
+    }
+  }
   useLayoutEffect(() => {
     const el = back.current
     if (!el) return
     const scope = el.getRootNode() as Document | ShadowRoot
     const root = el.closest<HTMLElement>('.de-root')
+    const wait = !!unasked && focusElsewhere(el)
+    // (a field or a button that took the focus itself keeps it)
+    if (!wait && !el.contains(activeIn(el))) enter()
+    const into = (e: Event) => {
+      if (!el.contains(e.target as Node)) enter()
+    }
+    if (wait) root?.addEventListener('focusin', into)
     return () => {
+      root?.removeEventListener('focusin', into)
       // once the dialog is gone: unless what closed it put the focus somewhere itself
       setTimeout(() => {
         const now = scope.activeElement
         if (now && now !== el.ownerDocument.body && now.isConnected) return
+        // (a dialog that never took the focus leaves it in the host's field)
+        if (!root?.isConnected || focusElsewhere(root)) return
         const was = before.current
         // (inside a shadow root the page only knows the host: the document is looked for instead)
-        const back = was instanceof HTMLElement && was.isConnected && root?.contains(was) ? was : null
-        const doc = (q: string) => root?.querySelector<HTMLElement>(q)
-        ;(back ?? doc('.de-pages[contenteditable="true"]') ?? doc('.de-grid') ?? doc('.de-scroll'))?.focus({ preventScroll: true })
+        const opener = was instanceof HTMLElement && was.isConnected && root.contains(was) ? was : null
+        const doc = (q: string) => root.querySelector<HTMLElement>(q)
+        for (const to of [opener, doc('.de-pages[contenteditable="true"]'), doc('.de-grid'), doc('.de-scroll'), root]) {
+          if (!to) continue
+          // nothing of the document takes the focus (it is still loading): the viewer itself does, not <body>
+          if (to === root) to.tabIndex = -1
+          to.focus({ preventScroll: true })
+          if (scope.activeElement === to) return
+        }
       }, 0)
     }
-  }, [back])
-  return (e: KeyboardEvent<HTMLElement>) => {
+    // once per dialog: what it is given as it opens is what counts
+  }, [back]) // eslint-disable-line react-hooks/exhaustive-deps
+  const onTab = (e: KeyboardEvent<HTMLElement>) => {
     const el = back.current
     if (e.key !== 'Tab' || !el) return
     const items = Array.from(el.querySelectorAll<HTMLElement>(FOCUSABLE)).filter((x) => x.getClientRects().length > 0)
     if (!items.length) return e.preventDefault()
-    const active = (el.getRootNode() as Document | ShadowRoot).activeElement
+    const active = activeIn(el)
     const edge = items[e.shiftKey ? 0 : items.length - 1]
-    if (active !== edge && el.contains(active)) return
+    // (the box itself has the focus after a click on it: Shift+Tab from there would leave)
+    if (active !== edge && active !== el.firstElementChild && el.contains(active)) return
     e.preventDefault()
     items[e.shiftKey ? items.length - 1 : 0].focus()
   }
+  return { onTab, enter, inside: () => !!back.current?.contains(activeIn(back.current)) }
 }
 
 /** what a dialog is drawn over: closes it (a press beside it, Escape) and keeps the keyboard in it */
-function DialogBack(props: { onClose: () => void; children: ReactNode }) {
+function DialogBack(props: { onClose: () => void; keepOnBackdrop?: boolean; unasked?: boolean; children: ReactNode }) {
   const back = useRef<HTMLDivElement>(null)
-  const onTab = useDialogFocus(back)
+  const focus = useDialogFocus(back, props.unasked)
+  // a press that started beside the dialog: one that only ends there (text selected in a field) does not close it
+  const pressed = useRef(false)
   return (
     <div
       ref={back}
       className="de-dialog-back"
-      onMouseDown={(e) => e.target === e.currentTarget && props.onClose()}
+      onMouseDown={(e) => {
+        const beside = e.target === e.currentTarget
+        const inside = focus.inside()
+        // the first press on a dialog that has not taken the focus gives it that, and nothing else
+        pressed.current = inside && beside && e.button === 0
+        // beside the dialog: the focus stays in it, and the document below gets no caret from the press
+        if (beside) e.preventDefault()
+        if (!inside && !(e.target as Element).closest(FOCUSABLE)) {
+          e.preventDefault()
+          focus.enter()
+        }
+      }}
+      // (on release, not on press: the dialog is still there for the whole click, so none of it reaches what is below)
+      onMouseUp={(e) => {
+        const close = pressed.current && e.target === e.currentTarget && !props.keepOnBackdrop
+        pressed.current = false
+        if (close) props.onClose()
+      }}
       onKeyDown={(e) => {
         if (e.key === 'Escape') {
           e.stopPropagation()
           props.onClose()
-        } else onTab(e)
+        } else focus.onTab(e)
       }}
     >
       {props.children}
@@ -181,11 +250,24 @@ function DialogBack(props: { onClose: () => void; children: ReactNode }) {
   )
 }
 
-export function DefaultDialog(props: DialogProps) {
+/** what the viewer's own dialogs ask of the built-in one beyond what a host's `Dialog` is given */
+export interface BuiltinDialogProps extends DialogProps {
+  actions: (DialogAction & { disabled?: boolean })[]
+  /** the accessible name where it is not the title */
+  label?: string
+  /** extra class of the box */
+  className?: string
+  /** a press beside it does not close it: there are changes it would drop */
+  keepOnBackdrop?: boolean
+  /** not opened by the user just now: a focus outside the viewer stays there (see `useDialogFocus`) */
+  unasked?: boolean
+}
+
+export function DefaultDialog(props: BuiltinDialogProps) {
   const body = (
     <>
       <div className="de-dialog-title">{props.title}</div>
-      {props.children}
+      <div className="de-dialog-body">{props.children}</div>
       <div className="de-dialog-btns">
         {props.actions.map((a, i) => (
           <button
@@ -193,6 +275,7 @@ export function DefaultDialog(props: DialogProps) {
             type={a.submit ? 'submit' : 'button'}
             className={'de-btn' + (a.primary ? ' de-btn-primary' : '') + (a.extra ? ' de-dialog-extra' : '')}
             autoFocus={a.autoFocus}
+            disabled={a.disabled}
             onClick={a.submit && props.onSubmit ? undefined : a.onClick}
           >
             {a.label}
@@ -205,16 +288,22 @@ export function DefaultDialog(props: DialogProps) {
     e.preventDefault()
     props.onSubmit?.()
   }
+  const box = {
+    className: props.className ? `de-dialog ${props.className}` : 'de-dialog',
+    role: props.kind === 'alert' ? 'alertdialog' : 'dialog',
+    'aria-modal': true,
+    'aria-label': props.label ?? props.title,
+    // a click on the box itself leaves the focus in the dialog, not on <body>
+    tabIndex: -1,
+  }
   return (
-    <DialogBack onClose={props.onClose}>
+    <DialogBack onClose={props.onClose} keepOnBackdrop={props.keepOnBackdrop} unasked={props.unasked}>
       {props.onSubmit ? (
-        <form className="de-dialog" role={props.kind === 'alert' ? 'alertdialog' : 'dialog'} aria-modal="true" aria-label={props.title} onSubmit={submit}>
+        <form {...box} noValidate onSubmit={submit}>
           {body}
         </form>
       ) : (
-        <div className="de-dialog" role={props.kind === 'alert' ? 'alertdialog' : 'dialog'} aria-modal="true" aria-label={props.title}>
-          {body}
-        </div>
+        <div {...box}>{body}</div>
       )}
     </DialogBack>
   )
