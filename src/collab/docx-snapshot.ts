@@ -19,12 +19,10 @@
  *     it was changed as one, see `Table.tid`), and written whole there it would not be the table the others save.
  */
 import type { Block, Paragraph, Table } from '../core/docx/types'
-import type { BKey, DocxOp } from './docx'
+import { bkey, type BKey, type DocxOp } from './docx'
 
 /** a paragraph of the upload → those written where it stood (itself alone for one that is left out) */
 type Places = Record<number, number[]>
-
-const keyOf = (b: Block): BKey | null => (b.t === 'p' ? (b.pid !== undefined ? { p: b.pid } : null) : b.t === 'tbl' ? { tid: b.tid, item: b.item } : null)
 
 /** the paragraphs of a cell by id, each with all its parts */
 function parasOf(blocks: readonly Block[]): Map<number, Paragraph[]> {
@@ -139,7 +137,7 @@ export function docxInit(initial: readonly Block[], final: readonly Block[], his
       const id = idOf(b)
       const was = initial[id === undefined ? -1 : (stood.get(id) ?? -1)]
       if (!was || stood.get(id)! < ii || moved.has(was)) continue
-      ops.push({ t: 'blocks', before: [keyOf(was)!], prev: null, next: [] })
+      ops.push({ t: 'blocks', before: [bkey(was)!], prev: null, next: [] })
       for (const x of parts.get(id)!) moved.add(x)
     }
     const removed = initial.slice(i, ii).filter((b) => !moved.has(b))
@@ -149,14 +147,14 @@ export function docxInit(initial: readonly Block[], final: readonly Block[], his
     // as the copy that receives it has them, but for the ones it says it wrote, `set`)
     const was = new Set(removed.flatMap((b) => (b.t === 'p' && b.pid !== undefined ? [b.pid] : [])))
     const set = [...new Set(added.flatMap((b) => (b.t === 'p' && b.pid !== undefined && was.has(b.pid) ? [b.pid] : [])))]
-    ops.push({ t: 'blocks', before: removed.map(keyOf).filter((k): k is BKey => !!k), prev, next: added.map((b) => structuredClone(b)), ...(set.length ? { set } : {}) })
+    ops.push({ t: 'blocks', before: removed.map(bkey).filter((k): k is BKey => !!k), prev, next: added.map((b) => structuredClone(b)), ...(set.length ? { set } : {}) })
   }
   for (const b of final) {
     if (!kept.has(b)) continue
     const ii = at.get(b)!
     const jj = final.indexOf(b, j)
     region(ii, jj)
-    prev = keyOf(b)
+    prev = bkey(b)
     i = ii + 1
     j = jj + 1
   }

@@ -317,8 +317,6 @@ export interface Paragraph {
   pd?: ParaDirty
   /** changed since load */
   edited?: boolean
-  /** keeps the template's section break */
-  keepSect?: boolean
   /** render version (bumped to force DOM rebuild after IME composition) */
   ver?: number
   /** formatting for text typed into this (empty) paragraph */
@@ -359,7 +357,8 @@ export interface ParaSpec {
   /** page-break separated parts */
   parts: SpecRun[][]
   pristine?: boolean
-  keepSect?: boolean
+  /** the section break it ends with: that of a paragraph of the file (`SectionBreak.from`), or none; not said: its own, when it is the file's */
+  keepSect?: number | boolean
 }
 
 export interface CellSpec {
@@ -596,6 +595,8 @@ export interface SectionBreak {
    */
   kind: string
   sx?: SectExtra
+  /** the paragraph of the file whose properties hold it (w:sectPr): the paragraph before this block is written with it */
+  from?: number
 }
 
 export type Block = Paragraph | Table | SectionBreak

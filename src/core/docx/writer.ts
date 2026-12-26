@@ -863,6 +863,47 @@ function linkOf(doc: DocxDocument, src: SrcRef | undefined, lk: string): RNode |
   return (rid ? 'r:' + rid : anchor ? 'a:' + anchor : undefined) === lk ? hl : undefined
 }
 
+/** the w:sectPr of a paragraph of the file, as it is read (one in an mc:AlternateContent too) */
+function sectOf(doc: DocxDocument, pid: number): RNode | undefined {
+  const pPr = kidOf(origPara(doc, pid), 'pPr')
+  let sect: RNode | undefined
+  if (pPr)
+    walkOoxml(pPr, (c) => {
+      if (local(c.q) === 'sectPr') sect = c
+      return true
+    }, DOCX_UNDERSTOOD)
+  return sect
+}
+
+/** the paragraph of the file whose section break paragraph `pid` has there: itself, or none */
+const ownSect = (doc: DocxDocument, pid: number): number | undefined => (sectOf(doc, pid) ? pid : undefined)
+
+/** the paragraph of the file whose section break `spec` ends with (none: it ends no section, or names one that has none: a peer's may) */
+function sectFrom(doc: DocxDocument, spec: ParaSpec): number | undefined {
+  const keep = spec.keepSect ?? spec.pid === spec.from
+  const pid = keep === true ? spec.from : keep
+  return typeof pid === 'number' && sectOf(doc, pid) ? pid : undefined
+}
+
+/** puts the section break of paragraph `from` of the file, or none, in place of the one in `pPr`, which stands in the scope `around` */
+function setSect(doc: DocxDocument, pPr: RNode, from: number | undefined, around: Scope) {
+  // (the branches of an mc:AlternateContent each have it, for one reader or another)
+  for (const alt of kidsOf(pPr, 'AlternateContent')) {
+    for (const branch of kidsOf(alt)) removeKids(branch, 'sectPr')
+    if (!kidsOf(alt).some((branch) => kidsOf(branch).length)) pPr.c.splice(pPr.c.indexOf(alt), 1)
+  }
+  const sect = from !== undefined ? sectOf(doc, from) : undefined
+  setOrdered(pPr, sect && moved(clone(sect), scopeOf(doc, sect), inside(around, pPr.a)), 'sectPr', PPR_ORDER)
+}
+
+/** paragraph `p`, which stands in the scope `at`, with the section break of paragraph `from` of the file, or none: nothing else of it changes */
+function withSect(doc: DocxDocument, p: RNode, from: number | undefined, at: Scope): RNode {
+  const own = kidOf(p, 'pPr')
+  const pPr = clone(own ?? el(prefixOf(p.q) + 'pPr'))
+  setSect(doc, pPr, from, inside(at, p.a))
+  return { ...p, c: own ? p.c.map((c) => (c === own ? pPr : c)) : [pPr, ...p.c] }
+}
+
 /**
  * A paragraph as XML that stands where the one it is made from (`spec.from`) does in the file: what comes from another
  * one has the namespaces it uses that are not declared there (see `moved`).
@@ -873,13 +914,13 @@ export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{
   const W = prefixOf(pq) || 'w:'
   const pPr = clone(kidOf(tpl, 'pPr') ?? el(W + 'pPr'))
   if (spec.pd) await applyParaDirty(doc, pPr, spec.pd, W)
-  const keepSect = spec.keepSect ?? spec.pid === spec.from
-  if (!keepSect) removeKids(pPr, 'sectPr')
   const markRPr = kidOf(pPr, 'rPr')
   // a copy of a paragraph (or the second half of a split one) is not the file's: its tracked changes get ids of their own
   const ids: TrackIds = { keep: spec.pid === spec.from, used: new Set() }
   const points = pointMarks(doc, spec)
   const here = tpl ? inside(scopeOf(doc, tpl), tpl.a) : bodyScope(doc)
+  const from = sectFrom(doc, spec)
+  if (from !== spec.from) setSect(doc, pPr, from, here)
 
   const map: GenRun[] = []
   let body = ''
@@ -1096,12 +1137,16 @@ export async function genParagraph(doc: DocxDocument, spec: ParaSpec): Promise<{
  * another; a collaborator's undo arrives as an edit, `pristine` tells it apart only by history).
  * `xml` / `map` are what the paragraph converts from: the XML generated from it (the model as the editor has it,
  * what is not written included), the file's own when it was not edited (`file`: its comment marks are read).
+ * `sect`: the paragraph of the file whose section break it ends with. That depends on what follows it, it is no part of
+ * its content: one as read can have another than in the file, or none (see `DocxDocument.sectFrom`).
  */
-async function paraXml(doc: DocxDocument, spec: ParaSpec): Promise<{ xml: string; map: GenRun[]; read: boolean; file: boolean }> {
+async function paraXml(doc: DocxDocument, spec: ParaSpec): Promise<{ xml: string; map: GenRun[]; read: boolean; file: boolean; sect: number | undefined }> {
   const orig = origPara(doc, spec.pid)
-  if (orig && spec.pristine) return { xml: serialize(orig), map: srcMap(spec.pid, orig), read: true, file: true }
+  const sect = sectFrom(doc, spec)
+  if (orig && spec.pristine) return { xml: serialize(orig), map: srcMap(spec.pid, orig), read: true, file: true, sect }
   const gen = await genParagraph(doc, spec)
-  return { ...gen, read: !!orig && gen.xml === (await writtenAsRead(doc, spec.pid)), file: false }
+  const own = !orig || sect === ownSect(doc, spec.pid) ? gen : await genParagraph(doc, { ...spec, keepSect: spec.pid })
+  return { ...gen, read: !!orig && own.xml === (await writtenAsRead(doc, spec.pid)), file: false, sect }
 }
 
 /** the runs of a paragraph of the file, each its own source */
@@ -1127,9 +1172,11 @@ const slot = (pid: number) => `\u0001${pid}\u0001`
 const SLOT_RE = /\u0001(\d+)\u0001/g
 
 /** a paragraph converted, its XML kept as `paraXml` says */
-function keepPara(doc: DocxDocument, pid: number, x: { xml: string; read: boolean }) {
+function keepPara(doc: DocxDocument, pid: number, x: { xml: string; read: boolean; sect: number | undefined }) {
   if (x.read) doc.genXml.delete(pid)
   else doc.genXml.set(pid, x.xml)
+  if (x.read && x.sect !== ownSect(doc, pid)) doc.sectFrom.set(pid, x.sect)
+  else doc.sectFrom.delete(pid)
 }
 
 /** the comment threads generated XML marks (it marks every thread whose text it holds, start and end) */
@@ -1422,7 +1469,11 @@ function settleRange(doc: DocxDocument, from: number, to: number, out: Map<strin
     }
   const next = places.map((): number[] => [])
   /** whether something may end with block `id` that what is new after it is not in */
-  const ends = (id: number) => id < 0 || /<(?:[\w.-]+:)?sectPr\b/.test(doc.genXml.get(id) ?? (origPara(doc, id) ? serialize(origPara(doc, id)!) : ''))
+  const ends = (id: number) => {
+    if (id < 0) return true
+    const xml = doc.genXml.get(id)
+    return xml !== undefined ? /<(?:[\w.-]+:)?sectPr\b/.test(xml) : (doc.sectFrom.has(id) ? doc.sectFrom.get(id) : ownSect(doc, id)) !== undefined
+  }
   const madeAt = (id: number) => {
     const pid = doc.newTables.get(id)?.[0] ?? id
     return homes.get((doc.origLoc.has(pid) ? pid : doc.madeFrom.get(pid)) ?? id)
@@ -1517,7 +1568,11 @@ export async function applyEdit(doc: DocxDocument, op: EditOp): Promise<EditResu
     doc.gone.delete(op.anchor)
     group.splice(after === undefined ? 0 : group.indexOf(after) + 1, 0, ...listPids)
   }
-  for (const pid of [...(op.beside ? [] : [op.anchor]), ...(op.remove ?? [])]) if (!listPids.includes(pid)) doc.genXml.delete(pid)
+  for (const pid of [...(op.beside ? [] : [op.anchor]), ...(op.remove ?? [])]) {
+    if (listPids.includes(pid)) continue
+    doc.genXml.delete(pid)
+    doc.sectFrom.delete(pid)
+  }
 
   const { item, ord } = at
   const blocks: Record<number, Block[]> = {}
@@ -2311,8 +2366,8 @@ async function bodyXml(doc: DocxDocument): Promise<string | undefined> {
     const orig = origPara(doc, xml !== undefined ? (doc.madeFrom.get(pid) ?? pid) : pid)
     const from = orig ? scopeOf(doc, orig) : body
     if (xml !== undefined) return movedXml(xml, from, to)
-    if (regen.has(pid)) return movedXml(await writtenAsRead(doc, pid), from, to)
-    return orig ? serialize(moved(orig, from, to)) : ''
+    const p = regen.has(pid) ? rootEl(parseRaw(await writtenAsRead(doc, pid))) : orig
+    return p ? serialize(moved(doc.sectFrom.has(pid) ? withSect(doc, p, doc.sectFrom.get(pid), from) : p, from, to)) : ''
   }
   /** a regenerated table that stands in the scope `at`, with its paragraphs */
   const fill = async (xml: string, at: Scope): Promise<string> => {
