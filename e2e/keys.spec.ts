@@ -129,6 +129,34 @@ describe('Windows: a Russian layout', () => {
   })
 })
 
+describe('Find in a document, by the same rule as the other keys (#442)', () => {
+  const findBar = (v: Viewer) => v.page.locator('.de-find')
+
+  test('a Russian layout: Ctrl+а (the F key) opens Find while typing, and while reading', async () => {
+    const v = await blank('Win32')
+    await type(v, 'text')
+    expect(await press(v, 'а', 'KeyF', CTRL)).toBe(true)
+    await findBar(v).waitFor()
+    const r = await open('Win32', { src: 'samples/sample.docx' })
+    await r.page.locator('.de-page-inner').first().click()
+    expect(await press(r, 'а', 'KeyF', CTRL)).toBe(true)
+    await findBar(r).waitFor()
+    expect(v.errors).toEqual([])
+  })
+
+  test('a Mac: Ctrl+F is the system\'s "one character forward" and opens nothing, Cmd+F opens Find', async () => {
+    for (const params of [undefined, { src: 'samples/sample.docx' }]) {
+      const v = await open('MacIntel', params)
+      await v.page.locator('.de-page-inner').first().click()
+      expect(await press(v, 'f', 'KeyF', CTRL)).toBe(false)
+      await v.page.waitForTimeout(200)
+      expect(await findBar(v).count()).toBe(0)
+      expect(await press(v, 'f', 'KeyF', META)).toBe(true)
+      await findBar(v).waitFor()
+    }
+  })
+})
+
 describe('Mac: Ctrl+letter is a text key, Cmd the command key', () => {
   test('Ctrl+A selects nothing: the next letter replaces nothing', async () => {
     const v = await blank('MacIntel')

@@ -11,7 +11,7 @@ const field = (v: Viewer) => v.page.locator('.de-find input[aria-label="Find"]')
 const inField = (v: Viewer) => field(v).evaluate((el) => el === document.activeElement)
 
 async function opens(v: Viewer) {
-  await v.page.keyboard.press('Control+f')
+  await v.page.keyboard.press('ControlOrMeta+f')
   await bar(v).waitFor({ timeout: 5000 })
   expect(await inField(v)).toBe(true)
 }
@@ -83,7 +83,7 @@ describe('DOCX: Ctrl+F', () => {
       window.addEventListener('keydown', (e) => e.key === 'f' && (window as unknown as { __taken: boolean[] }).__taken.push(e.defaultPrevented))
     })
     await v.page.locator('#outside').click()
-    await v.page.keyboard.press('Control+f')
+    await v.page.keyboard.press('ControlOrMeta+f')
     await v.page.waitForTimeout(200)
     expect(await bar(v).count()).toBe(0)
     expect(await v.page.evaluate(() => (window as unknown as { __taken: boolean[] }).__taken)).toEqual([false])
