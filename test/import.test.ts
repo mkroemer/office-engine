@@ -182,6 +182,27 @@ describe('delimited text streamed into a sheet', () => {
     ])
   })
 
+  test('UTF-8 CSV with a stray non-UTF-8 byte stays UTF-8 with U+FFFD and warns', async () => {
+    const bytes = new Uint8Array([...enc('Họ tên,Địa chỉ\nNguyễn Văn Đức,Hà Nội\nx,caf'), 0xe9, 0x0a])
+    for (const chunk of [3, 17, bytes.length]) {
+      const warnings: string[] = []
+      const d = new SheetData()
+      await loadDelimited(d, { source: new Chunked(bytes, chunk), onWarning: (w) => warnings.push(w) }, quiet)
+      expect(cellsOf(d)).toEqual(expected('Họ tên,Địa chỉ\nNguyễn Văn Đức,Hà Nội\nx,caf\uFFFD\n'))
+      expect(warnings).toHaveLength(1)
+      expect(warnings[0]).toMatch(/could not be read/i)
+    }
+    const { engine, events } = await open(bytes, 'people.csv')
+    expect(await shown(engine)).toEqual([
+      ['Họ tên', 'Địa chỉ'],
+      ['Nguyễn Văn Đức', 'Hà Nội'],
+      ['x', 'caf\uFFFD'],
+    ])
+    const emitted = events.filter((e) => e.event === 'warning').map((e) => e.data.text)
+    expect(emitted).toHaveLength(1)
+    expect(emitted[0]).toMatch(/could not be read/i)
+  })
+
   test('column widths come from the first rows; later ones do not change them', async () => {
     const lines = ['short,long column here,n']
     for (let i = 0; i < 6000; i++) lines.push(`a,${i === 5500 ? 'x'.repeat(80) : 'bb'},${i}`)

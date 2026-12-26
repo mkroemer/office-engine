@@ -1389,12 +1389,18 @@
   inset: 0;
   z-index: 60;
   display: flex;
-  align-items: flex-start;
-  justify-content: center;
-  padding-top: 18vh;
+  flex-direction: column;
+  justify-content: flex-start;
+  align-items: center;
+  /* what is seen of the screen, where the browser's own bars cover a part of it */
+  max-height: 100dvh;
+  padding-bottom: 16px;
   background: var(--de-backdrop);
 }
+/* the space above the dialog: given up before the dialog has to scroll */
+.de-dialog-back::before { content: ''; flex: 0 1000 18vh; min-height: 16px; }
 .de-dialog {
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -1406,7 +1412,11 @@
   font: 14px/1.4 var(--de-font);
   color: var(--de-ink-strong);
 }
+.de-dialog:focus, .de-root:focus { outline: none; }
 .de-dialog-title { font-size: 16px; font-weight: 600; }
+/* between the title and the buttons, which stay in view; (the padding leaves room for focus rings) */
+.de-dialog-body { display: flex; flex-direction: column; gap: 10px; min-height: 0; overflow: auto; padding: 2px; margin: -2px; }
+.de-dialog-body > * { flex: none; }
 .de-dialog-label, .de-dialog-note { color: var(--de-muted); font-size: 12.5px; }
 .de-dialog input, .de-dialog textarea {
   width: 100%;

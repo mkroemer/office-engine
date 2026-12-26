@@ -97,3 +97,132 @@ describe('QA 3: a spreadsheet shared in a room', () => {
     expect(b.errors).toEqual([])
   })
 })
+
+describe('QA 3: the sheet list changed by a collaborator (#429)', () => {
+  const tabs = (v: Viewer) => v.page.locator('.de-tab[role=tab]').allInnerTexts()
+  const current = (v: Viewer) => v.page.locator('.de-tab[role=tab][aria-selected=true]').innerText()
+  const tab = (v: Viewer, name: string) => v.page.locator('.de-tab[role=tab]', { hasText: new RegExp(`^${name.replace(/[()]/g, '\\$&')}$`) })
+  const menu = async (v: Viewer, name: string, item: string) => {
+    await tab(v, name).click({ button: 'right' })
+    await v.page.locator('.de-ctx [role=menuitem]', { hasText: item }).click()
+  }
+  const confirmDelete = (v: Viewer) => v.page.locator('[role=alertdialog] button', { hasText: 'Delete' }).click()
+  const listed = (v: Viewer, names: string[]) =>
+    v.page.waitForFunction((want) => [...document.querySelectorAll('.de-tab[role=tab]')].map((t) => (t as HTMLElement).innerText.trim()).join() === want, names.join(), { timeout: 20_000 })
+  const TYPED = 'typed by Bob'
+
+  /** Ann and Bob in one workbook (Sales, Notes, Data); Bob is typing in Notes!B5 and has not pressed Enter */
+  async function typing() {
+    const id = await room('sample.xlsx')
+    const a = await join(id, 'Ann', 'shared.xlsx')
+    const b = await join(id, 'Bob', 'shared.xlsx')
+    for (const v of [a, b]) await v.page.locator('.de-collab-live').waitFor({ timeout: 20_000 })
+    await tab(b, 'Notes').click()
+    await b.page.waitForTimeout(400)
+    await b.clickCell('B5')
+    await b.page.keyboard.type(TYPED)
+    return { a, b }
+  }
+
+  /** the sheets of `v` whose B5 holds what Bob typed */
+  async function holding(v: Viewer) {
+    const out: string[] = []
+    for (const name of await tabs(v)) {
+      await tab(v, name).click()
+      await v.page.waitForTimeout(500)
+      if ((await v.shown('B5')) === TYPED) out.push(name)
+    }
+    return out
+  }
+
+  const CASES: [string, (a: Viewer) => Promise<unknown>, string[]][] = [
+    ['adds a sheet', (a) => a.page.locator('.de-tab-add').click(), ['Sales', 'Sheet4', 'Notes', 'Data']],
+    ['duplicates the first sheet', (a) => menu(a, 'Sales', 'Duplicate'), ['Sales', 'Sales (2)', 'Notes', 'Data']],
+    ['moves the first sheet to the right', (a) => menu(a, 'Sales', 'Move right'), ['Notes', 'Sales', 'Data']],
+    ['deletes the first sheet', async (a) => (await menu(a, 'Sales', 'Delete sheet'), await confirmDelete(a)), ['Notes', 'Data']],
+  ]
+  for (const [what, act, names] of CASES) {
+    test(`Ann ${what}: Bob stays on his sheet, and what he is typing goes into it`, async () => {
+      const { a, b } = await typing()
+      await act(a)
+      await listed(b, names)
+      expect(await current(b)).toBe('Notes')
+      await b.page.keyboard.press('Enter')
+      await a.page.waitForTimeout(800)
+      expect(await current(b)).toBe('Notes')
+      expect(await b.shown('B5')).toBe(TYPED)
+      expect(await holding(b)).toEqual(['Notes'])
+      expect(await holding(a)).toEqual(['Notes'])
+      expect(a.errors).toEqual([])
+      expect(b.errors).toEqual([])
+    })
+  }
+
+  test('Ann moves the sheet Bob is on: its selection and scroll position go with it', async () => {
+    const id = await room('sample.xlsx')
+    const a = await join(id, 'Ann', 'shared.xlsx')
+    const b = await join(id, 'Bob', 'shared.xlsx')
+    for (const v of [a, b]) await v.page.locator('.de-collab-live').waitFor({ timeout: 20_000 })
+    const at = () => b.page.evaluate(() => ({ ref: document.querySelector('.de-fx-ref')!.textContent, top: document.querySelector('.de-grid')!.scrollTop }))
+    await b.clickCell('C3')
+    await b.page.locator('.de-grid').evaluate((el) => (el.scrollTop = 100))
+    await b.page.waitForTimeout(200)
+    await menu(a, 'Sales', 'Move right')
+    await listed(b, ['Notes', 'Sales', 'Data'])
+    await b.page.waitForTimeout(500)
+    expect(await current(b)).toBe('Sales')
+    expect(await at()).toEqual({ ref: 'C3', top: 100 })
+    await tab(b, 'Notes').click()
+    await b.page.waitForTimeout(400)
+    expect(await at()).toEqual({ ref: 'A1', top: 0 })
+    expect(b.errors).toEqual([])
+  })
+
+  test('Ann deletes the sheet Bob is typing in: his text goes into no other sheet, and he is told', async () => {
+    const { a, b } = await typing()
+    await menu(a, 'Notes', 'Delete sheet')
+    await confirmDelete(a)
+    await listed(b, ['Sales', 'Data'])
+    await b.page.getByText(`was deleted by someone else. Not entered: ${TYPED}`).waitFor({ timeout: 5000 })
+    expect(await current(b)).toBe('Sales')
+    await b.page.keyboard.press('Enter')
+    await a.page.waitForTimeout(800)
+    expect(await holding(b)).toEqual([])
+    expect(await holding(a)).toEqual([])
+    expect(a.errors).toEqual([])
+    expect(b.errors).toEqual([])
+  })
+
+  test('the question about deleting a sheet stays about that sheet when a collaborator moves it', async () => {
+    const id = await room('sample.xlsx')
+    const a = await join(id, 'Ann', 'shared.xlsx')
+    const b = await join(id, 'Bob', 'shared.xlsx')
+    for (const v of [a, b]) await v.page.locator('.de-collab-live').waitFor({ timeout: 20_000 })
+    await menu(a, 'Sales', 'Delete sheet')
+    await menu(b, 'Sales', 'Move right')
+    await listed(a, ['Notes', 'Sales', 'Data'])
+    await confirmDelete(a)
+    await listed(b, ['Notes', 'Data'])
+    await listed(a, ['Notes', 'Data'])
+    expect(a.errors).toEqual([])
+    expect(b.errors).toEqual([])
+  })
+
+  test('undo after a sheet was added leaves the reader on the sheet the edit was made in', async () => {
+    const id = await room('sample.xlsx')
+    const a = await join(id, 'Ann', 'shared.xlsx')
+    await a.page.locator('.de-collab-live').waitFor({ timeout: 20_000 })
+    await a.page.locator('.de-tab-add').click()
+    await listed(a, ['Sales', 'Sheet4', 'Notes', 'Data'])
+    await tab(a, 'Notes').click()
+    await a.page.waitForTimeout(400)
+    await a.typeCell('B5', 'to undo')
+    for (let i = 0; i < 2; i++) await a.page.keyboard.press('ControlOrMeta+z')
+    await a.page.waitForTimeout(800)
+    // (adding the sheet is no step of the history: it stays)
+    expect(await tabs(a)).toEqual(['Sales', 'Sheet4', 'Notes', 'Data'])
+    expect(await current(a)).toBe('Notes')
+    expect(await a.shown('B5')).toBe('')
+    expect(a.errors).toEqual([])
+  })
+})

@@ -104,7 +104,10 @@ export async function compact(client: DocumentClient, opts: CompactOptions): Pro
     if (rev) snap.rev = rev
     if (host) {
       const ops = [...(from.init ?? []), ...batches.flatMap((b) => (Array.isArray(b.ops) ? b.ops : []))] as DocxOp[]
-      snap.init = docxInit(initial!, host.st.blocks, ops)
+      // (a block with other list numbers inside is as the upload has it: a copy that joins works them out)
+      const read = new Set(initial)
+      const final = host.st.blocks.map((b) => (read.has(host.editor.unnumbered(b)) ? host.editor.unnumbered(b) : b))
+      snap.init = docxInit(initial!, final, ops, await client.direct('collab.docx.places'))
       if (origin !== undefined) snap.origin = origin
       if (opts.fresh) await checkInit(client, snap, opts.fresh)
     }

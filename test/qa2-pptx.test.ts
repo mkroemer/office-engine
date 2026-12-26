@@ -511,3 +511,37 @@ describe('custom geometry', () => {
     expect(own).toContain('100.00 50.00')
   })
 })
+
+describe('"Number slides from" (firstSlideNum)', () => {
+  /** sample.pptx with a slide number field in the first text of every slide */
+  const numbered = (attr: string) => {
+    const z = unzipSync(bytes('sample.pptx'))
+    z['ppt/presentation.xml'] = strToU8(strFromU8(z['ppt/presentation.xml']).replace(/<p:presentation /, `<p:presentation ${attr}`))
+    for (const p of Object.keys(z).filter((k) => /^ppt\/slides\/slide\d+\.xml$/.test(k)))
+      z[p] = strToU8(strFromU8(z[p]).replace(/<a:p>/, '<a:p><a:fld id="{B6F15528-21DE-4FAA-801E-634DDDAF4B2B}" type="slidenum"><a:rPr lang="en-US"/><a:t>99</a:t></a:fld>'))
+    return zipSync(z)
+  }
+  const field = (m: SlideModel) => {
+    const t = m.els.find((e) => e.t === 'shape' && e.text)
+    return t?.t === 'shape' ? t.text!.paras[0].runs[0].text : undefined
+  }
+
+  for (const [attr, first] of [['', 1], ['firstSlideNum="5" ', 5], ['firstSlideNum="0" ', 0]] as const) {
+    test(`the first slide is ${first} with ${attr || 'no attribute'}`, async () => {
+      const { info, all } = await open(numbered(attr))
+      const slides = await all()
+      expect(info.pptx!.firstNumber).toBe(first)
+      expect(slides.map(field)).toEqual(slides.map((_, i) => String(first + i)))
+      expect([...(slidesToText(slides).match(/^Slide \d+$/gm) ?? [])]).toEqual(slides.map((_, i) => `Slide ${first + i}`))
+    })
+  }
+
+  test('a moved slide takes the number of its new place, and the saved file keeps the first number', async () => {
+    const { engine, slide } = await open(numbered('firstSlideNum="5" '))
+    await engine.call('pptx.slides', [{ op: 'move', from: 0, to: 1 }])
+    expect(field(await slide(0))).toBe('5')
+    expect(field(await slide(1))).toBe('6')
+    const { text } = await parts(await saved(engine))
+    expect(await text('ppt/presentation.xml')).toContain('firstSlideNum="5"')
+  })
+})

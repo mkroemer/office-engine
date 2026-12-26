@@ -17,7 +17,7 @@ import type {
   Block, CellBorders, DocxMeta, Float, ShapeGeo, HeaderFooters, HFKind, Inline, ListMarker, PageBorders, PageSet, PageSetup, Paragraph, ParaStyle, PTab, RunSet, RunStyle, SectExtra, SrcRef, SymChar, Table, TrackMark, TableCell, TableRow, WordArt,
 } from './types'
 import { DEFAULT_PAGE, RUN_OBJECTS, RUN_TEXT } from './types'
-import { PAGE_FIELD, tableId, TRACK_SLOT } from './spec'
+import { fileTable, PAGE_FIELD, placeOfTable, tableId, tableOf, TRACK_SLOT } from './spec'
 import { sameRecord } from '../same'
 import { hash128, hexOf } from '../hash'
 
@@ -84,7 +84,7 @@ export interface GenRun {
 
 export interface ConvHooks {
   /** registers an editable paragraph; returns its id */
-  para?(el: XEl, rec: ParaRecord): number | undefined
+  para?(el: XEl, rec: ParaRecord, inner: boolean): number | undefined
   forced?: {
     pid: number
     root: XEl
@@ -607,7 +607,7 @@ export class Converter {
       markRs,
     }
     if (forced) forced.rec = rec
-    const pid = forced ? forced.pid : this.hooks.para?.(el, rec)
+    const pid = forced ? forced.pid : this.hooks.para?.(el, rec, this.tableDepth + this.boxDepth > 0)
     if (pid !== undefined) cur.pid = pid
     // a paragraph of the body, read: the threads it has to do with (see `ParaCm`)
     const cmOf = !forced && pid !== undefined && this.hooks.paraCm ? { open: this.open.length ? [...this.open] : undefined, outer: this.paraMarks } : undefined
@@ -1304,13 +1304,17 @@ export class DocxDocument {
   prefix = ''
   suffix = ''
   info = new Map<number, PInfo>()
-  /** where each original paragraph lives in the source (never changes) */
-  origLoc = new Map<number, { item: number; ord: number }>()
+  /** where each original paragraph lives in the source (never changes); `inner`: in a table or a text box, not in the body itself */
+  origLoc = new Map<number, { item: number; ord: number; inner?: boolean }>()
   /** original paragraph id per (item, ord) */
   ordPid = new Map<string, number>()
   itemParas = new Map<number, number[]>()
-  /** (item:ord) → paragraph ids now standing in for that original paragraph */
+  /** (item:ord) → blocks now standing in for that original paragraph (ord -1, -2…: for the first, second… table of the item) */
   groups = new Map<string, number[]>()
+  /** the body items that are one table and nothing else: what is put next to it goes next to the item, not into a content control around it */
+  tableItems = new Set<number>()
+  /** paragraphs → the other paragraph they were made from, as nearly all are that are new to the file (see `ParaSpec.from`) */
+  madeFrom = new Map<number, number>()
   /** paragraphs removed with nothing in their place → the member of their group they followed (undefined: none), see applyEdit */
   gone = new Map<number, number | undefined>()
   /** the XML of the paragraphs written otherwise than as read (new ones, those whose content changed), see `paraXml` */
@@ -1329,11 +1333,21 @@ export class DocxDocument {
   /** tables of the file replaced by the editor, by what names them (regenerated; '' = deleted): each in its place in its item */
   itemXml = new Map<number, string>()
   /**
-   * The paragraphs of the tables the editor regenerates, in document order (list numbering counts them there): a table
-   * of the file by what names it (none once deleted), a new one by its id (placed in a paragraph group).
+   * The paragraphs of the tables the editor regenerates, in document order (list numbering counts them there; those
+   * `within` them too): a table of the file by what names it (none once deleted), a new one by its id (placed in a
+   * paragraph group).
    */
   itemTables = new Map<number, number[]>()
   newTables = new Map<number, number[]>()
+  /** the paragraphs of tables and text boxes in the cells of those tables: written with what they are in, as the file has it */
+  within = new Set<number>()
+  /**
+   * The paragraphs in the text boxes of each paragraph that was converted again, as the editor has them since: the
+   * paragraph of the file each is, and its id (another than that one's when the box was copied or moved).
+   */
+  boxParas = new Map<number, { of?: number; id?: number }[]>()
+  /** those among them that lost a box since the editor last asked for their conversion (see `convertsBoxes`) */
+  boxesMoved = new Set<number>()
   /** styles the editor changed → their definition in the file as opened (parsed, and as source) */
   styleOrig = new Map<string, { x: XEl; raw: RNode }>()
   /** page setup of the final section as opened, and the changes made to it (written to every section on save) */
@@ -1576,7 +1590,7 @@ export class DocxDocument {
       section: (sectPr) => {
         for (const tag of ['headerReference', 'footerReference']) for (const r of kids(sectPr, tag)) if (r.a['r:id']) carried.set(`${tag}:${r.a.type ?? 'default'}`, r.a['r:id'])
       },
-      para: (el, rec) => {
+      para: (el, rec, inner) => {
         const ord = ords.get(el)
         if (ord === undefined) return undefined
         const pid = this.nextPid++
@@ -1584,7 +1598,7 @@ export class DocxDocument {
         info.item = item
         info.ord = ord
         this.info.set(pid, info)
-        this.origLoc.set(pid, { item, ord })
+        this.origLoc.set(pid, inner ? { item, ord, inner } : { item, ord })
         this.ordPid.set(`${item}:${ord}`, pid)
         let list = this.itemParas.get(item)
         if (!list) this.itemParas.set(item, (list = []))
@@ -1630,20 +1644,17 @@ export class DocxDocument {
       // (read again when the document is streamed a second time)
       this.itemParas.delete(index)
       this.tables.delete(index)
+      this.tableItems.delete(index)
       ords = collectParas(els)
+      const before = pending.length
       for (const el of els) {
-        if (el.n === 'sectPr') {
-          finalSect = el
-          continue
-        }
-        const before = pending.length
-        conv.blocks(el, pending)
-        if (!firstSect)
-          for (let i = before; i < pending.length; i++) {
-            const b = pending[i]
-            if (b.t === 'sect') firstSect = b.page
-          }
+        if (el.n === 'sectPr') finalSect = el
+        else conv.blocks(el, pending)
       }
+      // (all an item gives at once: an mc:AlternateContent is read as the elements of its branch)
+      const made = pending.slice(before)
+      if (made.length === 1 && made[0].t === 'tbl') this.tableItems.add(index)
+      if (!firstSect) for (const b of made) if (b.t === 'sect') firstSect = b.page
     }
     let capture: Capture | undefined
     const tb = new TreeBuilder({ understood: DOCX_UNDERSTOOD, emitDepth: 2, onElement: (el) => capture!.element(el) })
@@ -1711,12 +1722,24 @@ export class DocxDocument {
 
   /**
    * Re-converts generated paragraph XML into blocks (styles, list levels resolved by the engine). `asRead`: the XML is
-   * the file's own paragraph `pid`, which has the comment threads it had when the file was read.
+   * the file's own paragraph `pid`, which has the comment threads it had when the file was read. `inBoxes`: the
+   * paragraphs in its text boxes.
    */
-  reconvert(pid: number, xml: string, map: GenRun[], layer: Layer | undefined, marker?: ListMarker, asRead = false): { blocks: Block[]; rec: ParaRecord } {
+  reconvert(pid: number, xml: string, map: GenRun[], layer: Layer | undefined, marker?: ListMarker, asRead = false, inBoxes: (number | undefined)[] = []): { blocks: Block[]; rec: ParaRecord } {
     const root = parseXml(xml, undefined, DOCX_UNDERSTOOD)
     const forced: NonNullable<ConvHooks['forced']> = { pid, root, map, layer, marker }
     const hooks: ConvHooks = { forced, note: this.noteText, chart: (target) => this.charts.get(target) }
+    if (inBoxes.length) {
+      const ords = collectParas([root])
+      // (the first is the paragraph itself; a box in a box is read twice: an id is given once)
+      const given = new Set<number>()
+      hooks.para = (el) => {
+        const id = inBoxes[ords.get(el)! - 1]
+        if (id === undefined || given.has(id)) return undefined
+        given.add(id)
+        return id
+      }
+    }
     if (asRead) {
       forced.asRead = { open: this.cmFile.get(pid)?.open ?? [], before: (id) => (this.cmSeen.get(id) ?? Infinity) <= pid }
       hooks.comment = (num) => this.comments.rootOfNum(num)
@@ -1733,22 +1756,33 @@ export class DocxDocument {
    */
   order(): number[] {
     const out: number[] = []
+    /** the tables of the file named so far: each stands in one place */
+    const named = new Set<number>()
+    const block = (id: number) => {
+      if (id >= 0) out.push(...(this.newTables.get(id) ?? [id]))
+      else if (!named.has(id)) {
+        named.add(id)
+        const { item, nth } = placeOfTable(tableOf(id))
+        const t = this.tables.get(item)?.[nth]
+        if (this.itemXml.has(tableOf(id))) out.push(...(this.itemTables.get(tableOf(id)) ?? []))
+        else if (t) paras(item, t.from, t.to)
+      }
+    }
+    const paras = (item: number, from: number, to = Infinity) => {
+      const pids = this.itemParas.get(item) ?? []
+      for (let ord = from; ord < Math.min(to, pids.length); ord++) {
+        const own = pids[ord]
+        for (const id of this.groups.get(`${item}:${ord}`) ?? (own !== undefined ? [own] : [])) block(id)
+      }
+    }
     for (let i = 0; i < this.items.length; i++) {
-      const pids = this.itemParas.get(i) ?? []
       let ord = 0
-      const upTo = (end: number) => {
-        for (; ord < end; ord++) {
-          const own = pids[ord]
-          for (const id of this.groups.get(`${i}:${ord}`) ?? (own !== undefined ? [own] : [])) out.push(...(this.newTables.get(id) ?? [id]))
-        }
-      }
-      for (const t of this.tables.get(i) ?? []) {
-        if (!this.itemXml.has(t.id)) continue
-        upTo(t.from)
-        out.push(...(this.itemTables.get(t.id) ?? []))
+      this.tables.get(i)?.forEach((t, nth) => {
+        paras(i, ord, t.from)
+        for (const id of this.groups.get(`${i}:${-1 - nth}`) ?? [fileTable(t.id)]) block(id)
         ord = t.to
-      }
-      upTo(pids.length)
+      })
+      paras(i, ord)
     }
     return out
   }

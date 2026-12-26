@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
+import { parasToDocx } from '../src/core/convert'
 import { BlobSource } from '../src/core/source'
 import type { Paragraph } from '../src/core/docx/types'
 import { ZipArchive } from '../src/core/zip'
@@ -52,7 +53,7 @@ describe('docx editing', () => {
     await v.selectText('document')
     await v.btn('Bold').click()
     await v.selectText('shows')
-    await v.page.keyboard.press('Control+i')
+    await v.page.keyboard.press('ControlOrMeta+i')
     await v.selectText('Visit')
     await v.btn('Underline').click()
     await v.selectText('This')
@@ -149,7 +150,7 @@ describe('docx editing', () => {
   test('insert link (dialog)', async () => {
     const v = await open()
     await v.selectText('document')
-    await v.page.keyboard.press('Control+k')
+    await v.page.keyboard.press('ControlOrMeta+k')
     await v.page.locator('.de-dialog input').fill('https://example.org/docs')
     await v.page.keyboard.press('Enter')
     await v.page.waitForTimeout(200)
@@ -196,6 +197,27 @@ describe('docx editing', () => {
     expect(text).toContain('area')
   })
 
+  test('replace all goes past the matches shown', async () => {
+    const paras = Array.from({ length: 5200 }, (_, i) => ({ runs: [{ text: `Alpha item ${i + 1}` }] }))
+    const bytes = Buffer.from(await (await parasToDocx(paras)).arrayBuffer())
+    const v = await viewer({ src: 'gen/long.docx', editable: true, onSave: true }, {
+      setup: (x) => x.page.route('**/gen/long.docx', (r) => r.fulfill({ body: bytes })),
+    })
+    await v.page.locator('.de-ebar').waitFor()
+    await v.btn('Find & replace').click()
+    const count = v.page.locator('.de-find-count')
+    await v.page.locator('.de-find input[aria-label="Find"]').fill('Alpha')
+    await v.page.locator('.de-find-count', { hasText: '1 / 5000+' }).waitFor()
+    await v.btn('Replace').click()
+    await v.page.locator('.de-find input[aria-label="Replace with"]').fill('Omega')
+    await v.page.locator('.de-find button', { hasText: 'All' }).click()
+    await v.page.locator('.de-find-count', { hasText: '0 / 0' }).waitFor()
+    expect(await count.innerText()).toBe('0 / 0')
+    const text = (await docxParas((await v.save()).bytes)).map(paraText)
+    expect(text.filter((t) => t.startsWith('Omega item ')).length).toBe(5200)
+    expect(v.errors).toEqual([])
+  })
+
   test('context menu offers clipboard and insert actions', async () => {
     const v = await open()
     await v.selectText('document')
@@ -204,6 +226,45 @@ describe('docx editing', () => {
     const labels = await v.page.locator('.de-ctx .de-ctx-label').allInnerTexts()
     expect(labels).toEqual(expect.arrayContaining(['Cut', 'Copy', 'Paste']))
     await v.page.keyboard.press('Escape')
+  })
+
+  test('two viewers on one page highlight their own matches', async () => {
+    const v = await viewer({ src: 'samples/sample.docx' })
+    await v.page.evaluate(() => window.__overlap(1))
+    const [first, second] = [0, 1].map((i) => v.page.locator('.de-root').nth(i))
+    await second.locator('.de-page-inner').first().waitFor()
+    /** the ranges highlighted in each viewer */
+    const shown = () =>
+      v.page.evaluate(() => {
+        const reg = (CSS as unknown as { highlights: Map<string, Set<Range>> }).highlights
+        const ranges = ['de-find', 'de-find-cur'].flatMap((name) => [...(reg.get(name) ?? [])])
+        return [...document.querySelectorAll('.de-root')].map((root) => ranges.filter((r) => root.contains(r.startContainer)).length)
+      })
+    const find = async (root: typeof first) => {
+      await root.locator('.de-page-inner').first().click()
+      await v.page.keyboard.press('Control+f')
+      await root.locator('.de-find input').first().fill('document')
+      await root.locator('.de-find-count', { hasText: '1 / ' }).waitFor()
+    }
+    await find(first)
+    const [n] = await shown()
+    expect(n).toBeGreaterThan(0)
+    await find(second)
+    expect(await shown()).toEqual([n, n])
+    await v.page.keyboard.press('Escape')
+    await second.locator('.de-find').waitFor({ state: 'detached' })
+    expect(await shown()).toEqual([n, 0])
+    // a viewer that goes takes its own away
+    await find(second)
+    await v.page.evaluate(() => window.__overlap(2))
+    await v.page.waitForFunction(() => document.querySelectorAll('.de-root').length === 1)
+    expect(await shown()).toEqual([n])
+    const total = await v.page.evaluate(() => {
+      const reg = (CSS as unknown as { highlights: Map<string, Set<Range>> }).highlights
+      return ['de-find', 'de-find-cur'].reduce((sum, name) => sum + (reg.get(name)?.size ?? 0), 0)
+    })
+    expect(total).toBe(n)
+    expect(v.errors).toEqual([])
   })
 
   test('update style to match: the style takes the look of the selection, its other paragraphs follow, undo takes it back', async () => {
@@ -336,8 +397,8 @@ describe('docx select all', () => {
     expect((await docxParas(saved.bytes)).map(paraText).filter(Boolean)).toEqual(['Only this'])
 
     await v.selectText('Only this', 'end')
-    await v.page.keyboard.press('Control+z')
-    await v.page.keyboard.press('Control+z')
+    await v.page.keyboard.press('ControlOrMeta+z')
+    await v.page.keyboard.press('ControlOrMeta+z')
     await v.page.waitForTimeout(300)
     expect(await v.pagesText()).toContain(INTRO)
     expect(await v.page.locator('.de-pages table').count()).toBeGreaterThan(0)

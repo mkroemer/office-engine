@@ -4,7 +4,7 @@
  * text body properties; master text styles.
  */
 import { escAttr, escText } from '../../raw'
-import { children, toHex, toPt, type ONode } from './common'
+import { changeCase, children, toHex, toPt, type ONode } from './common'
 import { attr, emu, fontName, isDark, overlay, solid, type OdpStyles, type Props } from './odp-style'
 import { dict } from '../../dict'
 
@@ -326,6 +326,11 @@ function segments(p: ONode, base: Record<string, string>, env: TextEnv): Seg[] {
   // trailing white space of the paragraph
   const last = out[out.length - 1]
   if (last && !last.raw && !last.br) last.text = last.text.replace(/ $/, '')
+  let before = ''
+  for (const s of out) {
+    if (!s.field) s.text = changeCase(s.text, s.t['fo:text-transform'], before)
+    before = s.br ? '\n' : s.text || before
+  }
   return out.filter((s) => s.text || s.br || s.field)
 }
 

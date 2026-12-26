@@ -60,16 +60,14 @@ const said = (blocks: Block[]): string[] =>
 const xmlOf = async (file: Blob) => new TextDecoder().decode(await (await ZipArchive.open(new BlobSource(file))).bytes('word/document.xml'))
 
 /** every copy shows `want`, saves it (twice alike), has no id twice, and all have one fingerprint */
-async function same(cs: Copy[], want: string[], order = true) {
+async function same(cs: Copy[], want: string[]) {
   const files: string[] = []
   for (const c of cs) {
     expect(said(c.st.blocks)).toEqual(want)
     expect(idsTwice(c.st.blocks)).toEqual([])
     const first = await c.client.call('save')
     const again = await load(first)
-    // (`order`: where a table that came back is in the file is #132)
-    if (order) expect(said(again.st.blocks)).toEqual(want)
-    else expect(said(again.st.blocks).sort()).toEqual([...want].sort())
+    expect(said(again.st.blocks)).toEqual(want)
     again.client.destroy()
     files.push(await xmlOf(first))
     expect(await xmlOf(await c.client.call('save'))).toBe(files[files.length - 1])
@@ -370,7 +368,7 @@ describe('collab docx: joins made at the same time, undone', () => {
         const both = said(a.st.blocks)
         expect(there()).toEqual(['BeXta'])
         await follow(a, b, 'a')
-        await same([a, b], both, false)
+        await same([a, b], both)
       })
     })
   })
@@ -394,7 +392,7 @@ describe('collab docx: joins made at the same time, undone', () => {
       const both = ['Aeta', 'Bamma', 'End']
       await same([a, b], both)
       await follow(a, b, 'a')
-      await same([a, b], ['Alpha', '[t]', 'Bamma', 'End'], false)
+      await same([a, b], ['Alpha', '[t]', 'Bamma', 'End'])
       await follow(a, b, 'A')
       await same([a, b], both)
     })

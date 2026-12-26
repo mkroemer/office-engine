@@ -59,6 +59,74 @@ describe('a protected file', () => {
     expect(v.errors).toEqual([])
   })
 
+  test('a protected file passed while the user types in the host page leaves the focus there until they come to the viewer (#426)', async () => {
+    const v = await viewer({ src: 'samples/sample.docx' }, { setup: (v) => v.page.route('**/locked/*', (r) => r.fulfill({ body: Buffer.from(files[r.request().url().split('/').pop()!]) })) })
+    await v.page.evaluate(() => {
+      const host = document.createElement('input')
+      host.id = 'host'
+      document.body.prepend(host)
+      host.focus()
+    })
+    const atHost = () => v.page.evaluate(() => document.activeElement?.id === 'host')
+    const atField = () => field(v).evaluate((el) => el === document.activeElement)
+    for (const [src, come] of [
+      ['locked/plan.docx', () => v.page.mouse.click(5, 500)],
+      ['locked/deck.pptx', () => v.page.keyboard.press('Tab')],
+    ] as const) {
+      await v.page.locator('#host').focus()
+      await v.page.evaluate((src) => window.__setProps({ src }), src)
+      await dialog(v).waitFor()
+      await v.page.waitForTimeout(200)
+      expect(await atHost()).toBe(true)
+      await v.page.keyboard.type('abc')
+      expect(await field(v).inputValue()).toBe('')
+      await come()
+      expect([src, await atField()]).toEqual([src, true])
+    }
+    await enter(v, PASSWORD)
+    await v.ready('pptx')
+    expect(v.errors).toEqual([])
+  })
+
+  test('a protected file opened by a click on a button of the host page: the password field has the keyboard', async () => {
+    const v = await viewer({ src: 'samples/sample.docx' }, { setup: (v) => v.page.route('**/locked/*', (r) => r.fulfill({ body: Buffer.from(files[r.request().url().split('/').pop()!]) })) })
+    await v.page.evaluate(() => {
+      const open = document.createElement('button')
+      open.id = 'open'
+      open.textContent = 'Open'
+      open.onclick = () => window.__setProps({ src: 'locked/plan.docx' })
+      document.body.prepend(open)
+    })
+    await v.page.locator('#open').click()
+    await dialog(v).waitFor()
+    await v.page.waitForTimeout(200)
+    expect(await field(v).evaluate((el) => el === document.activeElement)).toBe(true)
+    await v.page.keyboard.type(PASSWORD)
+    await v.page.keyboard.press('Enter')
+    await v.ready('docx')
+    expect(v.errors).toEqual([])
+  })
+
+  test('the same with the viewer in a frame of the host page', async () => {
+    const v = await viewer({ src: 'samples/sample.docx' })
+    await v.ctx.route('**/locked/*', (r) => r.fulfill({ body: Buffer.from(files['plan.docx']) }))
+    await v.page.evaluate(() => {
+      const url = location.href
+      document.body.innerHTML = '<input id="host"><iframe style="width:900px;height:700px"></iframe>'
+      document.querySelector('iframe')!.src = url
+    })
+    const frame = v.page.frameLocator('iframe')
+    await frame.locator('.de-page-inner').first().waitFor()
+    await v.page.locator('#host').focus()
+    await v.page.evaluate(() => (document.querySelector('iframe')!.contentWindow as Window).__setProps({ src: 'locked/plan.docx' }))
+    await frame.locator('.de-dialog').waitFor()
+    await v.page.waitForTimeout(200)
+    expect(await v.page.evaluate(() => document.activeElement?.id)).toBe('host')
+    await frame.locator('.de-dialog-title').click()
+    await v.page.keyboard.type(PASSWORD)
+    expect(await frame.locator('.de-dialog input').inputValue()).toBe(PASSWORD)
+  })
+
   test('cancelled, it says that a password is needed; the host gets the code', async () => {
     const v = await locked('sales.xlsx')
     await v.page.keyboard.press('Escape')

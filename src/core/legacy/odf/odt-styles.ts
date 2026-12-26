@@ -37,6 +37,8 @@ export interface RunCtx {
   rStyle?: string
   rStyleNode?: ONode
   sz: number
+  /** fo:text-transform in effect, with everything inherited */
+  transform?: string
   /** cached w:rPr */
   x?: string
 }
@@ -184,7 +186,7 @@ export class OdtStyles {
     info = {
       styleId,
       pp,
-      rc: { rp, sz },
+      rc: { rp, sz, transform: this.props('paragraph', name, 'style:text-properties')['fo:text-transform'] },
       sz,
       master: autos.find((s) => s.attrs['style:master-page-name'] !== undefined)?.attrs['style:master-page-name'] ?? named?.attrs['style:master-page-name'],
       listStyle: attr('style:list-style-name'),
@@ -263,7 +265,7 @@ export class OdtStyles {
       rp = { ...rp, ...t }
       if (t.sz) sz = t.sz
     }
-    out = { rp, rStyle, rStyleNode, sz }
+    out = { rp, rStyle, rStyleNode, sz, transform: chain.map((s) => child(s, 'style:text-properties')?.attrs['fo:text-transform']).find(Boolean) ?? rc.transform }
     cache.set(key, out)
     return out
   }

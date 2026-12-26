@@ -159,6 +159,8 @@ export interface TCell {
 
 export interface SlideModel {
   index: number
+  /** the number the slide shows: its place, counted from the presentation's `firstNumber` */
+  number?: number
   w: number
   h: number
   bg?: Fill
@@ -181,6 +183,8 @@ export interface PresentationMeta {
   notesW?: number
   notesH?: number
   count: number
+  /** the number of the first slide, "Number slides from" (1 unless the file says otherwise; may be 0) */
+  firstNumber: number
   slides: { index: number; path: string; hidden: boolean }[]
 }
 

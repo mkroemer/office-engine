@@ -115,8 +115,11 @@ export function textDiff(a: string, b: string): { at: number; del: number; ins: 
   if (a === b) return null
   let pre = 0
   while (pre < a.length && pre < b.length && a[pre] === b[pre]) pre++
+  // two emoji may share the first or the last UTF-16 unit: a character is replaced whole, never by half
+  if (/[\uD800-\uDBFF]/.test(a.charAt(pre - 1))) pre--
   let suf = 0
   while (suf < a.length - pre && suf < b.length - pre && a[a.length - 1 - suf] === b[b.length - 1 - suf]) suf++
+  if (/[\uDC00-\uDFFF]/.test(a.charAt(a.length - suf))) suf--
   return { at: pre, del: a.length - pre - suf, ins: b.length - pre - suf }
 }
 

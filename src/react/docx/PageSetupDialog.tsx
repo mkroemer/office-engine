@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import type { PageSet, PageSetup } from '../../core/docx/types'
 import { formatNumber, useStrings, type Strings } from '../strings'
 import { numberText, parseNumber } from '../../core/number-input'
 import { useLocale } from '../common/locale'
+import { DefaultDialog } from '../ui'
 
 /** paper sizes in pt (portrait) */
 export const PAPERS: { k: keyof Strings['pageSetup']['papers']; w: number; h: number }[] = [
@@ -51,8 +52,9 @@ export function PageSetupDialog({ page, onOk, onClose }: { page: PageSetup; onOk
   const [mar, setMar] = useState([page.mt, page.mr, page.mb, page.ml].map((v) => text(toCm(v))))
   const [cols, setCols] = useState(page.cols ?? 1)
   const [gap, setGap] = useState(text(toCm(page.colGap ?? 36)))
-  const first = useRef<HTMLSelectElement>(null)
-  useEffect(() => first.current?.focus(), [])
+  // what is typed so far differs from what the dialog opened with
+  const typed = JSON.stringify([paper, land, mar, cols, gap])
+  const opened = useRef(typed)
 
   const num = (v: string) => parseNumber(v, locale) ?? NaN
   const nums = mar.map(num)
@@ -103,105 +105,86 @@ export function PageSetupDialog({ page, onOk, onClose }: { page: PageSetup; onOk
   )
 
   return (
-    <div
-      className="de-dialog-back"
-      onMouseDown={(e) => e.target === e.currentTarget && onClose()}
-      onKeyDown={(e) => {
-        if (e.key === 'Escape') {
-          e.stopPropagation()
-          onClose()
-        }
-      }}
+    <DefaultDialog
+      title={t.pageSetup.title}
+      className="de-ps"
+      onClose={onClose}
+      onSubmit={submit}
+      keepOnBackdrop={typed !== opened.current}
+      actions={[
+        { label: t.common.cancel, onClick: onClose },
+        { label: t.common.apply, primary: true, submit: true, disabled: bad },
+      ]}
     >
-      <form
-        className="de-dialog de-ps"
-        role="dialog"
-        noValidate
-        aria-label={t.pageSetup.title}
-        onSubmit={(e) => {
-          e.preventDefault()
-          submit()
-        }}
-      >
-        <div className="de-dialog-title">{t.pageSetup.title}</div>
-        <div className="de-ps-note">{t.pageSetup.note}</div>
+      <div className="de-ps-note">{t.pageSetup.note}</div>
 
-        <div className="de-ps-row">
-          <label className="de-ps-field de-ps-wide">
-            <span>{t.pageSetup.paper}</span>
-            <select ref={first} aria-label={t.pageSetup.paper} value={paper} onChange={(e) => setPaper(e.target.value)}>
-              {PAPERS.map((p) => (
-                <option key={p.k} value={p.k}>
-                  {t.pageSetup.papers[p.k]}
-                </option>
-              ))}
-              {paper === 'custom' && <option value="custom">{t.pageSetup.custom(formatNumber(t, toCm(page.w)), formatNumber(t, toCm(page.h)))}</option>}
-            </select>
-          </label>
-        </div>
-
-        <div className="de-ps-row" role="radiogroup" aria-label={t.pageSetup.orientation}>
-          <span className="de-ps-head">{t.pageSetup.orientation}</span>
-          <label className="de-ps-radio">
-            <input type="radio" name="de-ps-orient" checked={!land} onChange={() => setLand(false)} /> {t.pageSetup.portrait}
-          </label>
-          <label className="de-ps-radio">
-            <input type="radio" name="de-ps-orient" checked={land} onChange={() => setLand(true)} /> {t.pageSetup.landscape}
-          </label>
-        </div>
-
-        <div className="de-ps-head">
-          {t.pageSetup.margins}
-          <select
-            className="de-ps-preset"
-            aria-label={t.pageSetup.marginPreset}
-            value=""
-            onChange={(e) => {
-              const p = MARGIN_PRESETS[Number(e.target.value)]
-              if (p) setMar(p.cm.map(text))
-            }}
-          >
-            <option value="">{t.pageSetup.presets}</option>
-            {MARGIN_PRESETS.map((p, i) => (
-              <option key={p.k} value={i}>
-                {t.pageSetup.marginPresets[p.k]}
+      <div className="de-ps-row">
+        <label className="de-ps-field de-ps-wide">
+          <span>{t.pageSetup.paper}</span>
+          <select aria-label={t.pageSetup.paper} value={paper} onChange={(e) => setPaper(e.target.value)}>
+            {PAPERS.map((p) => (
+              <option key={p.k} value={p.k}>
+                {t.pageSetup.papers[p.k]}
               </option>
             ))}
+            {paper === 'custom' && <option value="custom">{t.pageSetup.custom(formatNumber(t, toCm(page.w)), formatNumber(t, toCm(page.h)))}</option>}
           </select>
-        </div>
-        <div className="de-ps-grid">
-          {field(0, t.pageSetup.top)}
-          {field(2, t.pageSetup.bottom)}
-          {field(3, t.pageSetup.left)}
-          {field(1, t.pageSetup.right)}
-        </div>
+        </label>
+      </div>
 
-        <div className="de-ps-row">
-          <span className="de-ps-head">{t.pageSetup.columns}</span>
-          {[1, 2, 3].map((n) => (
-            <label key={n} className="de-ps-radio">
-              <input type="radio" name="de-ps-cols" checked={cols === n} onChange={() => setCols(n)} /> {n}
-            </label>
+      <div className="de-ps-row" role="radiogroup" aria-label={t.pageSetup.orientation}>
+        <span className="de-ps-head">{t.pageSetup.orientation}</span>
+        <label className="de-ps-radio">
+          <input type="radio" name="de-ps-orient" checked={!land} onChange={() => setLand(false)} /> {t.pageSetup.portrait}
+        </label>
+        <label className="de-ps-radio">
+          <input type="radio" name="de-ps-orient" checked={land} onChange={() => setLand(true)} /> {t.pageSetup.landscape}
+        </label>
+      </div>
+
+      <div className="de-ps-head">
+        {t.pageSetup.margins}
+        <select
+          className="de-ps-preset"
+          aria-label={t.pageSetup.marginPreset}
+          value=""
+          onChange={(e) => {
+            const p = MARGIN_PRESETS[Number(e.target.value)]
+            if (p) setMar(p.cm.map(text))
+          }}
+        >
+          <option value="">{t.pageSetup.presets}</option>
+          {MARGIN_PRESETS.map((p, i) => (
+            <option key={p.k} value={i}>
+              {t.pageSetup.marginPresets[p.k]}
+            </option>
           ))}
-          {cols > 1 && (
-            <label className="de-ps-field">
-              <span>{t.pageSetup.spacing}</span>
-              <input type={locale ? 'text' : 'number'} inputMode="decimal" step="any" min="0" aria-label={t.pageSetup.spacingLabel} value={gap} onChange={(e) => setGap(e.target.value)} />
-              <em>cm</em>
-            </label>
-          )}
-        </div>
+        </select>
+      </div>
+      <div className="de-ps-grid">
+        {field(0, t.pageSetup.top)}
+        {field(2, t.pageSetup.bottom)}
+        {field(3, t.pageSetup.left)}
+        {field(1, t.pageSetup.right)}
+      </div>
 
-        {bad && <div className="de-dialog-note de-ps-bad">{t.pageSetup.noRoom}</div>}
-        <div className="de-dialog-btns">
-          <button type="button" className="de-btn" onClick={onClose}>
-            {t.common.cancel}
-          </button>
-          <button type="submit" className="de-btn de-btn-primary" disabled={bad}>
-            {t.common.apply}
-          </button>
-        </div>
-      </form>
-    </div>
+      <div className="de-ps-row">
+        <span className="de-ps-head">{t.pageSetup.columns}</span>
+        {[1, 2, 3].map((n) => (
+          <label key={n} className="de-ps-radio">
+            <input type="radio" name="de-ps-cols" checked={cols === n} onChange={() => setCols(n)} /> {n}
+          </label>
+        ))}
+        {cols > 1 && (
+          <label className="de-ps-field">
+            <span>{t.pageSetup.spacing}</span>
+            <input type={locale ? 'text' : 'number'} inputMode="decimal" step="any" min="0" aria-label={t.pageSetup.spacingLabel} value={gap} onChange={(e) => setGap(e.target.value)} />
+            <em>cm</em>
+          </label>
+        )}
+      </div>
+
+      {bad && <div className="de-dialog-note de-ps-bad">{t.pageSetup.noRoom}</div>}
+    </DefaultDialog>
   )
 }

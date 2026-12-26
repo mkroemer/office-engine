@@ -321,7 +321,7 @@ export interface Paragraph {
   caret?: Inline
 }
 
-/** null (alignment, spacing): the paragraph stops setting the property itself, its style decides. */
+/** null (alignment, spacing, page break): the paragraph stops setting the property itself, its style decides. */
 export interface ParaDirty {
   style?: string
   align?: 'left' | 'center' | 'right' | 'justify' | 'distribute' | null
@@ -333,7 +333,8 @@ export interface ParaDirty {
   /** spacing before / after in pt */
   before?: number | null
   after?: number | null
-  pageBreak?: boolean
+  /** "page break before"; false: none, also when the style has it */
+  pageBreak?: boolean | null
 }
 
 export type SpecRun =
@@ -382,17 +383,23 @@ export interface TableSpec {
   rows: { src?: number; cells: CellSpec[] }[]
 }
 
-export interface TableOp {
+/**
+ * Where blocks go in the body: next to the first of these that the worker has a place for. A block is named by its id: a
+ * paragraph, a table new to the file (its `tid`), a table of the file (`fileTable`).
+ */
+export interface BlockPlace {
+  /** the block they follow */
+  anchor?: number
+  /** the block they come before: the block before them has no place, or there is none */
+  before?: number
+  /** the nearest paragraph before them (the tables next to them may be gone by now: a collaborator deleted them) */
+  near?: number
+}
+
+/** `BlockPlace`: for a table the worker has not (one new to the file, or one of the file brought back) */
+export interface TableOp extends BlockPlace {
   tid: number
   item?: number
-  /** the block a table new to the file follows: a paragraph, or a table new to the file too (by its `tid`) */
-  anchor?: number
-  /**
-   * The block it comes before (as `anchor`), taken when there is no `anchor` or the worker has no place for it: the
-   * block before the table has none of its own among the body's paragraphs (a table of the file), so the table goes in
-   * front of the one after it, not after the paragraph before that table
-   */
-  before?: number
   /** null deletes the table */
   spec: TableSpec | null
   /** paragraphs of the table whose re-converted blocks to return (after style / list changes), as `EditOp.want` */
@@ -405,6 +412,8 @@ export interface EditOp {
   remove?: number[]
   /** return re-converted blocks (needed after style/list changes) */
   want?: boolean
+  /** where `list` goes when no paragraph is next to it (`anchor` only gives it what a new paragraph is made from) */
+  beside?: BlockPlace
 }
 
 export interface EditResult {

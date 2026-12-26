@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { useStrings } from '../strings'
-import { DefaultDialog, DefaultToast, useHostUI, type DialogAction } from '../ui'
+import { DefaultDialog, DefaultToast, focusElsewhere, useHostUI, type DialogAction } from '../ui'
 
 export interface PromptSpec {
   title: string
@@ -12,6 +12,8 @@ export interface PromptSpec {
   area?: boolean
   /** a password: typed unseen, never filled in by the browser */
   secret?: boolean
+  /** the viewer asks on its own (the file needs it): a focus outside the viewer is not taken away */
+  unasked?: boolean
   onOk: (value: string) => void
   /** closed without OK (Cancel, Escape, a click outside) */
   onCancel?: () => void
@@ -25,10 +27,14 @@ export function PromptDialog({ spec, onClose }: { spec: PromptSpec; onClose: () 
   const t = useStrings()
   const Dialog = useHostUI().Dialog ?? DefaultDialog
   const [v, setV] = useState(spec.initial ?? '')
-  const ref = useCallback((el: HTMLInputElement | HTMLTextAreaElement | null) => {
-    el?.focus()
-    el?.select()
-  }, [])
+  const ref = useCallback(
+    (el: HTMLInputElement | HTMLTextAreaElement | null) => {
+      if (!el || (spec.unasked && focusElsewhere(el))) return
+      el.focus()
+      el.select()
+    },
+    [spec.unasked],
+  )
   const done = () => {
     onClose()
     spec.onOk(v)
@@ -54,7 +60,7 @@ export function PromptDialog({ spec, onClose }: { spec: PromptSpec; onClose: () 
     { label: spec.ok ?? t.common.ok, primary: true, submit: true, onClick: done },
   ]
   return (
-    <Dialog title={spec.title} onClose={cancel} onSubmit={done} actions={actions}>
+    <Dialog title={spec.title} onClose={cancel} onSubmit={done} actions={actions} {...(spec.unasked && Dialog === DefaultDialog ? { unasked: true } : {})}>
       {spec.label && <label className="de-dialog-label">{spec.label}</label>}
       {spec.area ? (
         <textarea ref={ref} rows={3} value={v} placeholder={spec.placeholder} onChange={(e) => setV(e.target.value)} />

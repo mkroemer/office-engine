@@ -27,10 +27,10 @@ const TABLE_ROWS = 100
 const PORTRAIT_W = 700
 const LANDSCAPE_W = 960
 
-async function sheetRows(client: DocumentClient, sheet: number, rows: number): Promise<Map<number, CellOut[]>> {
+async function sheetRows(client: DocumentClient, sheet: () => number, rows: number): Promise<Map<number, CellOut[]>> {
   const out = new Map<number, CellOut[]>()
   for (let r0 = 0; r0 < rows; r0 += CHUNK) {
-    const b = await client.call('xlsx.block', sheet, r0, Math.min(rows, r0 + CHUNK))
+    const b = await client.call('xlsx.block', sheet(), r0, Math.min(rows, r0 + CHUNK))
     for (const row of b.rows) out.set(row.r, row.cells)
   }
   return out
@@ -41,7 +41,7 @@ async function sheetRows(client: DocumentClient, sheet: number, rows: number): P
 const VALIGN: Record<string, CSSProperties['verticalAlign']> = dict({ 'flex-start': 'top', center: 'middle', 'flex-end': 'bottom' })
 
 /** The sheet as a table (used range, hidden rows / columns left out), fitted to the paper width. */
-export async function sheetPrintable(client: DocumentClient, sheet: number, l: SheetLayout, meta: WorkbookMeta, t: Strings): Promise<Printable> {
+export async function sheetPrintable(client: DocumentClient, sheet: () => number, l: SheetLayout, meta: WorkbookMeta, t: Strings): Promise<Printable> {
   if (!l.done) throw new Error(t.xlsx.sheetLoading)
   const data = await sheetRows(client, sheet, Math.min(l.rows, MAX_PRINT_ROWS))
   let lastR = -1

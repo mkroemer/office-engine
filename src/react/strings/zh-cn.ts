@@ -548,6 +548,7 @@ export const zhCn: Strings = {
     printOnlyFirst: (n: number, locale: string | undefined = undefined) => `仅包含前 ${n.toLocaleString(locale)} 行`,
     sheetLoading: '工作表仍在加载中——请稍后重试',
     cellGone: '正在编辑的单元格已被其他人删除',
+    sheetGone: (text: string) => `正在编辑的工作表已被其他人删除。未输入的内容：${text}`,
     drawings: {
       chart: '图表',
       picture: '图片',
@@ -647,7 +648,7 @@ export const zhCn: Strings = {
     imageOf: (ext: string) => `${ext} 图片`,
     media: '媒体',
     present: '放映',
-    presentTitle: '放映（F5）',
+    presentTitle: '放映（⇧F5）',
     fromCurrent: '从当前幻灯片开始',
     fromStart: '从头开始',
     commentHint: '请选择一个形状，或右键单击要添加批注的幻灯片位置。',

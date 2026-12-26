@@ -1,5 +1,5 @@
 import { DocxDocument } from '../docx/parser'
-import { addImage, addLink, applyEdit, applyTable, convertParas, docxDigest, ensureStyle, saveDocx, setHeaderFooter, setPage, setStyleLook } from '../docx/writer'
+import { addImage, addLink, applyEdit, applyTable, convertParas, docxDigest, docxPlaces, ensureStyle, saveDocx, setHeaderFooter, setPage, setStyleLook } from '../docx/writer'
 import type { CanonStyle, EditOp, HFSet, PageSet, ParaSpec, StyleLook, TableOp } from '../docx/types'
 import { OpcPackage } from '../opc'
 import { PptxPresentation } from '../pptx/parser'
@@ -49,7 +49,7 @@ const WRITES = new Set<string>([
   'xlsx.set', 'xlsx.format', 'xlsx.sheetOp', 'xlsx.bookOp', 'xlsx.import', 'xlsx.replace', 'xlsx.undo', 'xlsx.redo', 'collab.xlsx.apply', 'collab.xlsx.revert', 'collab.xlsx.sequenced',
   'pptx.setText', 'pptx.shapes', 'pptx.slides', 'pptx.image', 'pptx.undo', 'collab.pptx.apply', 'collab.pptx.revert',
   // (a fingerprint of the document between two writes, never half-way through one)
-  'collab.digest',
+  'collab.digest', 'collab.docx.places',
 ])
 
 type Emit = <K extends keyof Events>(event: K, data: Events[K]) => void
@@ -126,7 +126,7 @@ export class Engine {
     // CSV / TSV: an empty workbook whose sheet streams the rows in when it is loaded (the text is never read whole)
     const tabular = imported === 'csv' || imported === 'tsv'
     const bytes = imported && !tabular ? await source.read(0, source.size) : null
-    let text = bytes ? decodeText(bytes, source.type, params.encoding) : null
+    let text = bytes ? decodeText(bytes, source.type, params.encoding, (w) => this.warn(w)) : null
     // a web page saved as one file (MHTML, often named .doc): its HTML
     if (imported === 'html' && text && isMhtml(text)) text = mhtmlToHtml(text)
     // kept for the source view: formats whose text is worth reading next to the document
@@ -333,6 +333,8 @@ export class Engine {
         return (this.pcollab ??= new PptxCollabWorker(this.need(this.pptx))).revert(args[0] as number)
       case 'collab.digest':
         return this.xlsx ? xlsxDigest(this.xed()) : this.pptx ? pptxDigest(this.pptx) : this.docx ? docxDigest(this.docx) : null
+      case 'collab.docx.places':
+        return docxPlaces(this.need(this.docx))
       case 'xlsx.block':
         return this.need(this.xlsx).block(args[0] as number, args[1] as number, args[2] as number)
       case 'xlsx.cell':

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { deleteRange, formatRange, insertText, normalize, prevBoundary, runsText, splitRuns, type RRun } from '../src/react/edit/rich'
+import { deleteRange, formatRange, insertText, normalize, prevBoundary, runsText, splitRuns, rebaseRuns, textDiff, type RRun } from '../src/react/edit/rich'
 
 const t = (text: string, s: object = {}): RRun => ({ t: 'text', text, s })
 const img: RRun = { t: 'img' }
@@ -50,5 +50,20 @@ describe('runs join only when they are alike in everything they hold', () => {
     const ins = () => ({ k: 'ins', author: 'Bob', date: 'D' })
     const out = normalize([run('a', { tc: { k: 'del', author: 'Ann', date: 'D', ins: ins() } }), run('b', { tc: { k: 'del', author: 'Ann', date: 'D', ins: ins(), id: undefined } })])
     expect(out.map((r) => (r as { text: string }).text)).toEqual(['ab'])
+  })
+})
+
+describe('a change next to half of an emoji', () => {
+  test('emoji that share a UTF-16 unit are replaced whole', () => {
+    // 😀 and 😂 share the first unit, 😀 and 🨀 the last
+    expect(textDiff('a😀b', 'a😂b')).toEqual({ at: 1, del: 2, ins: 2 })
+    expect(textDiff('a😀b', 'a\u{1fa00}b')).toEqual({ at: 1, del: 2, ins: 2 })
+    expect(textDiff('a😀b', 'a😂😀b')).toEqual({ at: 1, del: 0, ins: 2 })
+    expect(textDiff('😀\n😀', '😀\n😂')).toEqual({ at: 3, del: 2, ins: 2 })
+    expect(textDiff('', '😀')).toEqual({ at: 0, del: 0, ins: 2 })
+  })
+  test('undo after someone else made the text bold keeps the emoji in one run', () => {
+    const r = rebaseRuns([t('a😂b', { b: true })], [t('a😂b')], [t('a😀b')])!
+    expect(r.runs).toEqual([t('a', { b: true }), t('😀'), t('b', { b: true })])
   })
 })

@@ -15,7 +15,9 @@
  * - 1: XLSX and PPTX operations carry their content (a slide's text as paragraphs, what an undo takes back), comments
  *   are kept as the file gives them back
  * - 2: the automatic dates of a PPT or ODP file are converted to fields that say when the file was saved, not when it
- *   was opened, and footers and fields of notes they lost before are in them (each copy converts the upload itself)
+ *   was opened, and footers and fields of notes they lost before are in them (each copy converts the upload itself);
+ *   a change of a DOCX table leaves the paragraphs in its cells to each copy, and says where the text of a paragraph it
+ *   cut or joined went
  */
 export const OPS_REV = 2
 
