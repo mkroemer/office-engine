@@ -155,3 +155,37 @@ describe('sheets next to a hidden one', () => {
     expect(v.errors).toEqual([])
   })
 })
+
+describe('what is held of a sheet goes with the sheet when its tab moves (#429)', () => {
+  test('selection and scroll position stay with their sheet', async () => {
+    // (a low view: the short sheets scroll too)
+    const v = await viewer({ src: 'samples/sample.xlsx', editable: true }, { viewport: { width: 1600, height: 500 } })
+    await v.page.locator('.de-ebar').waitFor()
+    const tab = (name: string) => v.page.locator('.de-tab[role=tab]', { hasText: new RegExp(`^${name}$`) })
+    const open = async (name: string) => {
+      await tab(name).click()
+      await v.page.waitForTimeout(400)
+    }
+    const at = () => v.page.evaluate(() => ({ ref: document.querySelector('.de-fx-ref')!.textContent, top: document.querySelector('.de-grid')!.scrollTop }))
+    const put = async (name: string, ref: string, top: number) => {
+      await open(name)
+      await v.clickCell(ref)
+      await v.page.locator('.de-grid').evaluate((el, y) => (el.scrollTop = y), top)
+      await v.page.waitForTimeout(100)
+    }
+    await put('Sales', 'C3', 100)
+    await put('Notes', 'B5', 160)
+    // the first tab goes to the right of the second: the moved sheet is the one shown, as before
+    await tab('Sales').click({ button: 'right' })
+    await v.page.locator('.de-ctx [role=menuitem]', { hasText: 'Move right' }).click()
+    await v.page.waitForFunction(() => document.querySelector('.de-tab[role=tab]')?.textContent === 'Notes')
+    await v.page.waitForTimeout(400)
+    expect(await tab('Sales').getAttribute('aria-selected')).toBe('true')
+    expect(await at()).toEqual({ ref: 'C3', top: 100 })
+    await open('Notes')
+    expect(await at()).toEqual({ ref: 'B5', top: 160 })
+    await open('Sales')
+    expect(await at()).toEqual({ ref: 'C3', top: 100 })
+    expect(v.errors).toEqual([])
+  })
+})
