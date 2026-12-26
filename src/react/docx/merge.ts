@@ -524,7 +524,9 @@ export function mergeStep(from: Paragraph[], to: Paragraph[], theirs: Theirs[], 
       for (const x of all.slice(k + 1)) left.set(x, x)
       return { edit: null, at: { j: 0, o: 0 }, moved: true, theirs: left }
     }
-    if (moved?.cuts.length !== edit.cuts.length + (typeof first === 'object' && first.n ? 1 : 0)) return undefined
+    // (one more: text put back on both sides of what they put in, or after it, where the step's own text went before it)
+    const more = moved ? moved.cuts.length - edit.cuts.length : 0
+    if (!moved || (typeof first === 'object' && first.n ? more !== 1 : more !== 0 && !(typeof first === 'object' && more === 1))) return undefined
     edit = moved
   }
   const [at, gone] = edit.cuts[edit.cuts.length - 1]

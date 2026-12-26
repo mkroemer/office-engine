@@ -569,6 +569,22 @@ describe('collab docx: an undo that takes nothing of the other person along, or 
         })
   })
 
+  test('typing in one step before and over text the other typed in, undone: theirs is where they typed it', async () => {
+    const over = (a: number, b: number, t: string): Step => (c) => opInsert(c.ed, at(0, a, 0, b), t, { label: 'type' })
+    for (const [o, bold, undone] of [[2, false, 'abQcd'], [2, true, 'abQcd'], [3, false, 'abcQd'], [3, true, 'abcQd']] as const)
+      await room(para('abcd'), 2, async (copies, hub, src) => {
+        await race(copies, [0, 1], [
+          all(over(2, 2, 'X'), over(2, 5, 'Y'), over(3, 3, 'Z')),
+          all(...(bold ? [((c) => ((c.ed.input.lastSel = at(0, 0, 0, 4)), c.ed.toggle('b'))) as Step] : []), type(0, o, 'Q')),
+        ])
+        for (const [k, want] of [['', 'abYZQ'], ['undo', undone], ['redo', 'abYZQ'], ['undo', undone]] as const) {
+          if (k) copies[0].ed[k]()
+          await settle(copies)
+          await same(copies, [want], hub, src)
+        }
+      })
+  })
+
   test('made bold by one while the other types over or deletes some of it: no text comes back or is there twice', async () => {
     const over = (a: number, b: number): Step => (c) => opInsert(c.ed, at(0, a, 0, b), 'p')
     const bold = (a: number, b: number): Step => (c) => ((c.ed.input.lastSel = at(0, a, 0, b)), c.ed.toggle('b'))
