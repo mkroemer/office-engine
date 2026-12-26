@@ -1144,6 +1144,13 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
         onPointerDownCapture={dropJump}
         onKeyDownCapture={dropJump}
         onWheelCapture={dropJump}
+        onKeyDown={(e) => {
+          // DocxView without DocViewer has no other way to Find while reading; DocViewer skips a key taken here
+          if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+            e.preventDefault()
+            openFind()
+          }
+        }}
       >
         {meta && queue.length > 0 && fontsReady && (
           <div ref={measureRef} className="de-measure de-doc" style={{ ...docStyle, width: `${contentW}pt` }}>

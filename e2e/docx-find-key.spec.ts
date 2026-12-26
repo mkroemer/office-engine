@@ -61,6 +61,16 @@ describe('DOCX: Ctrl+F', () => {
     expect(v.errors).toEqual([])
   })
 
+  test('DocxView without DocViewer opens it too', async () => {
+    const v = await viewer({ file: 'samples/sample.docx' }, { page: 'view.html' })
+    await v.page.locator('.de-page-inner').first().waitFor()
+    await v.page.locator('.de-scroll').focus()
+    await opens(v)
+    await closes(v)
+    await opens(v)
+    expect(v.errors).toEqual([])
+  })
+
   test('the page around the viewer keeps the key', async () => {
     const v = await viewer({ src: 'samples/sample.docx' })
     await v.page.evaluate(() => {
