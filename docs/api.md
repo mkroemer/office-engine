@@ -698,14 +698,14 @@ toUnicodeCMap(run.glyphs.map((g, i) => [sub.glyphs.get(g)!, 'AV office'.slice(ru
 ```
 
 - **Which file**: as a browser chooses among `@font-face` rules. The families of the font list in order (`cssFont('Calibri')` names Carlito after Calibri), in a family the nearest style and then the nearest weight, `unicodeRange` respected, and each character in the first file that has a glyph for it.
-- **What is applied**: the character map, glyph widths, pair kerning (GPOS pair adjustments, else the `kern` table), single, multiple and ligature substitutions of the features browsers apply to plain text (`liga`, `clig`, `ccmp`, `locl`, `rlig`, `calt`, `rclt`). Text is cut where its script changes, as browsers do before shaping. `kerning: false` and `ligatures: false` turn the two off, as Word has them unless a document asks; `letterSpacing` turns ligatures off, as in CSS.
+- **What is applied**: the character map, glyph widths, pair kerning (GPOS pair adjustments, else the `kern` table), single, multiple and ligature substitutions of the features browsers apply to plain text (`liga`, `clig`, `ccmp`, `locl`, `rlig`, `calt`, `rclt`). A letter and its combining marks (decomposed text, NFD) are set in the font's composed glyph when it has one; `clusters` stay indices into the text given. Text is cut where its script changes, as browsers do before shaping. `kerning: false` and `ligatures: false` turn the two off, as Word has them unless a document asks; `letterSpacing` turns ligatures off, as in CSS.
 - **Never exact by accident**: `exact` is false, with the reason in `unsure` (`inexact` on a run), wherever the result is not what a browser's shaping gives:
 
 | Reason      | Meaning                                                                                               |
 | ----------- | ----------------------------------------------------------------------------------------------------- |
 | `font`      | no declared file serves the text: its width is 0, to be measured some other way                       |
 | `missing`   | a character no file of the list has a glyph for                                                       |
-| `shaping`   | text that needs a shaping engine (Arabic, Hebrew, Indic scripts, Thai, combining marks, emoji sequences) and no shaper |
+| `shaping`   | text that needs a shaping engine (Arabic, Hebrew, Indic scripts, Thai, combining marks that do not compose, emoji sequences) and no shaper |
 | `features`  | the font has a rule for these glyphs that is not applied (contextual forms, mark placement, Apple's `morx` / `kerx` / `trak` tables) |
 | `kerning`   | the font's kerning is in a table of a kind that is not read                                           |
 | `synthetic` | bold or italic text served by a regular file: the browser thickens or slants it itself               |
