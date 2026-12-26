@@ -422,6 +422,12 @@ describe('OpenDocument text → DOCX', () => {
     expect(paras.find((p) => textOf(p) === 'C')!.ps).toMatchObject({ indL: 36, indFirst: -18 })
   })
 
+  test('copies of linked data at the end of the text are not tables of it', async () => {
+    const table = (t: string) => `<table:table table:name="${t}"><table:table-column/><table:table-row><table:table-cell><text:p>${t}</text:p></table:table-cell></table:table-row></table:table>`
+    const { blocks } = await open(await odt({ body: `<text:p>A</text:p>${table('Own')}<text:p>B</text:p><table:dde-links><table:dde-link><office:dde-source office:dde-application="soffice" office:dde-topic="x.ods" office:dde-item="A1"/>${table('Copy')}</table:dde-link></table:dde-links>` }))
+    expect(blocks.map((b) => b.t)).toEqual(['p', 'tbl', 'p'])
+  })
+
   test('tables: columns, spans, covered cells, header rows, cell formatting, nested tables', async () => {
     const auto =
       style('T', 'table', '<style:table-properties style:width="6in" table:align="center"/>') +

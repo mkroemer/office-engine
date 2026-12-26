@@ -31,6 +31,8 @@ const SKIP_BLOCKS = new Set([
   'table:calculation-settings',
   'table:content-validations',
   'table:label-ranges',
+  // (copies of data linked to other files, at the end: not part of the text)
+  'table:dde-links',
   'office:forms',
   'text:soft-page-break',
   'text:table-of-content-source',
