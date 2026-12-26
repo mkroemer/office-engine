@@ -641,7 +641,7 @@ function Viewer(props: DocViewerProps) {
       here = e.composedPath().includes(root)
     }
     const key = (e: KeyboardEvent) => {
-      if (!here || e.defaultPrevented || !(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== 'f') return
+      if (!here || e.defaultPrevented || !cmd(e) || e.altKey || e.shiftKey || keyOf(e) !== 'f') return
       if ((e.target !== doc.body && e.target !== doc.documentElement) || !find.current) return
       e.preventDefault()
       find.current()

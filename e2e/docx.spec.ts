@@ -242,7 +242,7 @@ describe('docx editing', () => {
       })
     const find = async (root: typeof first) => {
       await root.locator('.de-page-inner').first().click()
-      await v.page.keyboard.press('Control+f')
+      await v.page.keyboard.press('ControlOrMeta+f')
       await root.locator('.de-find input').first().fill('document')
       await root.locator('.de-find-count', { hasText: '1 / ' }).waitFor()
     }

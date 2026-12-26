@@ -541,7 +541,7 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
         void viewer.save()
         return true
       }
-      if (mod && e.key.toLowerCase() === 'f') {
+      if (mod && k === 'f') {
         openFind()
         return true
       }
@@ -1156,7 +1156,7 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
         onWheelCapture={dropJump}
         onKeyDown={(e) => {
           // DocxView without DocViewer has no other way to Find while reading; DocViewer skips a key taken here
-          if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+          if (cmd(e) && keyOf(e) === 'f') {
             e.preventDefault()
             openFind()
           }
