@@ -30,17 +30,32 @@ export function safeHref(href: string | null | undefined): string | undefined {
   return !scheme || SAFE_SCHEMES.has(scheme) ? href : undefined
 }
 
+/** an address as a browser takes it: without the spaces and controls around it and the tabs and line breaks in it */
+function stripped(s: string): string {
+  let from = 0
+  let to = s.length
+  while (from < to && s.charCodeAt(from) <= 32) from++
+  while (to > from && s.charCodeAt(to - 1) <= 32) to--
+  return s.slice(from, to).replace(/[\t\n\r]/g, '')
+}
+
 /**
  * The address a link of a file opens, or undefined: only an absolute one with a safe scheme. A relative one (`/path`,
  * `page.html`, `?q`, `//host`, `#/route`) would be read against the address of the application the viewer runs in,
  * which is not where the file came from.
+ *
+ * It is read as the browser will read it: nothing decoded. A target that has its scheme only once an entity is decoded
+ * (`mailto&colon;/../x`) is a relative path to the browser that gets it, whatever `safeHref` makes of it; that one is
+ * asked too, for what reads the link after the viewer. What is given back is the address as the browser takes it,
+ * so that what follows can tell its scheme from its start.
  */
 export function openHref(href: string | null | undefined): string | undefined {
-  if (!href) return undefined
-  const { url, scheme } = readUrl(href)
+  if (!href || !safeHref(href)) return undefined
+  const url = stripped(href)
+  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(url)?.[1].toLowerCase()
   if (!scheme || !SAFE_SCHEMES.has(scheme)) return undefined
   // "https:path", of the page's own scheme, is relative to a browser too: a web address names its host after "//"
-  return /^(?:https?|ftps?)$/.test(scheme) && !/^[a-z]+:[\\/]{2}/i.test(url) ? undefined : href
+  return /^(?:https?|ftps?)$/.test(scheme) && !/^[a-z]+:[\\/]{2}/i.test(url) ? undefined : url
 }
 
 /**

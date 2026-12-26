@@ -500,7 +500,7 @@ class Reader {
     if (type === 'message/rfc822' || type === 'message/global') {
       const inner = parseEntity(type === 'message/global' ? decodeCharset(data, 'utf-8') : binary(data))
       if (depth < MAX_DEPTH && this.depth < MAX_DEPTH) a.message = new Reader(inner, this.depth + 1).msg
-      if (!a.name) a.name = (a.message?.subject || 'message').replace(/[\\/:*?"<>|]+/g, '_') + '.eml'
+      if (!a.name) a.name = cleanName(a.message?.subject || 'message').replace(/[\\/:*?"<>|]+/g, '_') + '.eml'
     }
     if (!a.name) a.name = defaultName(type, this.msg.attachments.length + 1)
     this.msg.attachments.push(a)

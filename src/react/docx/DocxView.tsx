@@ -1191,7 +1191,8 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
           }}
           onClick={(e) => {
             const name = anchorOf(e.target)
-            if (name !== undefined) gotoAnchor(name)
+            // (a press that selected text in the link is no click on it)
+            if (name !== undefined && (getSel(e.currentTarget)?.isCollapsed ?? true)) gotoAnchor(name)
             if (!cm) return
             // a click on commented text shows its thread
             const ids = (e.target as HTMLElement).closest?.<HTMLElement>('[data-cm]')?.dataset.cm?.split(' ') ?? []

@@ -40,8 +40,21 @@ describe('safeHref', () => {
 
 describe('openHref: what a view follows', () => {
   test('an absolute address with a safe scheme', () => {
-    for (const u of ['https://example.org/a?b=1#c', 'HTTP://X.Y', 'mailto:a@b.c', 'tel:+84123', 'sms:+84123', 'ftp://f.example', 'ftps://f.example', ' https://example.org', 'ht\ttps://example.org'])
-      expect(openHref(u)).toBe(u)
+    for (const u of ['https://example.org/a?b=1#c', 'HTTP://X.Y', 'mailto:a@b.c', 'tel:+84123', 'sms:+84123', 'ftp://f.example', 'ftps://f.example']) expect(openHref(u)).toBe(u)
+  })
+
+  test('what is given back is the address as the browser takes it: no spaces around it, no tab inside', () => {
+    expect(openHref(' https://example.org ')).toBe('https://example.org')
+    expect(openHref('ht\ttps://example.org')).toBe('https://example.org')
+    expect(openHref('\n mailto:a@b.c')).toBe('mailto:a@b.c')
+  })
+
+  test('a scheme that is only there once an entity is decoded is no scheme to the browser: not followed', () => {
+    // (each of these is a relative path for `new URL(target, 'https://app.example/a/b/view')`: it stays in the application)
+    for (const u of ['mailto&colon;/../../../logout?all=1', 'tel&colon;/../../delete', 'https&colon;//../../logout', 'https:&tab;//../../logout', 'https&#58;//x.example/', 'mailto&#x3a;a@b.c']) {
+      expect(openHref(u)).toBeUndefined()
+      expect(new URL(u, 'https://app.example/a/b/view').origin).toBe('https://app.example')
+    }
   })
 
   test('a relative target is not followed: it would be read against the host application’s address', () => {
