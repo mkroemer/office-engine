@@ -1,4 +1,6 @@
 import { describe, expect, test } from 'bun:test'
+import { readFileSync } from 'node:fs'
+import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
 import { openFile, PNG, useBrowser, viewer, type Viewer } from './harness'
 
 useBrowser()
@@ -198,6 +200,23 @@ describe('pptx thumbnails', () => {
       el.scrollTop = el.scrollHeight / 2
     })
     await num(153).waitFor({ timeout: 10_000 })
+    expect(v.errors).toEqual([])
+  })
+})
+
+describe('pptx "Number slides from"', () => {
+  test('the thumbnails, the outline and the status line count from the first number', async () => {
+    const z = unzipSync(readFileSync('playground/public/samples/sample.pptx'))
+    z['ppt/presentation.xml'] = strToU8(strFromU8(z['ppt/presentation.xml']).replace('<p:presentation ', '<p:presentation firstSlideNum="5" '))
+    const deck = Buffer.from(zipSync(z))
+    const v = await viewer({ src: 'gen/deck.pptx' }, { setup: (x) => x.ctx.route('**/gen/deck.pptx', (r) => r.fulfill({ body: deck, contentType: 'application/octet-stream' })) })
+    const numbers = v.page.locator('.de-thumb-n')
+    await numbers.first().waitFor()
+    const shown = await numbers.allInnerTexts()
+    expect(shown.slice(0, 2)).toEqual(['5', '6'])
+    expect(await v.status()).toContain(`Slide 5 of ${4 + shown.length}`)
+    await v.page.locator('.de-scroll').press('End')
+    await v.page.waitForFunction((n) => document.querySelector('.de-bar')?.textContent?.includes(`Slide ${n} of ${n}`), 4 + shown.length)
     expect(v.errors).toEqual([])
   })
 })
