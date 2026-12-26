@@ -98,6 +98,8 @@ export class CommentsCtl {
     this.placedCache = null
   }
   canComment = false
+  /** told after each comment this user wrote, edited, resolved or deleted: the file is unsaved */
+  onWrite: (() => void) | null = null
   loaded = false
   private subs = new Set<() => void>()
   private offs: (() => void)[] = []
@@ -241,6 +243,7 @@ export class CommentsCtl {
   private async write(id: string, c: DocComment | null): Promise<boolean> {
     try {
       await this.client.call('comments.set', id, c)
+      this.onWrite?.()
       return true
     } catch (e) {
       this.set({ notice: this.t.comments.saveFailed((e as Error).message) })

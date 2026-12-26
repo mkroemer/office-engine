@@ -458,6 +458,14 @@ function Viewer(props: DocViewerProps) {
     },
     [changeDirty, saveSession],
   )
+  // a comment is part of the file: unsaved like an edit, in every editor
+  useEffect(() => {
+    if (!cmCtl) return
+    cmCtl.onWrite = () => setDirty(true)
+    return () => {
+      cmCtl.onWrite = null
+    }
+  }, [cmCtl, setDirty])
   const baseName = (renamed ?? (client?.name || docName || 'document')).replace(/\.[^.]+$/, '')
   // the Office file as it is saved: a workbook with macros stays an .xlsm, a template an .xltx (named otherwise, Excel refuses it)
   const officeExt = client ? (client.info?.ext ? `.${client.info.ext}` : EXT[client.kind]) : ''
