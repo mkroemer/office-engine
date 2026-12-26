@@ -267,6 +267,9 @@ describe('mail: Internet message structure', () => {
     // a name with a line break in it
     const named = readEml(eml(['Content-Type: application/pdf', 'Content-Disposition: attachment; filename="=?UTF-8?B?' + Buffer.from('Konto\nauszug.pdf').toString('base64') + '?="'], 'x'))
     expect(named.attachments[0].name).toBe('Konto auszug.pdf')
+    // a name with direction marks: shown and saved without them
+    const marked = readEml(eml(['Content-Type: application/pdf', "Content-Disposition: attachment; filename*=UTF-8''invoice%E2%80%AEfdp.exe"], 'x'))
+    expect(marked.attachments[0].name).toBe('invoicefdp.exe')
   })
 
   test('emlx: the length line and the property list after the message are left out', () => {

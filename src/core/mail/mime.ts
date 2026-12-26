@@ -5,6 +5,7 @@
  */
 import { decode } from '../legacy/rtf/codepage'
 import type { MailAddress, MailAttachment, MailBody, MailMessage } from './types'
+import { cleanName } from '../names'
 
 /** parts inside one another, at most (a message attached to a message attached to…) */
 const MAX_DEPTH = 32
@@ -292,10 +293,10 @@ function splitMultipart(body: string, boundary: string): string[] {
   return parts
 }
 
-/** a file name as it can be shown and saved: no folders, no line breaks or other control characters */
+/** a file name as it can be shown and saved: no folders, no line breaks or other control characters, no direction marks */
 export function fileName(name: string): string {
   // eslint-disable-next-line no-control-regex
-  return name.replace(/[\\/]+/g, '_').replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/ {2,}/g, ' ').trim()
+  return cleanName(name).replace(/[\\/]+/g, '_').replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/ {2,}/g, ' ').trim()
 }
 
 /** a part's body bytes, its transfer encoding undone */

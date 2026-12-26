@@ -1,7 +1,10 @@
 import { describe, expect, test } from 'bun:test'
 import { markdownToHtml } from '../src/core/convert'
 import { htmlToParas } from '../src/core/html'
-import { safeHref } from '../src/core/url'
+import { anchorName, openHref, safeHref } from '../src/core/url'
+import { cleanName } from '../src/core/names'
+import type { Block } from '../src/core/docx/types'
+import { anchorBlock } from '../src/react/docx/anchors'
 
 describe('safeHref', () => {
   test('web, mail, phone, FTP, relative and in-document links are kept as they are', () => {
@@ -32,6 +35,40 @@ describe('safeHref', () => {
 
   test('a control character inside the scheme makes it a relative path, as in a browser', () => {
     expect(safeHref('java\u0000script:alert(1)')).toBe('java\u0000script:alert(1)')
+  })
+})
+
+describe('openHref: what a view follows', () => {
+  test('an absolute address with a safe scheme', () => {
+    for (const u of ['https://example.org/a?b=1#c', 'HTTP://X.Y', 'mailto:a@b.c', 'tel:+84123', 'sms:+84123', 'ftp://f.example', 'ftps://f.example', ' https://example.org', 'ht\ttps://example.org'])
+      expect(openHref(u)).toBe(u)
+  })
+
+  test('a relative target is not followed: it would be read against the host application’s address', () => {
+    for (const u of ['/logout?all=1', 'other.docx', '../a/b.html', '//cdn.example/x', '\\\\host\\x', '?q=1', '#/route', '#top', 'www.example.org', 'https:logout', 'https:/logout', 'http:x', 'java\u0000script:alert(1)'])
+      expect(openHref(u)).toBeUndefined()
+    for (const u of ['javascript:alert(1)', ' java\tscript:alert(1)', 'data:text/html,x', 'vbscript:x', 'file:///etc/passwd', '', undefined, null]) expect(openHref(u)).toBeUndefined()
+  })
+
+  test('a place in the same document is named apart from a route', () => {
+    for (const [u, name] of [['#_Toc1', '_Toc1'], ['#getting-started', 'getting-started'], ['#%C3%A9t%C3%A9', '%C3%A9t%C3%A9']]) expect(anchorName(u)).toBe(name)
+    for (const u of ['#', '#/route', '#!/route', '#a/b', '#?q=1', '#access_token=1&x=2', '/page#a', 'https://example.org/#a', undefined]) expect(anchorName(u)).toBeUndefined()
+  })
+
+  test('the place: a bookmark (in a table too), else a heading by its words, else nowhere', () => {
+    const p = (text: string, more: { bm?: string[]; outline?: number } = {}) => ({ t: 'p', ps: { outline: more.outline }, runs: [{ t: 'text', text, s: {} }], bm: more.bm }) as unknown as Block
+    const cell = { t: 'tbl', rows: [{ cells: [{ blocks: [p('x', { bm: ['InCell'] })] }] }] } as unknown as Block
+    const blocks = [p('Getting started', { outline: 0 }), p('body', { bm: ['_Toc1'] }), cell, p('Getting started', { outline: 1 }), p('Été & 2!', { outline: 1 })]
+    const at = (n: string) => anchorBlock(blocks, n)
+    expect([at('_toc1'), at('InCell'), at('getting-started'), at('getting-started-1'), at('%C3%A9t%C3%A9--2'), at('_top'), at('body'), at('%')]).toEqual([1, 2, 0, 3, 4, 0, -1, -1])
+  })
+})
+
+describe('a name from a file', () => {
+  test('loses the characters that change the direction of text, keeps its letters', () => {
+    expect(cleanName('report\u202efdp.exe')).toBe('reportfdp.exe')
+    expect(cleanName('a\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069b')).toBe('ab')
+    for (const n of ['تقرير.pdf', 'דוח 2026.docx', 'résumé 👩‍💻.txt']) expect(cleanName(n)).toBe(n)
   })
 })
 

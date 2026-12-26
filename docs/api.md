@@ -802,4 +802,8 @@ The default worker is an inline blob → requires `worker-src blob:`. If that's 
 
 ## Links in documents
 
-Links from a document (DOCX text and pictures, PPTX text) are clickable in view mode when they point to `http(s)`, `mailto`, `tel`, `sms`, `ftp(s)`, a relative path or a place in the document (`#bookmark`). Other targets (`javascript:`, `data:`, `vbscript:`, `file:`…) show as plain text, also in the web page and Markdown exports, so a crafted file cannot run script in the host page. The file itself keeps its links unchanged. External links open in a new tab with `rel="noreferrer noopener"`.
+Links from a document (DOCX text and pictures, PPTX text) are clickable in view mode when their address is absolute with a safe scheme: `http(s)`, `mailto`, `tel`, `sms`, `ftp(s)`. They open in a new tab with `rel="noreferrer noopener"`. A link to a place in the document (`#bookmark`, a table of contents entry, `#heading` in a Markdown or HTML file) scrolls the viewer there; the address of the host page is not changed. A relative target (`/path`, `page.html`, `?query`, `//host/path`, `#/route`) would be read against the host application's address, so it is not a link: the text stays, and its address shows on hover. The host has no setting to follow such targets. `javascript:`, `data:`, `vbscript:`, `file:`… are not links either. The same holds in the web page and PDF exports.
+
+The file itself keeps its links unchanged. The Markdown export, and a Markdown or HTML file when it is saved, keep relative targets too: they are links between files, read against the folder the file is kept in.
+
+A name taken from a file (an attachment's, the file's own in the title, a download's) is shown and saved without the Unicode characters that change the direction of text.
