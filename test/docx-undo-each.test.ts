@@ -122,6 +122,28 @@ describe('a deletion made at the same moment as an edit of what is left, both un
       })
 })
 
+test('text typed at the same moment as a deletion between equal letters: the undo gives back all that was deleted', async () => {
+  const sect = '<w:sectPr><w:pgSz w:w="10000" w:h="15840"/></w:sectPr>'
+  for (const [text, o] of [['aaa', 2], ['a😀a', 1]] as const)
+    for (const over of ['[t]', '§'])
+      for (const pa of [0, 2]) {
+        const r = await two(await bareDocx((over === '§' ? para(text, sect) : para(text) + T) + para(text) + para('End')))
+        opInsert(r.b.ed, at(pa, 0), 'X')
+        opDelete(r.a.ed, at(0, o, 2, o))
+        const left = [text.slice(0, o), text.slice(o)]
+        const both = (pa ? left[0] + 'X' + left[1] : 'X' + text) + (over === '§' ? ' | §' : '') + ' | End'
+        const undone = [pa ? text : 'X' + text, over, pa ? 'X' + text : text, 'End'].join(' | ')
+        expect(await r.shown()).toBe(both)
+        for (const [step, want] of [['undo', undone], ['redo', both], ['undo', undone]] as const) {
+          r.a.ed[step]()
+          expect(await r.shown()).toBe(want)
+        }
+        r.b.ed.undo()
+        expect(await r.shown()).toBe([text, over, text, 'End'].join(' | '))
+        r.close()
+      }
+})
+
 /**
  * The document as items in order: ^ the start of a paragraph, letters, [t] a table, § a section break, which a deletion
  * leaves. Each letter is there once, so there is no guessing by what a text reads like.

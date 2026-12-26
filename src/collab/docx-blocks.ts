@@ -8,6 +8,7 @@
 import type { Block, Inline, Paragraph } from '../core/docx/types'
 import { normalize, plen, runsText, sliceRuns, splitRuns, textDiff, type RRun } from '../react/edit/rich'
 import type { Moved } from '../react/docx/DocxEditor'
+import type { Keep } from '../react/docx/trace'
 import type { DocxOp } from './docx'
 
 type BlocksOp = Extract<DocxOp, { t: 'blocks' }>
@@ -110,6 +111,39 @@ export function movedIn(before: Block[], next: Block[], m: Moved, set: number[])
     s = e + 1
   })
   return whole ? out : undefined
+}
+
+/** what `op`, which put `next` in the place of `before`, left of their text (see `Keep`), by where it says that went; undefined: it does not say all */
+export function keptBy(op: BlocksOp, before: Block[], next: Block[]): Keep | undefined {
+  const { moved } = toldBy(op)
+  // where each paragraph starts in the text of all, and its length (one a page break cuts: with all its parts)
+  const places = (blocks: Block[]) => {
+    const out = new Map<number, [at: number, n: number]>()
+    let at = 0
+    blocks.forEach((b, i) => {
+      if (!isPara(b) || b.pid === undefined) return
+      const last = blocks[i - 1]
+      const cut = last && isPara(last) && last.pid === b.pid
+      const [from, n] = cut ? out.get(b.pid)! : [at, -1]
+      out.set(b.pid, [from, n + 1 + textOf(b).length])
+      at = from + n + 1 + textOf(b).length
+    })
+    return out
+  }
+  const [was, now] = [places(before), places(next)]
+  const [a, z] = [before[0], before[before.length - 1]]
+  const y = next[1]?.t === 'sect' || next.length === 1 ? next[0] : next[next.length - 1]
+  if (!moved.length || !isPara(a) || !isPara(z) || !y || !isPara(y) || [...was.keys()].some((pid) => !moved.some(([from]) => from === pid))) return undefined
+  const pieces = moved.flatMap(([from, x, end, to, at]) => {
+    const [o, p] = [was.get(from), now.get(to)]
+    return end > x && o && p && end <= o[1] && at + end - x <= p[1] ? [[o[0] + x, p[0] + at, end - x]] : []
+  })
+  let [head, tail] = [0, 0]
+  if (pieces[0]?.[0] === 0 && pieces[0][1] === 0 && a.pid === next.find(isPara)?.pid) head = pieces.shift()![2]
+  const [ends, last] = [was.get(z.pid!)!, now.get(y.pid!)!]
+  const p = pieces[pieces.length - 1]
+  if (p && p[0] + p[2] === ends[0] + ends[1] && p[1] + p[2] === last[0] + last[1]) tail = pieces.pop()![2]
+  return pieces.length ? [head, tail, pieces.flat()] : [head, tail]
 }
 
 /** what a change of text in a paragraph is once the text is where `spans` say */

@@ -15,7 +15,7 @@ import type { Block, HFSetResult, Inline, PageSetResult, Paragraph, StyleInfo } 
 import type { DocumentClient } from '../core/worker/client'
 import type { Methods } from '../core/worker/protocol'
 import type { DocState, DocxCommit, DocxEditor } from '../react/docx/DocxEditor'
-import { blocksOverParas, blocksOverText, goesInto, movedIn, parasInBlocks, textOverBlocks, toldBy, type Span } from './docx-blocks'
+import { blocksOverParas, blocksOverText, goesInto, keptBy, movedIn, parasInBlocks, textOverBlocks, toldBy, type Span } from './docx-blocks'
 import { hadOf } from './docx-brought'
 import { domFromPos, paraRanges } from '../react/edit/input'
 import { notElsewhere, putBack } from '../react/docx/tables'
@@ -1052,7 +1052,9 @@ export class DocxCollab implements Adapter<DocxOp> {
       // nor is a block put in twice: one this op brings back may still be there, elsewhere (its removal found another
       // table between its blocks, the collaborator's undo of it then did nothing, their redo does the same)
       next = notElsewhere(this.st.blocks, bi, count, next)
-      ed.replaceBlocks(bi, count, next, null, false, true, undefined, told(op.keep))
+      const keep = told(op.keep) ?? (this.carried.get(op) ? keptBy(op, before, next) : undefined)
+      if (!keep) this.carried.delete(op)
+      ed.replaceBlocks(bi, count, next, null, false, true, undefined, keep)
       return [{ t: 'blocks', before, next, prev: bi > 0 ? bkey(this.st.blocks[bi - 1]) : null, at: bi }]
     }
     return null

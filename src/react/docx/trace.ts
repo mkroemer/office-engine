@@ -554,15 +554,17 @@ function ends(was: Unit[], now: Unit[], keep: unknown): Told | undefined {
   const [head, tail, mid = []] = Array.isArray(keep) ? keep : []
   const [a, z, b] = [was[0], was[was.length - 1], now[0]]
   if (!Number.isInteger(head) || !Number.isInteger(tail) || head < 0 || tail < 0 || a?.pid === undefined || z.pid === undefined || b?.key !== a.key) return undefined
+  if (!Array.isArray(mid) || mid.length % 3 || !mid.every((x) => Number.isInteger(x) && x >= 0)) return undefined
   const text = linesOf(b.blocks)
-  const first = now.length === 1 || (now[1].pid === undefined && text.length === head + tail)
+  // (the pieces between them that are in it too)
+  const more = mid.reduce((n, y, k) => (k % 3 === 1 && y < text.length ? n + mid[k + 1] : n), 0)
+  const first = now.length === 1 || (now[1].pid === undefined && text.length === head + tail + more)
   const [from, to, last] = [linesOf(a.blocks), linesOf(z.blocks), first ? text : linesOf(now[now.length - 1].blocks)]
   const fits = (s: string, n: number) => n <= s.length && !half(s, n)
   if (![from, text].every((s) => fits(s, head)) || ![to, last].every((s) => tail <= s.length && fits(s, s.length - tail))) return undefined
   if ((was.length === 1 && head + tail > from.length) || (first && head + tail > text.length)) return undefined
   if (from.slice(0, head) !== text.slice(0, head) || to.slice(to.length - tail) !== last.slice(last.length - tail)) return undefined
   const [old, all] = [was, now].map((l) => l.map((u) => (u.pid === undefined ? '' : linesOf(u.blocks))).join(''))
-  if (!Array.isArray(mid) || mid.length % 3 || !mid.every((x) => Number.isInteger(x) && x >= 0)) return undefined
   for (let k = 0, [i, j] = [head, head]; k < mid.length; k += 3) {
     const [x, y, n] = mid.slice(k, k + 3)
     if (x < i || y < j || x + n > old.length - tail || y + n > all.length || old.slice(x, x + n) !== all.slice(y, y + n)) return undefined
