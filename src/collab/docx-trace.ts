@@ -36,6 +36,7 @@ const isCount = (n: unknown): n is number => Number.isSafeInteger(n) && (n as nu
 const read = new WeakMap<DocxOp, Traced>()
 /** what an op says of the above, as far as it can be: it comes from anyone */
 export function tracedBy(op: DocxOp): Traced {
+  if (typeof op !== 'object' || !op) return {}
   let told = read.get(op)
   if (told) return told
   const { id, also, in: at } = op as Traced

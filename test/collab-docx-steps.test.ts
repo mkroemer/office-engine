@@ -62,6 +62,8 @@ describe('collab docx: what an op says of the text others took out', () => {
   test('numbers of a peer that make no sense are as if they were not said, and count for no work', () => {
     const wild = { ...splice('A', 0, 2 ** 40), also: [['Q', 0, 0, 2 ** 50]], in: ['Q', -1] } as unknown as DocxOp
     expect(over(splice('B', 0, 2 ** 40), wild).del).toBe(0)
+    // (an op that is none at all, met while an own one is on its way)
+    for (const odd of [7, 'x']) expect(over(splice('B', 1, 2), odd as unknown as DocxOp)).toEqual(splice('B', 1, 2))
     for (const also of [7, [[]], [['Q', 'x', 0, 1]], [['Q', 0, 0, NaN]]]) expect(() => over({ ...splice('B', 1, 2), also } as unknown as DocxOp, splice('A', 0, 4))).not.toThrow()
   })
 })
