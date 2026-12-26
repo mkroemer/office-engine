@@ -63,9 +63,9 @@ export type DocxOp =
    * `cells`: what the cells of its tables hold is not of the op: the paragraphs in them stay as each editor has them (not
    * those of `set`), without it they come as `next` has them. `into`: those of `gone` that were empty and left out when
    * their cell was merged into another, with the paragraph of it they would follow: text put in one goes there.
-   * `base`: the text of each of `before` as the op found it (a table: none)
+   * `base`: the text of each of `before` as the op found it (a table: none), null for one that an op sequenced first took away
    */
-  | ({ t: 'blocks'; before: BKey[]; prev: BKey | null; next: Block[]; set?: number[]; gone?: number[]; moved?: Span[]; cells?: boolean; into?: [number, number][]; base?: string[] } & Traced)
+  | ({ t: 'blocks'; before: BKey[]; prev: BKey | null; next: Block[]; set?: number[]; gone?: number[]; moved?: Span[]; cells?: boolean; into?: [number, number][]; base?: (string | null)[] } & Traced)
   /**
    * An edit of these paragraphs that changed nothing, or of which nothing was left to do by the time it was sent: the
    * others are only told of it, see `arrived`

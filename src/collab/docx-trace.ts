@@ -11,7 +11,7 @@ import { paraEdit, type Cut } from '../react/docx/merge'
 import { plen, runsText, type RRun } from '../react/edit/rich'
 import { toldBy } from './docx-blocks'
 import { parts, type Splice } from './docx-text'
-import type { BKey, DocxOp } from './docx'
+import type { DocxOp } from './docx'
 
 /** what every op that changes text carries for this */
 export interface Traced {
@@ -44,6 +44,7 @@ export function tracedBy(op: DocxOp): Traced {
   return told
 }
 
+const tableName = (t: { tid?: number; item?: number }) => `T${t.item ?? 'n' + t.tid}`
 /** the name of a paragraph's start; of a further part of it, after a page break */
 const PART = '¶+'
 const isStart = (u: string) => u.length > 1
@@ -53,7 +54,7 @@ function unitsOf(blocks: Block[]): string[] | undefined {
   const out: string[] = []
   for (const [i, b] of blocks.entries()) {
     const prev = blocks[i - 1]
-    if (b.t === 'tbl') out.push(`T${b.item ?? 'n' + b.tid}`)
+    if (b.t === 'tbl') out.push(tableName(b))
     else if (b.t !== 'p' || b.pid === undefined) return undefined
     else {
       out.push(prev?.t === 'p' && prev.pid === b.pid ? PART : `¶${b.pid}`)
@@ -145,7 +146,13 @@ function placesOf(op: Edit): Places {
 }
 
 /** the paragraphs and tables an op is of */
-const namesOf = (op: Edit) => (op.t === 'text' ? [`¶${op.pid}`] : op.before.map((x) => (typeof x === 'number' ? `¶${x}` : 'p' in x ? `¶${x.p}` : `T${'s' in x ? 's' : (x.item ?? 'n' + x.tid)}`)))
+const namesOf = (op: Edit) => (op.t === 'text' ? [`¶${op.pid}`] : op.before.map((x) => (typeof x === 'number' ? `¶${x}` : 'p' in x ? `¶${x.p}` : 's' in x ? 'Ts' : tableName(x))))
+
+/** the one of `cuts` that puts something in, if it is one alone */
+function putAlone(cuts: Cut[]): Cut | undefined {
+  const some = cuts.filter(([, , n]) => n)
+  return some.length === 1 ? some[0] : undefined
+}
 
 function findPlaces(op: Edit): Places {
   const out: Range[] = []
@@ -154,29 +161,34 @@ function findPlaces(op: Edit): Places {
     const of = `¶${op.pid}`
     const cuts = textCuts(op)
     for (const [a, n] of cuts) if (n > 0) out.push({ of, a, n, k }), (k += n)
-    return numbered(op, { out, ...(cuts.length === 1 && cuts[0][2] ? { put: { of, at: cuts[0][0] } } : {}) })
+    const only = putAlone(cuts)
+    return numbered(op, { out, ...(only ? { put: { of, at: only[0] } } : {}) })
   }
-  if (!Array.isArray(op.base) || op.base.length !== op.before.length || !op.base.every((t) => typeof t === 'string')) return { out }
+  if (!Array.isArray(op.base) || op.base.length !== op.before.length || !op.base.every((t) => typeof t === 'string' || (t === null && op.t === 'blocks'))) return { out }
   // (a text that starts with its paragraph's start: a place in it is one more than in the paragraphs of `paraEdit`)
-  const names = namesOf(op)
+  // (a paragraph that is not there any more is none of them)
+  const names = namesOf(op).filter((_, i) => op.base![i] !== null)
+  const base = (op.base as (string | null)[]).filter((t) => t !== null)
   const part = (i: number) => i > 0 && names[i] === names[i - 1] && names[i][0] === '¶'
-  const cuts = op.t === 'paras' ? (paraEdit(op.before, op.base, op.next, op.cuts, op.look)?.cuts ?? []).map(([at, d, n]): Cut => [at + 1, d, n]) : blockCuts(op, names.flatMap((u, i) => [part(i) ? PART : u, ...op.base![i].split('')]))
+  const cuts = op.t === 'paras' ? (paraEdit(op.before, base, op.next, op.cuts, op.look)?.cuts ?? []).map(([at, d, n]): Cut => [at + 1, d, n]) : blockCuts(op, names.flatMap((u, i) => [part(i) ? PART : u, ...base[i].split('')]))
+  const only = putAlone(cuts)
   let put: Places['put']
   // the row the place is in, and where it and its paragraph start
   let [i, start, from] = [0, 0, 0]
   const next = () => {
-    start += op.base![i].length + 1
+    start += base[i].length + 1
     if (!part(++i)) from = start
   }
-  for (const [at, d, n] of cuts) {
-    if (n && cuts.length === 1) {
-      while (i < names.length - 1 && at > start + op.base[i].length + 1) next()
+  for (const cut of cuts) {
+    const [at, d] = cut
+    if (cut === only) {
+      while (i < names.length - 1 && at > start + base[i].length + 1) next()
       put = { of: names[i], at: at - from - 1 }
     }
     for (let g = at; g < at + d; ) {
-      while (i < names.length && g > start + op.base[i].length) next()
+      while (i < names.length && g > start + base[i].length) next()
       if (i >= names.length) break
-      const n = Math.min(at + d, start + op.base[i].length + 1) - g
+      const n = Math.min(at + d, start + base[i].length + 1) - g
       out.push({ of: names[i], a: g - from - 1, n, k })
       g += n
       k += n
@@ -217,43 +229,53 @@ function numbered(op: Edit, p: Places): Places {
 export function linked(out: DocxOp, op: DocxOp, prior: DocxOp): DocxOp {
   const mine = tracedBy(op)
   if (!isEdit(op) || mine.id === undefined) return out
-  const more: NonNullable<Traced['also']> = []
-  let at = mine.in
-  const near = isEdit(prior) && Array.isArray(op.t === 'text' ? [] : op.before) && Array.isArray(prior.t === 'text' ? [] : prior.before)
-  const its = new Set(near ? namesOf(prior) : [])
-  if (near && namesOf(op).some((x) => its.has(x))) {
-    const { id: name = '' } = tracedBy(prior)
-    const [a, b] = [placesOf(op), placesOf(prior)]
-    // (both go through a paragraph from its start on)
-    const by = new Map<string, { list: Range[]; i: number }>()
-    for (const t of b.out) by.get(t.of)?.list.push(t) ?? by.set(t.of, { list: [t], i: 0 })
-    for (const m of a.out) {
-      const row = by.get(m.of)
-      if (!row) continue
-      const { list } = row
-      while (row.i < list.length && list[row.i].a + list[row.i].n <= m.a) row.i++
-      for (let i = row.i; i < list.length && list[i].a < m.a + m.n; i++) {
-        const lo = Math.max(m.a, list[i].a)
-        more.push([name, list[i].k + lo - list[i].a, m.k + lo - m.a, Math.min(m.a + m.n, list[i].a + list[i].n) - lo])
-      }
+  let told: Traced & { base?: (string | null)[] } = {}
+  if (isEdit(prior)) {
+    try {
+      told = metBy(op, prior)
+    } catch {
+      // (a peer's op that is not as it should be: only `merge` says whether that matters)
     }
-    const { put } = a
-    const t = put && !at && by.get(put.of)?.list.find((x) => x.a < put.at && put.at <= x.a + x.n)
-    if (t) at = [name, t.k + put.at - t.a - 1]
   }
-  if (out === op && !more.length && at === mine.in) return op
-  const also = [...(mine.also ?? []), ...more]
-  return { ...out, id: mine.id, ...(also.length ? { also } : {}), ...(at ? { in: at } : {}), ...(near && out.t === 'blocks' && op.t === 'blocks' ? { base: baseAfter(op, prior) } : {}) } as DocxOp
+  const at = mine.in ?? told.in
+  if (out === op && !told.also && at === mine.in) return op
+  const also = [...(mine.also ?? []), ...(told.also ?? [])]
+  return { ...out, id: mine.id, ...(also.length ? { also } : {}), ...(at ? { in: at } : {}), ...(told.base && out.t === 'blocks' ? { base: told.base } : {}) } as DocxOp
 }
 
-/** the text of the paragraphs a change of blocks is of, after `prior` */
-function baseAfter(op: Extract<Edit, { t: 'blocks' }>, prior: Edit): string[] | undefined {
+/** what `linked` adds to `op` */
+function metBy(op: Edit, prior: Edit): Traced & { base?: (string | null)[] } {
+  const its = new Set(namesOf(prior))
+  if (!namesOf(op).some((x) => its.has(x))) return {}
+  const { id: name = '' } = tracedBy(prior)
+  const [a, b] = [placesOf(op), placesOf(prior)]
+  const also: NonNullable<Traced['also']> = []
+  // (both go through a paragraph from its start on)
+  const by = new Map<string, { list: Range[]; i: number }>()
+  for (const t of b.out) by.get(t.of)?.list.push(t) ?? by.set(t.of, { list: [t], i: 0 })
+  for (const m of a.out) {
+    const row = by.get(m.of)
+    if (!row) continue
+    const { list } = row
+    while (row.i < list.length && list[row.i].a + list[row.i].n <= m.a) row.i++
+    for (let i = row.i; i < list.length && list[i].a < m.a + m.n; i++) {
+      const lo = Math.max(m.a, list[i].a)
+      also.push([name, list[i].k + lo - list[i].a, m.k + lo - m.a, Math.min(m.a + m.n, list[i].a + list[i].n) - lo])
+    }
+  }
+  const { put } = a
+  const t = put && by.get(put.of)?.list.find((x) => x.a < put.at && put.at <= x.a + x.n)
+  return { ...(also.length ? { also } : {}), ...(t ? { in: [name, t.k + put!.at - t.a - 1] } : {}), ...(op.t === 'blocks' ? { base: baseAfter(op, prior) } : {}) }
+}
+
+/** the text of the paragraphs a change of blocks is of, after `prior`; null: `prior` took the paragraph, or the table, away */
+function baseAfter(op: Extract<Edit, { t: 'blocks' }>, prior: Edit): (string | null)[] | undefined {
   if (!op.base || op.base.length !== op.before.length) return op.base
-  const pidOf = (k: number | BKey) => (typeof k === 'number' ? k : 'p' in k ? k.p : undefined)
-  if (prior.t === 'text') return op.before.map((x, i) => (pidOf(x) === prior.pid ? parts(prior).reduce((t, p) => t.slice(0, p.at) + runsText(p.ins as RRun[]) + t.slice(p.at + p.del), op.base![i]) : op.base![i]))
-  // paragraph → the text of each of its parts, those told already taken off
-  const now = new Map((prior.before as (number | BKey)[]).map((k) => [pidOf(k), [] as string[]]))
-  for (const b of prior.next as Block[]) if (b.t === 'p') now.get(b.pid)?.push(runsText(b.runs as RRun[]))
+  const names = namesOf(op)
+  if (prior.t === 'text') return op.base.map((was, i) => (was !== null && names[i] === `¶${prior.pid}` ? parts(prior).reduce((t, p) => t.slice(0, p.at) + runsText(p.ins as RRun[]) + t.slice(p.at + p.del), was) : was))
+  // paragraph or table → the text of each of its parts, those told already taken off
+  const now = new Map(namesOf(prior).map((x) => [x, [] as string[]]))
+  for (const b of prior.next as Block[]) now.get(b.t === 'p' ? `¶${b.pid}` : b.t === 'tbl' ? tableName(b) : '')?.push(b.t === 'p' ? runsText(b.runs as RRun[]) : '')
   now.forEach((texts) => texts.reverse())
-  return op.before.map((x, i) => ('p' in x && now.has(x.p) ? (now.get(x.p)!.pop() ?? '') : op.base![i]))
+  return op.base.map((was, i) => (was !== null && now.has(names[i]) ? (now.get(names[i])!.pop() ?? null) : was))
 }

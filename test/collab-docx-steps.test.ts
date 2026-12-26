@@ -57,12 +57,34 @@ describe('collab docx: what an op says of the text others took out', () => {
     expect(over(gone, splice('C', 0, 1)).in).toBeUndefined()
   })
 
+  test('the same when a third one typed inside what it replaces: in either order', () => {
+    // 'abcd': A puts 'X' for 'cd', B types 'Y' between the two, C takes out 'abc'
+    const [a, b, c] = [splice('A', 2, 2, 'X'), splice('B', 3, 0, 'Y'), splice('C', 0, 3)]
+    expect(over(over(a, b), over(c, b)).in).toEqual(['C', 1])
+    expect(over(over(a, c), over(b, c)).in).toEqual(['C', 1])
+  })
+
   const line = (pid: number, t: string) => ({ t: 'p', pid, ps: {}, runs: t ? [{ t: 'text', text: t }] : [] }) as Paragraph
   test('past an op without a name (another editor made it): its own name stays, and the numbers of what it still takes out', () => {
     const enter: DocxOp = { t: 'paras', before: [1], base: ['abcd'], next: [line(1, 'ab'), line(7, 'cd')] }
     const b = over(splice('B', 1, 2), enter) as DocxOp
     expect(b).toMatchObject({ t: 'paras', id: 'B' })
     expect(over(over(splice('B', 1, 3), splice('A', 0, 2)), { ...splice('', 0, 1), id: undefined }).also).toEqual([['A', 1, 0, 1], ['', 0, 1, 1]])
+  })
+
+  test('a paragraph, or a table, another took away counts no more: what comes after it keeps its number', () => {
+    // 'abcd', 'efgh', a table, 'ijkl': B takes out all of it, C joined the first two before, A takes out 'k'
+    const keys = [{ p: 1 }, { p: 2 }, { tid: 9 }, { p: 4 }]
+    const b: DocxOp = { t: 'blocks', id: 'B', before: keys, base: ['abcd', 'efgh', '', 'ijkl'], prev: null, next: [line(1, '')], set: [1], moved: [[1, 0, 0, 1, 0], [2, 0, 0, 1, 0], [4, 4, 4, 1, 0]] }
+    const k: DocxOp = { ...splice('A', 2, 1), pid: 4 }
+    const join: DocxOp = { t: 'paras', id: 'C', before: [1, 2], base: ['abcd', 'efgh'], next: [line(1, 'abc')] }
+    const past = over(b, join) as DocxOp
+    expect(past).toMatchObject({ base: ['abc', null, '', 'ijkl'], also: [['C', 0, 3, 1], ['C', 1, 4, 5]] })
+    // (a…d, the start of the second, e…h, the table, the start of the last, i, j)
+    expect(over(past, k).also?.at(-1)).toEqual(['A', 0, 13, 1])
+    const gone: DocxOp = { t: 'blocks', id: 'C', before: [{ tid: 9 }], base: [''], prev: { p: 2 }, next: [] }
+    expect(over(b, gone)).toMatchObject({ base: ['abcd', 'efgh', null, 'ijkl'], also: [['C', 0, 9, 1]] })
+    expect(over(over(b, gone), k).also?.at(-1)).toEqual(['A', 0, 13, 1])
   })
 
   test('a paragraph of a million characters, and thousands of paragraphs changed by both: no more than a moment', () => {
@@ -94,6 +116,9 @@ describe('collab docx: what an op says of the text others took out', () => {
     expect(over(splice('B', 0, 2 ** 40), wild).del).toBe(0)
     // (an op that is none at all, met while an own one is on its way)
     for (const odd of [7, 'x']) expect(over(splice('B', 1, 2), odd as unknown as DocxOp)).toEqual(splice('B', 1, 2))
+    // (one whose blocks or text are none: nothing is said of it, and what the op said before stays)
+    const own = { ...splice('B', 1, 2), also: [['Q', 0, 0, 1]] } as unknown as DocxOp
+    for (const next of ['x', [{ ...line(1, ''), runs: null }]]) expect(over(own, { t: 'blocks', before: [{ p: 1 }], base: ['abcd'], prev: null, next } as unknown as DocxOp)).toMatchObject({ id: 'B', also: [['Q', 0, 0, 1]] })
     for (const also of [7, [[]], [['Q', 'x', 0, 1]], [['Q', 0, 0, NaN]]]) expect(() => over({ ...splice('B', 1, 2), also } as unknown as DocxOp, splice('A', 0, 4))).not.toThrow()
   })
 })
