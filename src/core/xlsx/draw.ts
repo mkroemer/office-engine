@@ -792,12 +792,16 @@ export class SheetDrawer {
     return setup.margins.top + Math.max(0, (pageSize(setup).h - setup.margins.top - setup.margins.bottom - h * s) / 2)
   }
 
-  /** the page of the sheet that prints cell (r, c) among its own cells, and how far down it; undefined: none does */
+  /**
+   * the page of the sheet that prints cell (r, c) among its own cells, and how far down it. A cell the sheet does not
+   * print is at the top of its first page: a link "to a place in this document" names A1 of a sheet, also where the
+   * sheet's cells begin further on. undefined: the sheet has no pages
+   */
   locate(r: number, c: number): { i: number; y: number } | undefined {
     const { setup, scale: s, pages } = this.plan
     this.bodies ??= { index: new MergeIndex(pages.map((p) => p.body)), page: new Map(pages.map((p, i) => [p.body, i])) }
     const body = this.bodies.index.over(r, r).find((b) => c >= b.c0 && c <= b.c1)
-    if (!body) return undefined
+    if (!body) return pages.length ? { i: 0, y: this.topOf(pages[0]) } : undefined
     const i = this.bodies.page.get(body)!
     const p = pages[i]
     const tr = p.titleRows
@@ -1011,8 +1015,12 @@ export class SheetDrawer {
     }
     /** the link of a cell's HYPERLINK formula (the file's own links are over their ranges, below) */
     const formulaLinkAt = async (r: number, c: number, x1: Merge) => {
-      const formula = formulaAt(this.d, key(r, c))
-      if (!formula || !/HYPERLINK\s*\(/i.test(formula)) return
+      const k = key(r, c)
+      // (a shared formula is asked for the word as it is written once, before it is written out for this cell: few have it)
+      const written = this.d.formulas.get(k) ?? (this.d.sharedExpanded ? undefined : this.d.shared.get(this.d.depOf.get(k) ?? -1)?.text)
+      if (!written || !/HYPERLINK\s*\(/i.test(written)) return
+      const formula = formulaAt(this.d, k)
+      if (!formula) return
       const [link] = await linksAt(this.wb, this.sheet, this.d, r, c, stripFunctionPrefixes(formula), undefined)
       if (link?.from === 'formula') linkOver(link, x1.r0, x1.c0, x1.r1, x1.c1)
     }

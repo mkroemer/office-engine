@@ -495,10 +495,10 @@ describe('cell links, black and white, errors (#338)', () => {
       name: 'One',
       rows:
         row(1, ['web']) + row(2, ['mail']) + row(3, ['a file beside it']) + row(4, ['script']) + row(5, ['go']) + row(6, ['merged']) +
-        row(7, [{ f: 'HYPERLINK("https://formula.example/","f")', v: 'f' }]) + row(8, ['to a hidden sheet']),
+        row(7, [{ f: 'HYPERLINK("https://formula.example/","f")', v: 'f' }]) + row(8, ['to a hidden sheet']) + row(9, ['to a cell not printed']),
       tail:
         '<mergeCells count="1"><mergeCell ref="A6:B6"/></mergeCells><hyperlinks><hyperlink ref="A1" r:id="rL1"/><hyperlink ref="A2" r:id="rL2"/><hyperlink ref="A3" r:id="rL3"/><hyperlink ref="A4" r:id="rL4"/>' +
-        '<hyperlink ref="A5" location="Two!A100"/><hyperlink ref="A6" r:id="rL1"/><hyperlink ref="A8" location="Gone!A1"/></hyperlinks>',
+        '<hyperlink ref="A5" location="Two!A100"/><hyperlink ref="A6" r:id="rL1"/><hyperlink ref="A8" location="Gone!A1"/><hyperlink ref="A9" location="Two!Z1"/></hyperlinks>',
       links: ['https://example.com/a?b=1', 'mailto:someone@example.com', 'other.xlsx', 'javascript:alert(1)'],
     }
     const { wb, engine } = await open([one, { name: 'Two', rows: column(100) }, { name: 'Gone', rows: row(1, ['x']), state: 'hidden' }])
@@ -513,6 +513,8 @@ describe('cell links, black and white, errors (#338)', () => {
       { url: '', dest: { page: 3, y: 72 + 9 * 20 }, box: at(4) },
       { url: 'https://example.com/a?b=1', box: at(5, 128) },
       { url: 'https://formula.example/', box: at(6) },
+      // Z1 is in no page of Two (its cells are in column A): the top of Two's first page
+      { url: '', dest: { page: 1, y: 72 }, box: at(8) },
     ])
     // without the target's page among those written, no link to it
     const alone = await workbookPages(wb, [0, 1], opts(), (i) => i === 0)
@@ -520,7 +522,7 @@ describe('cell links, black and white, errors (#338)', () => {
     const some = await workbookPages(wb, [0, 1], opts(), (i) => i === 0 || i === 3)
     expect(links(some.pages[0]).find((l) => l.dest)!.dest!.page).toBe(1)
     const pdf = new TextDecoder('latin1').decode(new Uint8Array(await ((await engine.call('pdf', [{}])) as Blob).arrayBuffer()))
-    expect(pdf.match(/\/Subtype\/Link/g)?.length).toBe(5)
+    expect(pdf.match(/\/Subtype\/Link/g)?.length).toBe(6)
   })
 
   /** the colours a page is painted in, but for the white of the paper */
