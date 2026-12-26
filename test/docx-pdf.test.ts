@@ -533,7 +533,7 @@ describe('list bullets', () => {
   const markers = async (fonts: FontBook) => {
     const { input } = await open(list, parts)
     const pages = await docxPages(input, { fonts, part: async () => null })
-    return texts(pages[0].items).filter((t) => !/^item|^\t/.test(t.text)).map((t) => [t.text.trim(), typeof t.font === 'string' ? 'built-in' : t.font.names.family])
+    return texts(pages[0].items).filter((t) => !/^item|^\t/.test(t.text)).map((t) => [t.text.trim(), typeof t.font === 'string' ? 'built-in' : 'names' in t.font ? t.font.names.family : 'no file'])
   }
   const family = (name: string, chars: string) => ({ family: name, src: buildFont({ family: name, advances: [1000, ...[...chars].map(() => 1000)], chars: [...chars].map((c, i) => [c.codePointAt(0)!, i + 1] as [number, number]) }) })
 
