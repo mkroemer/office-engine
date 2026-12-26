@@ -4,6 +4,7 @@ import type { Block, Inline, Paragraph } from '../src/core/docx/types'
 import { CollabHub } from '../src/collab/hub'
 import { registerHost } from '../src/collab/hosts'
 import { compact, startCollab, type Collab } from '../src/collab'
+import { diffRuns } from '../src/collab/docx'
 import { MemoryTransport } from '../src/collab/transport'
 import { DocxEditor, type DocState } from '../src/react/docx/DocxEditor'
 import { opBackspace, opDelete, opEnter, opInsert } from '../src/react/edit/input'
@@ -193,6 +194,12 @@ const RUNS = ((): [Mix, number[]][] => {
   if (count) return [[(only ?? 'plain') as Mix, Array.from({ length: count }, (_, i) => from + i)]]
   return only ? SUITE.filter(([mix]) => mix === only) : SUITE
 })()
+
+test('an emoji replaced by one with the same first UTF-16 unit is sent whole', () => {
+  const run = (text: string): Inline[] => [{ t: 'text', text, s: {} }]
+  expect(diffRuns(run('a😀b'), run('a😂b'))).toEqual({ at: 1, del: 2, ins: run('😂') })
+  expect(diffRuns(run('a😀b'), run('a\u{1fa00}b'))).toEqual({ at: 1, del: 2, ins: run('\u{1fa00}') })
+})
 
 describe('collab docx', () => {
   for (const [mix, start] of RUNS.flatMap(([m, seeds]) => seeds.map((s) => [m, s] as const))) {
