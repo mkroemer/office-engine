@@ -280,9 +280,9 @@ describe('with a collaborator', () => {
       a.ed[k]()
       await idle(all)
     }
-    expect(order(a)[1]).toBe('TYOU')
+    expect(order(a)[1]).toBe('TYOUwo')
     await same(a, b)
-    // (the other half is gone with the undo of the paste, and back with its redo)
+    // (the redo splits it again)
     a.ed.redo()
     expect(order(a)).toEqual(['One', 'TYOU', '[t]', 'wo', 'End', '[c]', 'Last'])
     await same(a, b)

@@ -53,8 +53,6 @@ export interface Adapter<Op> {
   readonly amends?: boolean
   /** ops of another client as they were sent, now merged here: also those of which nothing was left to do */
   arrived?(sent: Op[]): void
-  /** what is sent in place of a local op that is not sequenced yet when nothing of it is left to do; null: nothing */
-  nothing?(op: Op): Op | null
   /**
    * Async work before ops get applied (fetching resources, waiting for IME composition to end…),
    * so that `revert` / `apply` during a rebase can run without yielding to user input.
@@ -180,6 +178,8 @@ export class CollabSession<Op = unknown> {
   site = 0
   /** last applied sequence number */
   rev = 0
+  /** the batch after it while it is applied, and how many of its ops are: an op may take its time, and local edits go on */
+  private begun?: { seq: number; ops: Op[]; n: number }
   status: CollabStatus = 'connecting'
   error?: string
   readonly peers = new Map<number, PeerInfo>()
@@ -369,6 +369,21 @@ export class CollabSession<Op = unknown> {
   /** the last `limit` batches as applied here (the context of a snapshot taken at `rev`) */
   context(limit = this.opts.logWindow ?? 5000): Entry<Op>[] {
     return limit > 0 ? this.log.slice(-limit) : []
+  }
+
+  /** what the document holds of the room: `rev`, and with a fraction what of the next batch is applied already */
+  get seen(): number {
+    return this.rev + (this.begun?.n ? this.begun.n / this.begun.ops.length : 0)
+  }
+
+  /** the ops of the log and of a batch half applied, each with what `seen` was once it was */
+  applied(): { op: Op; seq: number }[] {
+    return [...this.log, ...(this.begun ? [this.begun] : [])].flatMap((e) => e.ops.map((op, i) => ({ op, seq: e.seq - 1 + (i + 1) / e.ops.length }))).filter((x) => x.seq <= this.seen)
+  }
+
+  /** the local ops not sequenced yet, as they are by now */
+  waiting(): Op[] {
+    return [...(this.inflight?.items ?? []), ...this.buffer].flatMap((it) => (it.op ? [it.op] : []))
   }
 
   /** resolves once everything queued so far was processed */
@@ -574,11 +589,13 @@ export class CollabSession<Op = unknown> {
     else {
       const ops = this.canonical(b)
       if (ops === null) return
+      this.begun = { seq: b.seq, ops, n: 0 }
       await this.remote(ops)
       this.adapter.arrived?.(Array.isArray(b.ops) ? (b.ops as Op[]) : [])
       this.log.push({ seq: b.seq, site: b.site, ops, id: b.id })
     }
     this.rev = b.seq
+    this.begun = undefined
     const max = this.opts.logWindow ?? 5000
     if (this.log.length > max) this.log.splice(0, this.log.length - max)
     await this.flush()
@@ -700,10 +717,7 @@ export class CollabSession<Op = unknown> {
   private async remote(ops: Op[]) {
     await this.prepare(ops)
     const pending = [...(this.inflight?.items ?? []), ...this.buffer]
-    if (!pending.length) {
-      for (const op of ops) await this.applyRemote(op)
-      return
-    }
+    if (!pending.length) return this.applyAll(ops)
     const next = this.over(
       pending.map((it) => it.op),
       ops,
@@ -713,14 +727,21 @@ export class CollabSession<Op = unknown> {
     const made = pending.map((it) => it.op)
     const rebase = next.some((o, i) => o !== pending[i].op) || (applied.length > 0 && (this.adapter.conflicts?.(applied, ops) ?? true))
     if (rebase) await this.revertAll(pending)
-    for (const op of ops) await this.applyRemote(op)
-    pending.forEach((it, i) => (it.op = next[i] ?? (it.op && (this.adapter.nothing?.(it.op) ?? null))))
+    await this.applyAll(ops)
+    pending.forEach((it, i) => (it.op = next[i]))
     if (!rebase) return
     // (once more, past what they turned out to do)
     if (this.adapter.amends) this.over(made, ops, true).forEach((op, i) => (pending[i].op = op))
     for (const it of pending) {
       if (!it.op || (this.adapter.pessimistic?.(it.op) && !it.applied && it.done)) continue
       await this.replay(it, 'replay')
+    }
+  }
+
+  private async applyAll(ops: Op[]) {
+    for (const [i, op] of ops.entries()) {
+      await this.applyRemote(op)
+      if (this.begun) this.begun.n = i + 1
     }
   }
 

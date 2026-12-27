@@ -1332,6 +1332,12 @@ export function DocxView({ client, onStatus, initialZoom = 'fit' }: DocxViewProp
       editor.onHistory = undefined
     }
   }, [ctl, editor, isEditing])
+  useEffect(() => {
+    editor.onLeftOut = (old) => setToast(old ? str.docx.stepsTooOld : str.docx.stepLeftOut)
+    return () => {
+      editor.onLeftOut = undefined
+    }
+  }, [editor, str])
   const publishedSelection = useRef<Sel | null>(null)
   const publishFormat = useViewCommands(ctl, {
     setZoom,
