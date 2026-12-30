@@ -39,6 +39,7 @@ const isEdit = (op: DocxOp): op is Edit => op.t === 'text' || op.t === 'paras' |
 
 const isCount = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0
 type Told = Traced & { author?: string }
+const MAX_SAW_AT = 1000
 const read = new WeakMap<DocxOp, Told>()
 /** what an op says of the above, as far as it can be: it comes from anyone */
 export function tracedBy(op: DocxOp): Told {
@@ -49,7 +50,7 @@ export function tracedBy(op: DocxOp): Told {
   const ok = (x: unknown): boolean => Array.isArray(x) && x.length === 3 && typeof x[0] === 'string' && isCount(x[1] + 1) && isCount(x[2])
   told = {
     ...(typeof id === 'string' ? { id, author: id.split(':')[0] } : {}),
-    ...(saw && Number.isFinite(saw.rev) && saw.rev >= 0 && Array.isArray(saw.at) && saw.at.every(ok) ? { saw } : {}),
+    ...(saw && Number.isFinite(saw.rev) && saw.rev >= 0 && Array.isArray(saw.at) && saw.at.length <= MAX_SAW_AT && saw.at.every(ok) ? { saw } : {}),
     ...(turn && Array.isArray(turn.of) && turn.of.every((x) => typeof x === 'string') ? { turn: { of: turn.of, on: turn.on === true, ...(turn.again === true ? { again: true } : {}) } } : {}),
   }
   read.set(op, told)
@@ -154,9 +155,10 @@ export function sawAt(op: DocxOp, { before, next }: Change, rev: number): Traced
       const last = at[at.length - 1]
       if (k > g && last[0] === a[start]) last[2]++
       else at.push([a[start], k - start - 1, 1])
+      if (at.length > MAX_SAW_AT) return undefined
     }
   }
-  return { rev, at }
+  return at.length <= MAX_SAW_AT ? { rev, at } : undefined
 }
 
 /** an op of the log, with the revision there was once it was applied (see `saw`); one not sequenced yet: after all others */
@@ -270,7 +272,7 @@ class Replay {
   /** the ops gone past */
   private past: Logged[] = []
   private firstUnseen = unseenIn(this.past)
-  private named = new Map<string, Logged>()
+  readonly named = new Map<string, Logged>()
   /** those of them that are an undo or redo */
   private turns: Logged[] = []
 
@@ -468,6 +470,19 @@ export function turned(all: Logged[], ids: string[], on: boolean | undefined, ma
   let change = changes(true)
   // (not where the merge had made two of a paragraph and took one away)
   if (known.some((s) => s.some((e, i) => isParaStart(e) && change.has(e) && e.lost && s.some((x, k) => k !== i && x.u === e.u && x.dead === change.has(x))))) change = changes(false)
+  // A table pasted just before a paragraph kept its boundary across a concurrent join.
+  // Redo the paste with that boundary when the join has since been redone without the table.
+  if (on) for (const s of known) for (const [i, e] of s.entries()) {
+    if (!change.has(e) || !e.dead || e.b?.t !== 'tbl' || !e.by) continue
+    const next = s[i + 1]
+    const paste = replay.named.get(e.by)
+    if (!paste || !next?.dead || !isParaStart(next)) continue
+    const crossed = next.cut.some((id) => {
+      const join = replay.named.get(id)
+      return join && (tracedBy(join.op).saw?.rev ?? Infinity) < paste.seq && join.seq > paste.seq
+    })
+    if (crossed) change.add(next)
+  }
   const [strip, ...others] = known.filter((s) => s.some((e) => change.has(e)))
   if (known.some((s) => replay.unsure.has(s)) || others.length) return null
   return strip ? planOf(strip, change, find) : { old: [], next: [], cuts: [], pids: known.flat().flatMap((e) => (e.b?.t === 'p' && isParaStart(e) ? [e.b.pid!] : [])) }
@@ -500,12 +515,21 @@ function concerned(all: Logged[], ids: string[], made: (op: DocxOp) => Change[] 
     // (nor did an undo of what others had taken out)
     ...(op.t === 'none' && Array.isArray(op.pids) ? op.pids.map((pid) => `¶${pid}`) : []),
   ])
+  // Connect each group through its first name, then visit each reachable name once, in either log order.
+  const links = new Map<string, string[]>()
   const near = new Set<string>()
-  all.forEach(({ op }, i) => step.has(tracedBy(op).id!) && named[i].forEach((x) => near.add(x)))
-  for (let n = -1; n < near.size; ) {
-    n = near.size
-    for (const of of named) if (of.some((x) => near.has(x))) for (const x of of) near.add(x)
-  }
+  named.forEach(([first, ...rest], i) => {
+    if (first === undefined) return
+    if (step.has(tracedBy(all[i].op).id!)) near.add(first)
+    for (const x of rest) {
+      if (x === first) continue
+      if (!links.has(first)) links.set(first, [])
+      if (!links.has(x)) links.set(x, [])
+      links.get(first)!.push(x)
+      links.get(x)!.push(first)
+    }
+  })
+  for (const x of near) for (const y of links.get(x) ?? []) near.add(y)
   const its = new Set<string>()
   const log = all.filter(({ op }, i) => {
     const { id, turn } = tracedBy(op)
@@ -513,6 +537,7 @@ function concerned(all: Logged[], ids: string[], made: (op: DocxOp) => Change[] 
     if (is && id !== undefined) its.add(id)
     return is
   })
+  const logged = new Set(all.map(({ op }) => tracedBy(op).id))
   const index = new Map(log.map(({ op }, i) => [tracedBy(op).id!, i]))
   if (!ids.every((id) => index.has(id))) return null
   // (from the first op that one since was made without, or takes back: before that, nobody knows where in it something is)
@@ -522,7 +547,7 @@ function concerned(all: Logged[], ids: string[], made: (op: DocxOp) => Change[] 
     const at = firstUnseen(i, log[i].op)
     const { saw } = tracedBy(log[i].op)
     // (made without one the log has no more, of another place maybe: known of those this copy merged)
-    if (saw && Math.floor(saw.rev) + 1 < Math.ceil(all[0].seq) && (!made(log[i].op) || (crossed.has(saw) && !all.some((x) => tracedBy(x.op).id === crossed.get(saw))))) return null
+    if (saw && Math.floor(saw.rev) + 1 < Math.ceil(all[0].seq) && (!made(log[i].op) || (crossed.has(saw) && !logged.has(crossed.get(saw))))) return null
     for (const k of [...(at < 0 ? [] : [at]), ...(tracedBy(log[i].op).turn?.of ?? []).map((id) => index.get(id) ?? -1)]) {
       if (k < 0 || (isEdit(log[k].op) && !made(log[k].op))) return null
       first = Math.min(first, k)

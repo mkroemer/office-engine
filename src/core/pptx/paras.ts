@@ -2,8 +2,8 @@
  * The paragraphs of a slide's text: what their items are, and what an edit writes. The editor gives the whole text back,
  * built again from what it models: a paragraph that says what one in the file says is left as the file has it.
  */
-import { attrText, clone, isNode, kidOf, local, serialize, textContent, type RChild, type RNode } from '../raw'
-import { runsAlone, type XEl } from '../xml'
+import { attrText, clone, isNode, kidOf, local, serialize, textContent, type RChild, type RNode, takenBranch } from '../raw'
+import { runsAlone, type XEl, SLIDE_UNDERSTOOD } from '../xml'
 
 /**
  * The items of a paragraph, in order: runs, line breaks, fields, and equations (`a14:m`, or an `mc:AlternateContent`
@@ -23,9 +23,9 @@ function items<T>(kids: T[], name: (c: T) => string, choice: (alt: T) => T[]): T
 const elements = (n: RNode | undefined) => n?.c.filter(isNode) ?? []
 
 /** the items of a paragraph of the file */
-export const rawItems = (p: RNode): RNode[] => items(elements(p), (c) => local(c.q), (c) => elements(kidOf(c, 'Choice')))
+export const rawItems = (p: RNode): RNode[] => items(elements(p), (c) => local(c.q), (c) => elements(takenBranch(c, SLIDE_UNDERSTOOD)))
 
-/** the items of a paragraph as read (the tree has already taken the Choice of an `mc:AlternateContent`) */
+/** the items of a paragraph as read (the tree has already taken a branch of an `mc:AlternateContent`) */
 export const readItems = (p: XEl): XEl[] => items(p.c, (c) => c.n, (c) => c.c)
 
 /** an element as what it says: attributes in one order, no white space between elements */

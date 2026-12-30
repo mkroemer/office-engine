@@ -849,3 +849,24 @@ describe('visio: limits', () => {
     expect(under(slides[0], 'still here').path).not.toMatch(/NaN|Infinity/)
   })
 })
+
+describe('visio: names and capitals (#445)', () => {
+  test('a page’s name is its slide’s, but not one that only counts', async () => {
+    const b = new VisioBuilder()
+    b.page('Network diagram', shape({ id: 1, box: [1, 1, 1, 1], text: 'a' }))
+    b.page('Page-2', shape({ id: 1, box: [1, 1, 1, 1], text: 'b' }))
+    b.page('Org & chart', shape({ id: 1, box: [1, 1, 1, 1], text: 'c' }))
+    const { info, engine } = await open(await b.zip())
+    expect(info.pptx!.slides.map((s) => s.name)).toEqual(['Network diagram', undefined, 'Org & chart'])
+    // and in the saved file
+    const again = await open(new Uint8Array(await ((await engine.call('save', [])) as Blob).arrayBuffer()), 'saved.pptx')
+    expect(again.info.pptx!.slides.map((s) => s.name)).toEqual(['Network diagram', undefined, 'Org & chart'])
+  })
+
+  test('initial caps (Case 2) are capitals, across the runs of a word', async () => {
+    const text = "<cp IX='0'/>order HAND<cp IX='1'/>ling isn't (done) twice-told\n<cp IX='0'/>éclair <cp IX='2'/>as typed"
+    const sections = rows('Character', [{ Case: 2 }, { Case: 2, Style: 1 }, { Case: 0 }])
+    const { slides } = await open(await onePage(shape({ id: 1, box: [2, 2, 4, 2], text, sections })))
+    expect(texts(slides[0])).toEqual(["Order HANDling Isn't (Done) Twice-Told\nÉclair as typed"])
+  })
+})

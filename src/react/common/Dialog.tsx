@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react'
-import { useStrings } from '../strings'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { langOf, useStrings } from '../strings'
 import { DefaultDialog, DefaultToast, focusElsewhere, useHostUI, type DialogAction } from '../ui'
 
 export interface PromptSpec {
@@ -63,12 +63,27 @@ export function PromptDialog({ spec, onClose }: { spec: PromptSpec; onClose: () 
     <Dialog title={spec.title} onClose={cancel} onSubmit={done} actions={actions} {...(spec.unasked && Dialog === DefaultDialog ? { unasked: true } : {})}>
       {spec.label && <label className="de-dialog-label">{spec.label}</label>}
       {spec.area ? (
-        <textarea ref={ref} rows={3} value={v} placeholder={spec.placeholder} onChange={(e) => setV(e.target.value)} />
+        <textarea ref={ref} rows={3} lang="" value={v} placeholder={spec.placeholder} onChange={(e) => setV(e.target.value)} />
       ) : (
         <input ref={ref} value={v} placeholder={spec.placeholder} onChange={(e) => setV(e.target.value)} {...(spec.secret ? { type: 'password', autoComplete: 'off' } : {})} />
       )}
       {spec.note && <div className="de-dialog-note">{spec.note}</div>}
     </Dialog>
+  )
+}
+
+/** "Enter password", where a password dialog was closed without one: it takes the keyboard, unless the reader is typing in the host page */
+export function PasswordButton({ onClick }: { onClick: () => void }) {
+  const t = useStrings()
+  const ref = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    const el = ref.current
+    if (el && !focusElsewhere(el)) el.focus({ preventScroll: true })
+  }, [])
+  return (
+    <button ref={ref} type="button" className="de-btn" lang={langOf(t)} onClick={onClick}>
+      {t.password.enter}
+    </button>
   )
 }
 

@@ -17,8 +17,14 @@ export interface MailAttachment {
   name: string
   /** MIME type ('' when unknown) */
   type: string
-  /** the file's bytes; undefined for an attached Outlook item (its message is `message`) */
+  /** the file's bytes; undefined for an attached Outlook item (its message is `message`, its file is `file`) */
   data?: Uint8Array
+  /** an attached Outlook item as a file of its own (.msg): its size, and the bytes, made when it is saved */
+  file?: { size: number; write: () => Uint8Array }
+  /** a calendar that is a form of the message's text: an invitation, whatever it says itself */
+  invitation?: boolean
+  /** the charset of a text attachment, when its part says one */
+  charset?: string
   /** Content-ID, without the angle brackets: a picture the HTML body shows as `cid:…` */
   cid?: string
   /** Content-Location: a picture the HTML body names by its URL */
@@ -27,6 +33,27 @@ export interface MailAttachment {
   message?: MailMessage
   /** Outlook: hidden from the attachment list (pictures of the body, signatures) */
   hidden?: boolean
+}
+
+/** a time of a calendar: an instant (`utc`), a whole day (`day`), else what a clock shows in `zone` (none named: anywhere) */
+export interface EventTime {
+  /** milliseconds since 1970; but for an instant, those of the date and clock time read as if they were UTC */
+  ms: number
+  utc?: boolean
+  day?: boolean
+  zone?: string
+}
+
+/** a meeting or appointment of a message */
+export interface MailEvent {
+  summary?: string
+  location?: string
+  organizer?: MailAddress
+  start?: EventTime
+  /** not part of the event: of a whole-day one, the day after its last */
+  end?: EventTime
+  canceled?: boolean
+  repeats?: boolean
 }
 
 export interface MailMessage {
@@ -44,6 +71,8 @@ export interface MailMessage {
   importance?: 'high' | 'low'
   /** Outlook's message class when it is not a plain message: "IPM.Schedule.Meeting.Request", "IPM.Contact"… */
   itemClass?: string
+  /** an Outlook meeting or appointment item's own time and place (else they are read from the calendar files attached) */
+  event?: MailEvent
   /** S/MIME or PGP encrypted: the body cannot be read */
   encrypted?: boolean
 }
@@ -56,6 +85,15 @@ export interface MailTexts {
   cc: string
   bcc: string
   attachments: string
+  /** the rows of a meeting: its title, time, place and who invites */
+  event: string
+  when: string
+  where: string
+  organizer: string
+  /** said after the title of a meeting that recurs (the time shown is its first) */
+  repeats: string
+  /** the row that says how many events of a calendar are not shown */
+  moreEvents: string
   /** the heading of a message attached to the one shown */
   attached: string
   noSubject: string
@@ -75,6 +113,12 @@ export const MAIL_TEXTS: MailTexts = {
   cc: 'Cc',
   bcc: 'Bcc',
   attachments: 'Attachments',
+  event: 'Event',
+  when: 'When',
+  where: 'Where',
+  organizer: 'Organizer',
+  repeats: 'Repeats',
+  moreEvents: 'Further events',
   attached: 'Attached message',
   noSubject: '(no subject)',
   highImportance: 'High importance',
@@ -98,5 +142,11 @@ export const MAIL_TEXTS: MailTexts = {
 /** what the viewer is told of an opened message: its attachments, which `mail.attachment` gives */
 export interface MailInfo {
   subject: string
-  attachments: { name: string; type: string; size: number }[]
+  attachments: {
+    name: string
+    type: string
+    size: number
+    /** of an attached message: which one (a number of its own), and the subjects of the messages down to it */
+    in?: { message: number; path: string[] }
+  }[]
 }

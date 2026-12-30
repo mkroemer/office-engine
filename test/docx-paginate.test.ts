@@ -1,7 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import type { Block, PageSetup, ParaStyle } from '../src/core/docx/types'
 import { DEFAULT_PAGE } from '../src/core/docx/types'
-import { columnsOf, pageAt, pagesOf, paginate, pieceOf, type Lines, type PageSlice } from '../src/react/docx/paginate'
+import { unitsBody } from '../src/core/docx/notes-room'
+import { columnsOf, pageAt, pagesOf, paginate, pieceOf, type Lines, type PageSlice, type ViewSection } from '../src/react/docx/paginate'
 
 const page: PageSetup = { ...DEFAULT_PAGE }
 
@@ -226,4 +227,118 @@ describe('keep rules', () => {
     const all = run(Array.from({ length: 40 }, () => ({ p: [10], ps: heading })))
     expect(all.map((p) => p.end - p.start)).toEqual([10, 10, 10, 10])
   })
+})
+
+describe('footnotes at the foot of their pages (#158)', () => {
+  /** paragraphs of lines of 10 px; `marks`: the lines that call a note of so many lines */
+  const cut = (p: number[][], marks: Record<number, [string, number, number]>, ends?: number) => {
+    const d = doc(p.map((x) => ({ p: x })))
+    const notes = new Map<string, number>()
+    for (const [bi, [key, line, size]] of Object.entries(marks)) {
+      const b = d.blocks[Number(bi)]
+      d.lines.set(b, { ...d.lines.get(b)!, notes: [{ key, unit: line, line }] })
+      notes.set(key, size)
+    }
+    const body = (key: string) => (notes.has(key) ? unitsBody(Array.from({ length: notes.get(key)! + 1 }, (_, i) => i * 10)) : undefined)
+    return paginate(d.blocks, d.heights, d.blocks.length, 100, 1, 'nextPage', d.lines, undefined, undefined, undefined, undefined, { sep: 10, body, ends })
+  }
+  const notesOf = (pages: PageSlice[]) => pages.map((p) => (p.notes ?? []).map((n) => `${n.key} ${n.from}-${n.to}`))
+  const ten = Array<number>(12).fill(10)
+
+  test('a line goes to the next page where there is no room for its note below it', () => {
+    const pages = cut([ten], { 0: ['a', 6, 3] })
+    expect(pieces(pages)).toEqual([['0:0-6'], ['0:6-end']])
+    expect(notesOf(pages)).toEqual([[], ['a 0-3']])
+  })
+
+  test('a note that stands on the page takes its room from the text', () => {
+    const pages = cut([ten], { 0: ['a', 1, 3] })
+    expect(pieces(pages)).toEqual([['0:0-6'], ['0:6-end']])
+    expect(notesOf(pages)).toEqual([['a 0-3'], []])
+  })
+
+  test('a note longer than a page goes on over the next ones', () => {
+    const pages = cut([ten], { 0: ['a', 2, 20] })
+    expect(pieces(pages)[0]).toEqual(['0:0-3'])
+    expect(notesOf(pages).flat()).toEqual(['a 0-6', 'a 6-15', 'a 15-20'])
+  })
+
+  test('a note that is not measured yet takes no room', () => {
+    const d = doc([{ p: ten }])
+    d.lines.set(d.blocks[0], { ...d.lines.get(d.blocks[0])!, notes: [{ key: 'a', unit: 1, line: 1 }] })
+    const pages = paginate(d.blocks, d.heights, 1, 100, 1, 'nextPage', d.lines, undefined, undefined, undefined, undefined, { sep: 10, body: () => undefined })
+    expect(pieces(pages)).toEqual([['0:0-10'], ['0:10-end']])
+  })
+
+  /** one paragraph of lines of the given heights, with marks [key, line, lines of its note] */
+  const many = (p: number[], marks: [string, number, number][], cols = 1) => {
+    const d = doc([{ p }])
+    d.lines.set(d.blocks[0], { ...d.lines.get(d.blocks[0])!, notes: marks.map(([key, line]) => ({ key, unit: line, line })) })
+    const body = (key: string) => unitsBody(Array.from({ length: marks.find((m) => m[0] === key)![2] + 1 }, (_, i) => i * 10))
+    return paginate(d.blocks, d.heights, 1, 100, cols, 'nextPage', d.lines, undefined, undefined, undefined, undefined, { sep: 10, body })
+  }
+
+  test('a high line whose notes do not fit whole: no later line goes on whose note would not start', () => {
+    const pages = many([40, 10, 40, 10], [['a', 0, 2], ['b', 0, 4], ['c', 1, 4]])
+    expect(pieces(pages)[0]).toEqual(['0:0-1'])
+    expect(notesOf(pages)[0].map((x) => x.split(' ')[0])).toEqual(['a', 'b'])
+  })
+
+  /** of each page, its notes as `column: key from-to`, and the height its columns reach with them */
+  const inColumns = (pages: PageSlice[]) => pages.map((p) => [(p.notes ?? []).map((n) => `${n.col ?? 0}: ${n.key} ${n.from}-${n.to}`), p.used + (p.notesH ?? 0)])
+
+  test('each column has a foot of its own: a note takes room under the column of its mark only', () => {
+    const lines = Array<number>(20).fill(10)
+    const first = many(lines, [['a', 2, 3]], 2)
+    expect(columnsOf(first[0]).map((c) => [c.from, c.to])).toEqual([[0, 6], [6, 16]])
+    expect(inColumns(first)[0]).toEqual([['0: a 0-3'], 100])
+    const second = many(lines, [['a', 12, 3]], 2)
+    expect(columnsOf(second[0]).map((c) => [c.from, c.to])).toEqual([[0, 10], [10, 16]])
+    expect(inColumns(second)[0]).toEqual([['1: a 0-3'], 100])
+  })
+
+  test('a note longer than a column goes on under the next one, then on the next page', () => {
+    const pages = many(Array<number>(30).fill(10), [['a', 2, 20]], 2)
+    expect(inColumns(pages).map((x) => x[0])).toEqual([['0: a 0-6', '1: a 6-15'], ['0: a 15-20'], []])
+    for (const [, reach] of inColumns(pages)) expect(reach).toBeLessThanOrEqual(100)
+  })
+
+  test('a note that goes on behind the last of the text takes the next column before a new page', () => {
+    const pages = many([10, 10, 10], [['a', 2, 12]], 2)
+    expect(inColumns(pages).map((x) => x[0])).toEqual([['0: a 0-6', '1: a 6-12']])
+  })
+
+  test('the separator of the endnotes is counted on the page their first block goes to', () => {
+    const d = doc([{ p: Array<number>(9).fill(10) }, { h: 100 }])
+    const pages = paginate(d.blocks, d.heights, 2, 100, 1, 'nextPage', d.lines, undefined, undefined, undefined, undefined, { sep: 10, body: () => undefined, ends: 1 })
+    expect(pages.map((p) => p.used)).toEqual([90, 110])
+  })
+})
+
+describe('a note called twice (#158)', () => {
+  test('stands once, at its first mark', () => {
+    const d = doc([{ p: [10, 10] }, { p: [10] }])
+    d.lines.set(d.blocks[0], { ...d.lines.get(d.blocks[0])!, notes: [{ key: 'a', unit: 0, line: 0 }, { key: 'a', unit: 1, line: 1 }] })
+    d.lines.set(d.blocks[1], { ...d.lines.get(d.blocks[1])!, notes: [{ key: 'a', unit: 0, line: 0 }] })
+    const pages = paginate(d.blocks, d.heights, 2, 100, 1, 'nextPage', d.lines, undefined, undefined, undefined, undefined, { sep: 10, body: () => unitsBody([0, 10]) })
+    expect(pages.map((p) => [p.notes?.map((n) => n.key), p.notesH])).toEqual([[['a'], 20]])
+  })
+})
+
+describe('a measure that says nothing of the lines makes no pages without end (#158)', () => {
+  // (columns that are not equal: the rest of a paragraph is measured apart, and could be read wrong)
+  const secs = [{ box: DEFAULT_PAGE, width: 300, widths: [300, 100], avail: 100, cols: 2, breaks: true, end: 1, page: DEFAULT_PAGE, kind: 'nextPage' }] as unknown as ViewSection[]
+  for (const [name, rest] of [
+    ['no height', { h: 0, l: { ys: [0, 0], at: [0] } }],
+    ['no number', { h: NaN, l: { ys: [0, NaN], at: [0] } }],
+    ['less than nothing', { h: -500, l: { ys: [0, -500], at: [0] } }],
+    ['no lines', { h: 1e9 }],
+  ] as const)
+    test(name, () => {
+      const d = doc([{ p: Array<number>(40).fill(10) }])
+      d.lines.set(d.blocks[0], { ...d.lines.get(d.blocks[0])!, at: Array.from({ length: 40 }, (_, i) => i * 5), notes: [{ key: 'a', unit: 2, line: 2 }] })
+      const uneven = { whole: () => undefined, rest: () => rest as never, want: () => {} }
+      const pages = paginate(d.blocks, d.heights, 1, 100, 2, 'nextPage', d.lines, secs, undefined, uneven, undefined, { sep: 10, body: () => unitsBody(Array.from({ length: 31 }, (_, i) => i * 10)) })
+      expect(pages.length).toBeLessThan(50)
+    })
 })

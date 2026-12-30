@@ -52,8 +52,12 @@ export interface XfInfo {
   wrap: boolean
   /** the cell is locked (the default): what a protected sheet refuses to change */
   locked: boolean
+  /** what the cell holds is not shown but as its value in the grid, once the sheet is protected */
+  hidden?: boolean
   /** its text was typed after an apostrophe (`quotePrefix`) */
   quote?: boolean
+  /** its format is the built-in 14 (the short date) or 22 (with the time): that of whoever reads the file */
+  local?: 14 | 22
 }
 
 export interface SheetStyles {
@@ -164,25 +168,34 @@ export function parseSheetStyles(root: XEl | undefined, theme: Theme): SheetStyl
     let wrap = false
     if (al) {
       const h = al.a.horizontal
+      const rot = num(al.a.textRotation)
       if (h && h !== 'general') {
         hAlign = h
         css.textAlign = h === 'center' || h === 'centerContinuous' ? 'center' : h === 'right' ? 'right' : h === 'justify' || h === 'distributed' ? 'justify' : 'left'
-        // centred over the empty cells after it too (`textrun.ts`): no CSS of its own, the views take it out
+        // centred over the empty cells after it too, or repeated over them (`textrun.ts`), and lines spread to both edges:
+        // no CSS of their own, the views take them out
         if (h === 'centerContinuous') css.centerAcross = 1
+        if (h === 'fill') css.fillText = 1
+        if (h === 'distributed' && !rot) css.distributed = 1
       }
       const v = al.a.vertical
-      css.alignItems = v === 'top' ? 'flex-start' : v === 'center' ? 'center' : 'flex-end'
+      css.alignItems = v === 'top' || v === 'justify' ? 'flex-start' : v === 'center' || v === 'distributed' ? 'center' : 'flex-end'
+      if ((v === 'justify' || v === 'distributed') && !rot) css.valignSpread = 1
       wrap = al.a.wrapText === '1' || al.a.wrapText === 'true'
-      if (wrap) css.whiteSpace = 'pre-wrap'
+      // (Excel wraps a distributed text whether or not the cell says so)
+      if (wrap || css.distributed) css.whiteSpace = 'pre-wrap'
       // shrink to fit applies to text that does not wrap: the grid scales it down to the cell
       else if (al.a.shrinkToFit === '1' || al.a.shrinkToFit === 'true') css.shrinkToFit = 1
       const ind = num(al.a.indent)
       if (ind) css[hAlign === 'right' ? 'paddingRight' : 'paddingLeft'] = `${ind * 9 + 2}px`
-      const rot = num(al.a.textRotation)
+      // (a distributed text keeps its indent from both sides)
+      if (ind && hAlign === 'distributed') css.paddingRight = css.paddingLeft
       if (rot) css.textRotate = rot === 255 ? 255 : rot > 90 ? 90 - rot : rot
+      // (0, or none: by the text, see `readsRtl`)
+      if (al.a.readingOrder === '1' || al.a.readingOrder === '2') css.direction = al.a.readingOrder === '2' ? 'rtl' : 'ltr'
     }
-    const lock = kid(xf, 'protection')?.a.locked
-    return { numFmt: numFmts.get(id) ?? BUILTIN_FORMATS[id] ?? 'General', fontPt: font?.sz ?? f0.sz ?? 11, css, ...(font?.ink ? { ink: font.ink } : {}), hAlign, wrap, locked: lock !== '0' && lock !== 'false', ...(xf.a.quotePrefix === '1' || xf.a.quotePrefix === 'true' ? { quote: true } : {}) }
+    const { locked: lock, hidden } = kid(xf, 'protection')?.a ?? {}
+    return { numFmt: numFmts.get(id) ?? BUILTIN_FORMATS[id] ?? 'General', fontPt: font?.sz ?? f0.sz ?? 11, css, ...(font?.ink ? { ink: font.ink } : {}), hAlign, wrap, locked: lock !== '0' && lock !== 'false', ...(hidden === '1' || hidden === 'true' ? { hidden: true } : {}), ...(xf.a.quotePrefix === '1' || xf.a.quotePrefix === 'true' ? { quote: true } : {}), ...((id === 14 || id === 22) && !numFmts.has(id) ? { local: id } : {}) }
   })
   if (!xfs.length) xfs.push({ numFmt: 'General', fontPt: f0.sz ?? 11, css: {}, wrap: false, locked: true })
   return { xfs, baseFont }

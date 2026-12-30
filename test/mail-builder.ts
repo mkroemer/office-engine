@@ -167,7 +167,12 @@ export interface MsgSpec {
   attachments?: MsgAttachment[]
   /** extra properties of the message */
   extra?: Record<number, Value>
+  /** the named properties of a meeting (MS-OXOCAL), written with the map that names them */
+  appointment?: { start?: Date; end?: Date; location?: string; recurring?: boolean; allDay?: boolean }
 }
+
+/** the numbers of the appointment properties the map lists, in the order of the ids it gives them (from 0x8000) */
+const APPOINTMENT = [0x8208, 0x820d, 0x820e, 0x8223, 0x8215]
 
 /** the streams of an item in `dir`; `top`: the file's own item (a 32-byte property header, a name-to-id map) */
 function msgStreams(spec: MsgSpec, dir: string, top: boolean): Record<string, Uint8Array> {
@@ -183,6 +188,11 @@ function msgStreams(spec: MsgSpec, dir: string, top: boolean): Record<string, Ui
     ...(spec.html !== undefined ? { 0x1013: typeof spec.html === 'string' ? { bin: utf8(spec.html) } : { bin: spec.html } } : {}),
     ...(spec.rtf ? { 0x1009: { bin: spec.rtf } } : {}),
     ...(typeof spec.html === 'string' ? { 0x3fde: { long: 65001 } } : {}),
+    ...(spec.appointment?.location !== undefined ? { 0x8000: { str: spec.appointment.location } } : {}),
+    ...(spec.appointment?.start ? { 0x8001: { time: spec.appointment.start } } : {}),
+    ...(spec.appointment?.end ? { 0x8002: { time: spec.appointment.end } } : {}),
+    ...(spec.appointment?.recurring ? { 0x8003: { bool: true } } : {}),
+    ...(spec.appointment?.allDay ? { 0x8004: { bool: true } } : {}),
     ...spec.extra,
   }
   const recips = spec.recipients ?? []
@@ -193,7 +203,18 @@ function msgStreams(spec: MsgSpec, dir: string, top: boolean): Record<string, Ui
     dv.setUint32(16, recips.length, true)
     dv.setUint32(20, atts.length, true)
   })
-  if (top) out['__nameid_version1.0/__substg1.0_00020102'] = new Uint8Array(0)
+  if (top) {
+    // one property set, PSETID_Appointment; an entry: the number, (set 3 << 1 | numbered), the property's index
+    out['__nameid_version1.0/__substg1.0_00020102'] = Uint8Array.of(0x02, 0x20, 0x06, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46)
+    const entries = new Uint8Array(APPOINTMENT.length * 8)
+    const dv = new DataView(entries.buffer)
+    APPOINTMENT.forEach((lid, k) => {
+      dv.setUint32(k * 8, lid, true)
+      dv.setUint16(k * 8 + 4, 3 << 1, true)
+      dv.setUint16(k * 8 + 6, k, true)
+    })
+    out['__nameid_version1.0/__substg1.0_00030102'] = entries
+  }
   recips.forEach((r, k) => {
     const rd = `${dir}__recip_version1.0_#${k.toString(16).toUpperCase().padStart(8, '0')}/`
     Object.assign(out, props(rd, { 0x0c15: { long: r.type ?? 1 }, 0x3001: { str: r.name }, ...(r.smtp ? { 0x39fe: { str: r.smtp }, 0x3002: { str: 'SMTP' }, 0x3003: { str: r.smtp } } : {}) }, 8))

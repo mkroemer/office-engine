@@ -396,10 +396,12 @@ describe('collab docx: joins made at the same time, undone', () => {
     // is left out)
     await pair(doc, async (a, b) => {
       await race(a, b, () => void a.ed.deleteAcross(s.a, s.f), () => opDelete(b.ed, at(2, 1, 3, 1)))
-      for (const step of ['', 'a', 'A']) {
-        await follow(a, b, step)
-        await same([a, b], ['Aeta', 'Bamma', 'End'])
-      }
+      const both = ['Aamma', 'End']
+      await same([a, b], both)
+      await follow(a, b, 'a')
+      await same([a, b], ['Alpha', '[t]', 'Bamma', 'End'])
+      await follow(a, b, 'A')
+      await same([a, b], both)
     })
   })
 

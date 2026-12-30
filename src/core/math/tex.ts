@@ -28,7 +28,89 @@ export interface MNote {
   fence?: [string, string]
   /** a \middle delimiter inside such an mrow */
   sep?: boolean
+  /** an mrow or a cell of a table with lines drawn around or through it */
+  lines?: { sides: Side[]; strikes: Strike[] }
 }
+
+export type Side = 'top' | 'bottom' | 'left' | 'right'
+/** a line through: level, upright, from the bottom left to the top right (BLTR), from the top left to the bottom right */
+export type Strike = 'h' | 'v' | 'bltr' | 'tlbr'
+
+// MathML Core has no `menclose` and no `columnalign`: lines and alignment are CSS on the elements themselves, so a
+// formula is drawn the same in any page. Every value is one written here. Each element so styled also has a class for
+// each of its declarations: a page whose Content Security Policy forbids `style` attributes restores them with the
+// stylesheet of the README of `@p10node/markdown`.
+const RULE = '0.06em solid'
+/** the direction a gradient goes whose middle is the line of a strike */
+const STRIKE: Record<Strike, string> = { h: 'to top', v: 'to right', bltr: 'to top left', tlbr: 'to top right' }
+
+/** `body` with lines at its sides and through it (\boxed, \cancel; Word's border box) */
+export function enclosed(body: MNode, sides: Side[], strikes: Strike[]): MNode {
+  if (!sides.length && !strikes.length) return body
+  const css = sides.length === 4 ? [`border:${RULE}`, 'padding:0.15em'] : sides.flatMap((s) => [`border-${s}:${RULE}`, `padding-${s}:0.15em`])
+  if (strikes.length) {
+    const line = (k: Strike) => `linear-gradient(${STRIKE[k]},transparent calc(50% - 0.04em),currentColor calc(50% - 0.04em) calc(50% + 0.04em),transparent calc(50% + 0.04em))`
+    // (printed, too: backgrounds are otherwise left out)
+    css.push(`background-image:${strikes.map(line).join(',')}`, '-webkit-print-color-adjust:exact', 'print-color-adjust:exact')
+  }
+  const names = sides.length === 4 ? ['tex-box'] : sides.map((s) => `tex-side-${s}`)
+  if (strikes.length) names.push(`tex-strike-${strikes.join('-')}`)
+  return el('mrow', [body], { class: names.join(' '), style: css.join(';') }, { lines: { sides, strikes } })
+}
+
+/** what a table's cell is styled with: its alignment, the room between columns (`columnspacing`) and its rules */
+export function cellStyle(align: string, column: number, spacing: string | undefined, rules: [Side, string][] = []): Record<string, string> | undefined {
+  const css: string[] = []
+  const names: string[] = []
+  const add = (name: string, ...declarations: string[]) => {
+    names.push(name)
+    css.push(...declarations)
+  }
+  if (align !== 'center') add(`tex-${align}`, `text-align:${align}`)
+  if (spacing === '0em 2em') {
+    const wide = column && align === 'right'
+    add(wide ? 'tex-pl-2' : 'tex-pl-0', `padding-left:${wide ? '2em' : '0'}`)
+    add('tex-pr-0', 'padding-right:0')
+  } else if (spacing === '1em' && column) add('tex-pl-1', 'padding-left:1em')
+  for (const [side, line] of rules) add(`tex-rule-${side}-${line.slice(line.lastIndexOf(' ') + 1)}`, `border-${side}:${line}`)
+  return css.length ? { class: names.join(' '), style: css.join(';') } : undefined
+}
+
+/** a rule above a row (\hline, \hdashline, \cline{from-to}); columns count from 1 */
+interface HRule {
+  dashed: boolean
+  from: number
+  to: number
+}
+
+/** what the column spec of an array says: the alignment of each column, and the bars before it (and after the last) */
+interface Spec {
+  align: string[]
+  bars: (string[] | undefined)[]
+}
+
+function columnSpec(src: string): Spec {
+  // *{3}{c|} is its columns, written out (not without end: a few stars inside one another ask for millions)
+  for (let k = 0; k < 4 && src.includes('*') && src.length < 2000; k++) src = src.replace(/\*\{(\d{1,2})\}\{([^{}]*)\}/g, (_, n: string, c: string) => c.repeat(Math.min(Number(n), 50)).slice(0, 2000))
+  const spec: Spec = { align: [], bars: [] }
+  let depth = 0
+  for (const c of src) {
+    // (what @{…}, p{…} and the like are given is no column)
+    if (c === '{') depth++
+    else if (c === '}') depth--
+    else if (depth) continue
+    else if (c === '|' || c === ':') (spec.bars[spec.align.length] ??= []).push(c === ':' ? 'dashed' : 'solid')
+    else if (c === 'l' || c === 'p' || c === 'm' || c === 'b') spec.align.push('left')
+    else if (c === 'r') spec.align.push('right')
+    else if (c === 'c') spec.align.push('center')
+  }
+  return spec
+}
+
+const ruleCss = (lines: string[]) => (lines.length > 1 ? '3px double' : `0.06em ${lines[0]}`)
+
+/** the gap a row is given after \\: a `[…]` that holds a length with its unit, anything else is the next row's text */
+const ROW_GAP = /\s*\[\s*-?(?:\d+(?:\.\d*)?|\.\d+)\s*(?:em|ex|mu|pt|px|pc|bp|cm|mm|in)\s*\]/y
 
 /** the source is longer: shown as it is */
 export const MAX_TEX = 20_000
@@ -115,7 +197,8 @@ const STYLE_SWITCH: Record<string, Record<string, string>> = dict({
 })
 /** \big… delimiter sizes */
 const BIG_SIZE: Record<string, string> = dict({ big: '1.2em', Big: '1.623em', bigg: '2.047em', Bigg: '2.470em' })
-const ENCLOSE: Record<string, string> = dict({ boxed: 'box', fbox: 'box', cancel: 'updiagonalstrike', bcancel: 'downdiagonalstrike', xcancel: 'updiagonalstrike downdiagonalstrike' })
+const BOX: Side[] = ['top', 'bottom', 'left', 'right']
+const ENCLOSE: Record<string, [Side[], Strike[]]> = dict({ boxed: [BOX, []], fbox: [BOX, []], cancel: [[], ['bltr']], bcancel: [[], ['tlbr']], xcancel: [[], ['bltr', 'tlbr']], sout: [[], ['h']] })
 /** escapes that are their character */
 const ESCAPED: Record<string, string> = dict({ '%': '%', $: '$', '#': '#', '&': '&', _: '_', '{': '{', '}': '}' })
 
@@ -297,12 +380,17 @@ class Parser {
     }
   }
 
-  /** cells and rows (& and \\) up to `end` */
-  private rows(end: (t: string) => boolean): MNode[][] {
+  /** cells and rows (& and \\) up to `end`; `rules[r]`: the rules above row r (after the last row: below it) */
+  private rows(end: (t: string) => boolean, rules: HRule[][] = []): MNode[][] {
     const rows: MNode[][] = []
     let cells: MNode[] = []
     for (;;) {
-      while (this.peek() === '\\hline' || this.peek() === '\\hdashline') this.take()
+      for (let t = this.peek(); t === '\\hline' || t === '\\hdashline' || t === '\\cline'; t = this.peek()) {
+        this.take()
+        const span = t === '\\cline' ? /^\s*(\d+)\s*-\s*(\d+)\s*$/.exec(this.raw()) : null
+        if (t === '\\cline' && !span) throw new TexError('\\cline needs the columns, as {1-2}')
+        ;(rules[rows.length] ??= []).push({ dashed: t === '\\hdashline', from: span ? Number(span[1]) : 1, to: span ? Number(span[2]) : Infinity })
+      }
       cells.push(row(this.expr((t) => t === '&' || t === '\\\\' || t === '\\cr' || end(t))))
       const t = this.peek()
       if (t === '&') {
@@ -311,7 +399,8 @@ class Parser {
       }
       if (t === '\\\\' || t === '\\cr') {
         this.take()
-        this.rawOpt()
+        ROW_GAP.lastIndex = this.i
+        if (ROW_GAP.test(this.s)) this.i = ROW_GAP.lastIndex
         rows.push(cells)
         cells = []
         continue
@@ -325,10 +414,18 @@ class Parser {
     return rows
   }
 
-  private table(rows: MNode[][], env: Env, spec?: string[]): MNode {
+  private table(rows: MNode[][], env: Env, spec?: Spec, rules: HRule[][] = []): MNode {
     const cols = Math.max(...rows.map((r) => r.length))
-    const alignOf = (c: number) => (spec ? spec[c] ?? 'center' : env.pairs ? (c % 2 ? 'left' : 'right') : env.align ? env.align[c % env.align.length] : 'center')
-    const trs = rows.map((r) =>
+    const alignOf = (c: number) => (spec ? spec.align[c] ?? 'center' : env.pairs ? (c % 2 ? 'left' : 'right') : env.align ? env.align[c % env.align.length] : 'center')
+    const spacing = env.pairs ? '0em 2em' : env.align?.[0] === 'left' && cols > 1 ? '1em' : undefined
+    let ruled = false
+    /** the lines of the rules above row r that cross column c */
+    const across = (r: number, c: number) => (rules[r] ?? []).filter((x) => c + 1 >= x.from && c + 1 <= x.to).map((x) => (x.dashed ? 'dashed' : 'solid'))
+    const rulesOf = (r: number, c: number): [Side, string][] => {
+      const of: [Side, string[] | undefined][] = [['top', across(r, c)], ['bottom', r === rows.length - 1 ? across(rows.length, c) : undefined], ['left', spec?.bars[c]], ['right', c === cols - 1 ? spec?.bars[cols] : undefined]]
+      return of.flatMap(([side, lines]): [Side, string][] => (lines?.length ? [[side, ruleCss(lines)]] : []))
+    }
+    const trs = rows.map((r, at) =>
       this.node(
         el(
           'mtr',
@@ -337,7 +434,10 @@ class Parser {
             // the right half of an aligned pair starts with a relation spaced as one (TeX puts {} there)
             if (env.pairs && c % 2 && r[c]) cell = el('mrow', [el('mi', []), ...(cell.t === 'mrow' && !cell.n ? cell.k ?? [] : [cell])])
             const align = alignOf(c)
-            return this.node(el('mtd', [cell], align !== 'center' ? { columnalign: align } : undefined))
+            const lines = rulesOf(at, c)
+            if (lines.length) ruled = true
+            const a = { ...(align !== 'center' ? { columnalign: align } : {}), ...cellStyle(align, c, spacing, lines) }
+            return this.node(el('mtd', [cell], Object.keys(a).length ? a : undefined, lines.length ? { lines: { sides: lines.map((l) => l[0]), strikes: [] } } : undefined))
           }),
         ),
       ),
@@ -347,9 +447,9 @@ class Parser {
     if (env.small) a.scriptlevel = '1'
     const aligns = Array.from({ length: cols }, (_, c) => alignOf(c))
     if (aligns.some((x) => x !== 'center')) a.columnalign = aligns.join(' ')
-    if (env.pairs) a.columnspacing = '0em 2em'
-    else if (env.align?.[0] === 'left' && cols > 1) a.columnspacing = '1em'
+    if (spacing) a.columnspacing = spacing
     if (env.small) a.rowspacing = '0.1em'
+    if (ruled) Object.assign(a, { class: 'tex-ruled', style: 'border-collapse:collapse' })
     return this.node(el('mtable', trs, Object.keys(a).length ? a : undefined))
   }
 
@@ -711,7 +811,7 @@ class Parser {
       }
     }
     const enc = ENCLOSE[name]
-    if (enc) return this.node(el('menclose', [this.arg()], { notation: enc }))
+    if (enc) return this.node(enclosed(this.arg(), ...enc))
     // not known: shown as written, the rest goes on
     this.unknown.push('\\' + name)
     return this.node(el('merror', [mtext('\\' + name)]))
@@ -758,21 +858,19 @@ class Parser {
     const name = this.raw().trim()
     const env = ENV[name]
     if (!env) throw new TexError(`Unknown environment ${name}`)
-    let spec: string[] | undefined
-    if (env.spec) {
-      spec = []
-      const src = this.raw().replace(/@\{[^}]*\}|\*\{[^}]*\}\{[^}]*\}|[|:]/g, '')
-      for (const c of src.replace(/[pmb]\{[^}]*\}/g, 'l')) if (c === 'l' || c === 'c' || c === 'r') spec.push(c === 'l' ? 'left' : c === 'r' ? 'right' : 'center')
-    } else if (env.count) this.raw()
+    let spec: Spec | undefined
+    if (env.spec) spec = columnSpec(this.raw())
+    else if (env.count) this.raw()
     else if (name.endsWith('matrix*')) this.rawOpt()
     const saved = this.dstyle
     this.dstyle = !!env.display
-    const rows = this.rows((t) => t === '\\end')
+    const rules: HRule[][] = []
+    const rows = this.rows((t) => t === '\\end', rules)
     this.dstyle = saved
     this.expect('\\end')
     const end = this.raw().trim()
     if (end !== name) throw new TexError(`\\begin{${name}} ended by \\end{${end}}`)
-    const t = this.table(rows, env, spec)
+    const t = this.table(rows, env, spec, rules)
     if (!env.open && !env.close) return t
     const fence = (c: string) => mo(c, { fence: 'true', stretchy: 'true', symmetric: 'true' })
     return this.node(el('mrow', [...(env.open ? [fence(env.open)] : []), t, ...(env.close ? [fence(env.close)] : [])], undefined, { fence: [env.open ?? '', env.close ?? ''] }))

@@ -12,7 +12,7 @@ export const THEME_TOKENS = [
   // chrome
   'bg', 'chrome', 'border', 'text', 'muted', 'accent', 'accent-hover', 'accent-ink', 'accent-soft',
   'on', 'on-ink', 'on-ink-strong', 'ink', 'ink-strong', 'ink-soft', 'hover', 'hover-solid', 'hover-soft',
-  'ebar', 'tb-sep', 'pop', 'pop-shadow', 'sep', 'input-bg', 'input-border', 'swatch-border', 'disabled',
+  'ebar', 'tb-sep', 'pop', 'pop-shadow', 'sep', 'input-bg', 'input-border', 'swatch-border', 'checker-a', 'checker-b', 'disabled',
   'danger', 'danger-border', 'ok', 'tab-hover', 'tab-on', 'tab-ink', 'toast-bg', 'toast-ink', 'backdrop', 'shadow',
   // sheet headers and grid
   'grid', 'head', 'head-ink', 'head-border', 'corner-border', 'freeze',
@@ -26,7 +26,7 @@ export const THEME_TOKENS = [
   'tip-bg', 'tip-ink', 'present-bg', 'present-ink',
   'status-idle', 'status-live', 'status-busy', 'status-error',
   // paper: pages, slides and sheets (the same in both modes, as documents keep their own colors)
-  'page', 'page-ink', 'sheet-ink', 'sheet-link', 'skeleton', 'ph-border', 'ph-a', 'ph-b', 'ph-ink', 'ph-outline', 'ph-hint',
+  'page', 'page-ink', 'sheet-ink', 'sheet-link', 'note-bg', 'note-ink', 'note-line', 'skeleton', 'ph-border', 'ph-a', 'ph-b', 'ph-ink', 'ph-outline', 'ph-hint',
   // source editor and code view (Markdown, HTML, diagrams, source files)
   'src-bg', 'src-gutter', 'src-sel', 'src-font', 'src-comment', 'src-keyword', 'src-string', 'src-operator',
   'src-number', 'src-heading', 'src-attr', 'src-tag', 'src-meta', 'src-function', 'src-type',

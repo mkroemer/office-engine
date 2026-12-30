@@ -10,7 +10,8 @@
  * open its file and only replay the batches after it, while the hub drops older batches.
  */
 import { cssColor } from '../core/color'
-import { checkClientMsg, OPS_REV, PEER_COLORS, type Batch, type ClientMsg, type HubMsg, type PeerInfo, type Snapshot } from './protocol'
+import { decode } from './codec'
+import { ALREADY, checkClientMsg, MALFORMED, MAX_PARTS, PART_WAIT, PARTS_LOST, OPS_REV, PEER_COLORS, pieceOf, TOO_OLD, type Batch, type ClientMsg, type HubMsg, type OpsPart, type PeerInfo, type Snapshot } from './protocol'
 
 export interface RoomState {
   id: string
@@ -40,6 +41,8 @@ export interface RoomState {
   keys: Map<number, string>
   /** snapshots clients can join from, by seq (their context, and what brings the base file to them: see `Snapshot`) */
   snaps: Map<number, Snapshot>
+  /** reads one from storage that the room did not load with (see `RoomLog.snapshotAt`) */
+  snapshotAt?: RoomLog['snapshotAt']
   /**
    * batches based below this are refused: a client that joins from the latest snapshot holds the batches of its
    * context only, and could not merge one based further back (nor could anyone who replays the log later)
@@ -47,7 +50,20 @@ export interface RoomState {
   floor: number
   /** fingerprints the clients reported (`digest`), by seq */
   digests: Map<number, Tally>
+  /** the last question put to the arbiter: they are asked one after the other, each may have it build the whole document */
+  asking?: Promise<unknown>
+  /**
+   * copies that could not apply an operation, with the last state each reported and the one it said so of (`at`), until
+   * the arbiter has said whether they still hold the room's document: see `judge`
+   */
+  failed: Map<number, { seq: number; d: string; at: number }>
+  judging?: boolean
+  /** copies the arbiter found not to: their fingerprints speak for nobody */
+  out: Set<number>
 }
+
+/** `d`: the fingerprint the arbiter gives (none: it cannot say) */
+type Answer = { d?: string; took: number }
 
 /** the fingerprints reported for one seq, and what was decided of them */
 interface Tally {
@@ -55,8 +71,10 @@ interface Tally {
   groups: Map<string, Set<number>>
   /** the fingerprint the copies must have (a majority's, or the arbiter's): a site that reports another is told */
   agreed?: string
-  /** asked the arbiter (once) */
+  /** the copies differ with no majority: it is settled once, by the arbiter */
   asked?: boolean
+  /** what the arbiter says, asked for once, and how long it took (ms) */
+  said?: Promise<Answer>
   /** sites told `diverged` (once each) */
   told: Set<number>
 }
@@ -65,6 +83,12 @@ interface Tally {
 export interface RoomLog {
   log: Batch[]
   snapshot?: Snapshot & { sites?: number }
+  /**
+   * An earlier snapshot, when a client joins from one the room does not hold: a room that is loaded has the latest
+   * only, and offered the `keep` latest before it left memory (a page may have opened the file of one of them since).
+   * Asked for one the batches loaded reach back to; nothing when `seq` is not among the `keep` latest stored.
+   */
+  snapshotAt?: (seq: number, keep: number) => Promise<Snapshot | undefined>
 }
 
 type Loaded = Batch[] | RoomLog | undefined
@@ -101,6 +125,9 @@ export interface HubOptions {
    * at `seq` disagree and no fingerprint has a majority of the connected copies (two copies, one each): the copies that
    * differ from its answer are told `diverged`. Without one (or when it gives nothing), every copy of such a split is
    * told: none can be trusted over another, and each reopens from the room's log.
+   * Asked too when a copy could not apply an operation (`digest` with `failed`): soon, without waiting for the others,
+   * and also where it is the only one there. The answer is then about that copy alone. A room asks one question at a
+   * time, and for such copies no more than takes a fifth of the time.
    */
   arbiter?: (room: string, seq: number) => Promise<string | undefined> | string | undefined
   /**
@@ -111,12 +138,32 @@ export interface HubOptions {
    * before the clients; a hub that only relays may set it higher.
    */
   maxRev?: number
+  /**
+   * Takes a large change in parts (default true, see `OpsPart`). False: it offers no client to, and refuses the parts of
+   * one that sends them all the same. Each change comes as one message then, and what the server takes for a message is
+   * the largest there can be.
+   */
+  parts?: boolean
 }
 
+/** how long the arbiter has for one answer (ms): it may build a large document from a long log */
+const PATIENCE = 5 * 60_000
 const NEWER = 'This shared document needs a newer version of the editor'
 const MOVED = 'This shared document is now edited with a newer version of the editor: load the page again to go on'
-const EARLIER = 'This shared document holds changes made with an older version of the editor, which cannot be applied to this Markdown file as it is read now: save it with the older version and share the saved file'
+const EARLIER = 'This shared document holds changes made with an older version of the editor, which cannot be applied to this file as it is read now: save it with the older version and share the saved file'
 const OLDER = 'The server of this shared document runs an older version than this editor'
+
+/** `x`, or undefined when it takes longer than `ms` */
+async function within<T>(ms: number, x: Promise<T> | T): Promise<T | undefined> {
+  let none!: () => void
+  const late = new Promise<undefined>((r) => (none = () => r(undefined)))
+  const timer = setTimeout(none, ms)
+  try {
+    return await Promise.race([x, late])
+  } finally {
+    clearTimeout(timer)
+  }
+}
 
 export interface ConnectOptions {
   /** this connection reads: its ops are refused (presence is relayed). Who may write is the server's to say */
@@ -151,6 +198,18 @@ export class CollabHub {
       this.loading.set(id, p)
     }
     return p
+  }
+
+  /**
+   * Gets the room the snapshot a client joins from, when it does not hold it and storage may (see `RoomLog.snapshotAt`);
+   * undefined: there is nothing to wait for
+   */
+  private earlier(r: RoomState, msg: Extract<ClientMsg, { t: 'hello' }>): Promise<void> | undefined {
+    const base = msg.base ?? 0
+    if (!r.snapshotAt || msg.have !== undefined || base <= 0 || base < r.start || base > r.published || r.snaps.has(base)) return undefined
+    return r.snapshotAt(base, this.opts.keep ?? 3).then((snap) => {
+      if (snap?.seq === base) r.snaps.set(base, snap)
+    })
   }
 
   /** forgets a room (its log and peers) — e.g. when a new base file is uploaded */
@@ -196,11 +255,6 @@ export class CollabHub {
   }
 
   /**
-   * A fingerprint `site` reported for the document after `seq`. Where the fingerprints of one `seq` differ, the
-   * clients of the smaller groups are told their copy went its own way (all of them, when no group is the largest:
-   * two copies that differ say nothing of which one is the room's — each opens the room's again).
-   */
-  /**
    * A client's fingerprint of the document after `seq`. Copies that applied the same batches must have the same one;
    * a copy that differs went out of step and is told so (`diverged`), to stop before what it saves or sends spreads
    * it. Which one differs is decided on what is known, never on a first pair of reports: a fingerprint that a strict
@@ -208,8 +262,11 @@ export class CollabHub {
    * arbiter's answer is (see `HubOptions.arbiter`), or else no copy's is and all of them are told. (A copy that is
    * busy reports a later state when it is quiet: a seq some never report stays undecided, and a copy out of step
    * shows at the next one.)
+   * `failed`: the copy could not apply an operation. That may be one no copy can apply, so it is no answer by itself:
+   * see `judge`.
    */
-  private compare(r: RoomState, site: number, seq: number, d: string) {
+  private compare(r: RoomState, site: number, seq: number, d: string, failed = false) {
+    if (r.out.has(site)) return
     let t = r.digests.get(seq)
     if (!t) {
       r.digests.set(seq, (t = { groups: new Map(), told: new Set() }))
@@ -219,25 +276,100 @@ export class CollabHub {
     let group = t.groups.get(d)
     if (!group) t.groups.set(d, (group = new Set()))
     group.add(site)
+    const was = r.failed.get(site)
+    if (this.opts.arbiter && (failed || was)) {
+      r.failed.set(site, { seq, d, at: failed ? seq : was!.at })
+      void this.judge(r)
+    }
     if (t.agreed !== undefined) return this.settle(r, seq, t, t.agreed)
     if (t.asked) return
-    const n = r.peers.size
-    for (const [k, g] of t.groups) if (g.size * 2 > n) return t.groups.size > 1 ? this.settle(r, seq, t, k) : undefined
+    for (const [k, g] of t.groups) if (this.most(r, t, g)) return t.groups.size > 1 ? this.settle(r, seq, t, k) : undefined
     let reported = 0
     for (const g of t.groups.values()) for (const s of g) if (r.peers.has(s)) reported++
-    if (t.groups.size < 2 || reported < n) return
+    if (t.groups.size < 2 || reported < r.peers.size - r.out.size) return
     t.asked = true
-    const ask = this.opts.arbiter
-    if (!ask) return this.settle(r, seq, t, null)
-    void (async () => {
-      let k: string | undefined
+    if (!this.opts.arbiter) return this.settle(r, seq, t, null)
+    const there = () => this.rooms.get(r.id) === r && r.digests.get(seq) === t
+    void this.ask(r, seq, there).then(({ d }) => there() && this.settle(r, seq, t, d ?? null))
+  }
+
+  /** whether `g` is more than half of the copies: of those connected, and of those that said what they had and left */
+  private most(r: RoomState, t: Tally, g: Set<number>): boolean {
+    let n = r.peers.size - r.out.size
+    for (const x of t.groups.values()) for (const s of x) if (!r.peers.has(s)) n++
+    return g.size * 2 > n
+  }
+
+  /** the arbiter's fingerprint for `seq`; `wanted`: whether it still matters when its turn comes */
+  private ask(r: RoomState, seq: number, wanted: () => boolean): Promise<Answer> {
+    const t = r.digests.get(seq)
+    if (t?.said) return t.said
+    const said = (r.asking ?? Promise.resolve()).then(async (): Promise<Answer> => {
+      if (!wanted()) return { took: 0 }
+      const from = Date.now()
+      let d: string | undefined
       try {
-        k = await ask(r.id, seq)
+        // (one that never answers does not keep the room from asking again)
+        d = await within(PATIENCE, this.opts.arbiter!(r.id, seq))
       } catch (e) {
         console.error(`[office-engine collab] the arbiter of room ${r.id} failed at ${seq}`, e)
       }
-      if (this.rooms.get(r.id) === r && r.digests.get(seq) === t) this.settle(r, seq, t, k ?? null)
-    })()
+      // (it may know the next time)
+      if (d === undefined && t) t.said = undefined
+      return { d, took: Date.now() - from }
+    })
+    r.asking = said
+    if (t) t.said = said
+    return said
+  }
+
+  /**
+   * Whether the copies that could not apply an operation still hold the room's document, from the arbiter: nobody else
+   * would say in a room that is never quiet, and the copy went on with what it has. It is asked about the last state
+   * such a copy reported, and only they are told: an arbiter can be unable to apply the very same operation (it reads a
+   * large CSV as they do), so its answer is held against no copy that could, nor against one that has what most have.
+   */
+  private async judge(r: RoomState) {
+    if (r.judging) return
+    r.judging = true
+    const there = () => this.rooms.get(r.id) === r
+    try {
+      while (there() && r.failed.size) {
+        const [{ seq }] = r.failed.values()
+        const asked = [...r.failed].filter(([, x]) => x.seq === seq).map(([site, x]) => ({ site, d: x.d, peer: r.peers.get(site) }))
+        const { d: k, took } = await this.ask(r, seq, there)
+        if (!there()) return
+        const t = r.digests.get(seq)
+        // (one alone in the room is no majority)
+        const right = (d: string) => k === undefined || k === d || (!!t && (t.groups.get(d)?.size ?? 0) > 1 && this.most(r, t, t.groups.get(d)!))
+        for (const { site, d, peer } of asked) {
+          const now = r.failed.get(site)
+          if (!now || !peer || r.peers.get(site) !== peer) continue
+          r.failed.delete(site)
+          if (right(d)) {
+            // (it failed another since: its next turn is after the others')
+            if (now.at > seq) r.failed.set(site, now)
+            continue
+          }
+          r.out.add(site)
+          for (const t of r.digests.values()) for (const [x, g] of t.groups) if (g.delete(site) && !g.size) t.groups.delete(x)
+          peer.send({ t: 'diverged', seq })
+        }
+        // (what a copy says of itself does not keep the server busy)
+        await new Promise((next) => setTimeout(next, 4 * took))
+      }
+    } catch (e) {
+      console.error('[office-engine collab]', e)
+    } finally {
+      r.judging = false
+    }
+  }
+
+  /** `site` is not in the room any more, or comes anew */
+  private forget(r: RoomState, site: number) {
+    r.peers.delete(site)
+    r.failed.delete(site)
+    r.out.delete(site)
   }
 
   /** `agreed`: the fingerprint copies must have at `seq` (null: none is known to be right); tells those that differ */
@@ -291,6 +423,11 @@ export class CollabHub {
     let site = 0
     let rev = 0
     let closed = false
+    /** the batch that comes in parts, and what is here of it */
+    let coming: { id: string; of: number; got: string[]; size: number } | null = null
+    /** the batch whose parts were let go: the rest of them, still on their way, are nothing */
+    let lost: string | undefined
+    let late: ReturnType<typeof setTimeout> | undefined
     /** messages received while the room loads */
     let queued: ClientMsg[] | null = null
     const broadcast = (m: HubMsg, except?: number) => {
@@ -332,9 +469,9 @@ export class CollabHub {
       // a color the client asks for is relayed to every peer, whose views use it as CSS: a color, or one of the palette
       const color = cssColor(msg.user.color) || PEER_COLORS.find((c) => !used.has(c)) || PEER_COLORS[site % PEER_COLORS.length]
       const info: PeerInfo = { ...msg.user, site, color }
-      const joined = snap && !reset ? { ctx: snap.ctx, ...(snap.init ? { init: snap.init, ...(snap.origin !== undefined ? { origin: snap.origin } : {}) } : {}) } : {}
+      const joined = snap && !reset ? { ctx: snap.ctx, ...(snap.init ? { init: snap.init } : {}), ...(snap.origin !== undefined ? { origin: snap.origin } : {}) } : {}
       send({
-        t: 'welcome', site, key: r.keys.get(site), digest: true, seq: r.published, from, reset,
+        t: 'welcome', site, key: r.keys.get(site), digest: true, ...(this.opts.parts === false ? {} : { parts: MAX_PARTS }), seq: r.published, from, reset,
         log: reset ? [] : r.log.filter((b) => b.seq > from && b.seq <= r.published),
         peers: [...r.peers.values()].map((p) => p.info),
         ...joined,
@@ -343,7 +480,7 @@ export class CollabHub {
         info, send, rev,
         outdated: () => {
           send({ t: 'error', message: MOVED })
-          r.peers.delete(site)
+          this.forget(r, site)
           broadcast({ t: 'leave', site })
           room = undefined
         },
@@ -358,43 +495,89 @@ export class CollabHub {
         r.digests.clear()
       }
     }
+    /** puts a part of batch `id` with those before it: the operations, once all of them are here */
+    const gather = (id: string, { at, of, s }: OpsPart): unknown[] | undefined => {
+      if (at === 0) [coming, lost] = [{ id, of, got: [], size: 0 }, undefined]
+      else if (id === lost) return
+      clearTimeout(late)
+      const c = coming
+      coming = null
+      if (c?.id === id && c.of === of && c.got.length === at && (c.size += s.length) <= MAX_PARTS) {
+        c.got.push(s)
+        if (c.got.length < of) {
+          coming = c
+          late = setTimeout(() => {
+            ;[coming, lost] = [null, id]
+            send({ t: 'error', message: PARTS_LOST })
+          }, PART_WAIT)
+          // (on a server: a process that is to end does not wait for it)
+          ;(late as { unref?(): void }).unref?.()
+          return
+        }
+        try {
+          const ops = decode(c.got.join(''))
+          if (Array.isArray(ops)) return ops
+        } catch {
+          // (not JSON)
+        }
+      }
+      send({ t: 'error', message: MALFORMED })
+    }
     const receive = (raw: ClientMsg) => {
       if (closed) return
       // (from the network: whatever was sent)
       const msg = checkClientMsg(raw)
-      if (!msg) return send({ t: 'error', message: 'Malformed message' })
+      if (!msg) return send({ t: 'error', message: MALFORMED })
       if (queued) return void queued.push(msg)
       if (msg.t === 'hello') {
         if (room) return
         queued = []
-        this.room(msg.room).then(
-          (r) => {
-            const rest = queued!
-            queued = null
-            if (closed) return
-            join(r, msg)
-            rest.forEach(receive)
-          },
-          (e) => {
-            queued = null
-            send({ t: 'error', message: `Room failed to load: ${(e as Error).message}` })
-          },
-        )
+        const enter = (r: RoomState) => {
+          const rest = queued!
+          queued = null
+          if (closed) return
+          join(r, msg)
+          rest.forEach(receive)
+        }
+        const failed = (e: unknown) => {
+          queued = null
+          send({ t: 'error', message: `Room failed to load: ${(e as Error).message}` })
+        }
+        const open = (): void =>
+          void this.room(msg.room).then((r) => {
+            const reading = closed ? undefined : this.earlier(r, msg)
+            if (!reading) return enter(r)
+            // (reset or unloaded while the snapshot was read: join the room there is now)
+            reading.then(() => (this.rooms.get(r.id) === r ? enter(r) : open()), failed)
+          }, failed)
+        open()
         return
       }
       if (!room) return send({ t: 'error', message: 'Not joined' })
       if (msg.t === 'ops') {
-        if (room.ids.has(msg.id)) return
+        // (a batch cut in two since its page sent it whole: that one is here, and tells its sender)
+        const { root } = pieceOf(msg.id)
+        const had = room.ids.has(msg.id) ? msg.id : room.ids.has(root) ? root : undefined
+        if (had !== undefined) {
+          // (its sender has seen it and did not know it for its own: left without a word, it would wait for ever)
+          if (room.log.some((b) => b.id === had && b.seq <= msg.base)) send({ t: 'error', message: ALREADY })
+          return
+        }
         // a room that was reset is gone: what is sent to it would be numbered after the old history and stored with the new
         if (this.rooms.get(room.id) !== room) return send({ t: 'error', message: 'Room was reset' })
         if (conn.readOnly) return send({ t: 'error', message: 'This connection cannot edit the document' })
         // too old for the others to merge: only the sender stops (sequenced, it would stop everyone, for good)
         if (msg.base < room.start || msg.base < room.floor || room.seq - msg.base > (this.opts.maxBehind ?? 4000)) {
-          return send({ t: 'error', message: 'Operation is too old to merge; reopen the document' })
+          return send({ t: 'error', message: TOO_OLD })
         }
+        // (all that is asked of a batch above is asked of its first part: nothing is kept of one that would be refused)
+        const whole = Array.isArray(msg.ops)
+        if (!whole && this.opts.parts === false) return send({ t: 'error', message: MALFORMED })
+        const ops = whole ? (msg.ops as unknown[]) : gather(msg.id, msg.ops as OpsPart)
+        if (!ops) return
         const p = room.peers.get(site)
         const b: Batch = {
-          seq: ++room.seq, site, base: Math.min(msg.base, room.seq - 1), id: msg.id, ops: msg.ops,
+          seq: ++room.seq, site, base: Math.min(msg.base, room.seq - 1), id: msg.id, ops,
           time: Date.now(), user: p?.info.id ?? p?.info.name,
           ...(rev ? { rev } : {}),
         }
@@ -403,7 +586,7 @@ export class CollabHub {
         this.store(room, b)
       } else if (msg.t === 'digest') {
         // (of a state the room sent: a later one, or one dropped, is nothing to compare)
-        if (msg.seq <= room.published && msg.seq >= room.start) this.compare(room, site, msg.seq, msg.d)
+        if (msg.seq <= room.published && msg.seq >= room.start) this.compare(room, site, msg.seq, msg.d, msg.failed)
       } else if (msg.t === 'presence') {
         const p = room.peers.get(site)
         if (p) p.info.presence = msg.data
@@ -414,8 +597,10 @@ export class CollabHub {
       receive,
       close: () => {
         closed = true
+        clearTimeout(late)
+        coming = null
         if (!room || !room.peers.has(site)) return
-        room.peers.delete(site)
+        this.forget(room, site)
         broadcast({ t: 'leave', site })
         if (!room.peers.size) this.opts.onIdle?.(room.id)
       },
@@ -456,8 +641,12 @@ function createRoom(id: string, loaded: Loaded): RoomState {
     peers: new Map(),
     keys: new Map(),
     snaps: new Map(snap ? [[snap.seq, snap]] : []),
+    // (a host's own may be a method, and may throw before it gives a promise)
+    snapshotAt: rl.snapshotAt && (async (at, keep) => rl.snapshotAt!(at, keep)),
     floor: snap ? mergeFloor(snap) : 0,
     digests: new Map(),
+    failed: new Map(),
+    out: new Set(),
   }
 }
 

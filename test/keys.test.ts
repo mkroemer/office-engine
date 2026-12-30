@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test'
+import { en } from '../src/react/strings/en'
+import { de } from '../src/react/strings/de'
 import { cmd, keyOf, shortcut, type KeyPress } from '../src/react/common/keys'
 
 const own = Object.getOwnPropertyDescriptor(navigator, 'platform')
@@ -82,9 +84,12 @@ for (const [platform, rows] of [['Win32', WINDOWS], ['Linux x86_64', WINDOWS], [
 }
 
 test('labels are written as the platform writes them', () => {
-  const all = () => ['mod+b', 'mod+shift+l', 'mod+alt+1', 'mod+enter', 'shift+tab', 'alt+↓', 'ctrl+m'].map(shortcut)
+  const all = (t = en) => ['mod+b', 'mod+shift+l', 'mod+alt+1', 'mod+enter', 'shift+tab', 'alt+↓', 'ctrl+m'].map((k) => shortcut(k, t))
   on('Win32')
   expect(all()).toEqual(['Ctrl+B', 'Ctrl+Shift+L', 'Ctrl+Alt+1', 'Ctrl+Enter', 'Shift+Tab', 'Alt+↓', 'Ctrl+M'])
+  // (as they stand on a German keyboard: #378)
+  expect(all(de)).toEqual(['Strg+B', 'Strg+Umschalt+L', 'Strg+Alt+1', 'Strg+Eingabe', 'Umschalt+Tab', 'Alt+↓', 'Strg+M'])
   on('MacIntel')
   expect(all()).toEqual(['⌘B', '⌘⇧L', '⌘⌥1', '⌘Enter', '⇧Tab', '⌥↓', '⌃M'])
+  expect(all(de)).toEqual(['⌘B', '⌘⇧L', '⌘⌥1', '⌘Eingabe', '⇧Tab', '⌥↓', '⌃M'])
 })

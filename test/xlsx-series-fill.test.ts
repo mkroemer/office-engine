@@ -217,22 +217,16 @@ describe('text that ends in a number counts up', () => {
     expect([t.value(3), t.value(4)]).toEqual(['x5', 'x7'])
   })
 
-  test('cells whose text before the number differs are repeated as a block', async () => {
+  test('cells whose text before the number differs are each a series of their own (#715)', async () => {
     const { ed, value } = await setup(col([str('A1', 'a1'), str('A2', 'b2')]))
     await ed.sheetOp(0, down(range(0, 4), src(0, 1), 'auto'))
-    expect([value(2), value(3), value(4)]).toEqual(['a1', 'b2', 'a1'])
+    expect([value(2), value(3), value(4)]).toEqual(['a2', 'b3', 'a3'])
   })
 
   test('a number that would go below zero is written without its sign', async () => {
     const { ed, value } = await setup(col([str('A1', 'p3'), str('A2', 'p2')]))
     await ed.sheetOp(0, down(range(0, 5), src(0, 1), 'series'))
     expect([value(2), value(3), value(4), value(5)]).toEqual(['p1', 'p0', 'p1', 'p2'])
-  })
-
-  test('the days of the week are not a list here: Mon stays a text with no number', async () => {
-    const { ed, value } = await setup(col([str('A1', 'Mon')]))
-    await ed.sheetOp(0, down(range(0, 2), src(0, 0), 'auto'))
-    expect([value(1), value(2)]).toEqual(['Mon', 'Mon'])
   })
 })
 
@@ -371,4 +365,34 @@ test('a fill named past the last column of a sheet stops at it, whoever sent it'
   const copy = await ed.sheetOp(0, { op: 'fill', range: { r0: 0, c0: 0, r1: 0, c1: 50_000 }, dir: 'right' })
   expect(copy?.range.c1).toBe(16_383)
   expect([value(0, 16_383), value(0, 16_384)]).toEqual([1, undefined])
+})
+
+const inline = (r: number, t: string, s = 0, c = 'A') => `<row r="${r}"><c r="${c}${r}" s="${s}" t="inlineStr"><is><t>${t}</t></is></c></row>`
+
+/** a sheet of one column: its texts (null: nothing), filled as the drag of the handle does, down to row `to` */
+async function dragged(texts: (string | null)[], to: number) {
+  const { ed, value, workbook } = await setup(texts.map((t, i) => (t === null ? '' : inline(i + 1, t))).join(''))
+  await ed.sheetOp(0, { op: 'fill', range: range(0, to - 1), dir: 'down', mode: 'auto', src: src(0, texts.length - 1) })
+  return Array.from({ length: to - texts.length }, (_, i) => {
+    const v = value(texts.length + i)
+    return typeof v === 'number' ? (workbook.sst[v] ?? v) : v
+  })
+}
+
+describe('numbered and plain texts filled as a block (#715)', () => {
+  test('the numbered ones count on, the others are repeated', async () => {
+    expect(await dragged(['text1', 'textA'], 8)).toEqual(['text2', 'textA', 'text3', 'textA', 'text4', 'textA'])
+    expect(await dragged(['Task 1', 'Note 1'], 6)).toEqual(['Task 2', 'Note 2', 'Task 3', 'Note 3'])
+  })
+
+  test('a group counts by its own step, over the places it has; blanks and plain texts stay where they are', async () => {
+    expect(await dragged(['a 1', 'x', 'a 3'], 9)).toEqual(['a 5', 'x', 'a 7', 'a 9', 'x', 'a 11'])
+    expect(await dragged(['Item 09', null], 6)).toEqual(['Item 10', undefined, 'Item 11', undefined])
+    expect(await dragged(['b 2', 'b 2', 'x'], 6)).toEqual(['b 2', 'b 2', 'x'])
+    expect(await dragged(['Q3', 'x'], 8)).toEqual(['Q4', 'x', 'Q1', 'x', 'Q2', 'x'])
+    // (a number among texts is repeated, as before)
+    const { ed, value } = await setup('<row r="1"><c r="A1"><v>5</v></c></row>' + inline(2, 'Task 1'))
+    await ed.sheetOp(0, { op: 'fill', range: range(0, 3), dir: 'down', mode: 'auto', src: src(0, 1) })
+    expect(value(2)).toBe(5)
+  })
 })

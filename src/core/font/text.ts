@@ -1,4 +1,6 @@
 import type { Font } from './font'
+import { mirrored } from '../bidi'
+import { joinForms, type Around } from './joining'
 import { APART, HIDDEN, hasKerning, position, substitute } from './layout'
 
 /**
@@ -68,7 +70,17 @@ export interface RunOptions {
   /** added after every character, in font units. Like CSS, any spacing turns ligatures off */
   letterSpacing?: number
   shaper?: Shaper
+  /**
+   * the text stands right to left (an odd embedding level): brackets and the like are their mirror images, and a
+   * shaper is given that direction. Glyphs laid out here stay in the order of the text, for the caller to turn around.
+   */
+  rtl?: boolean
+  /** what stands next to the text in other runs: its letters join with that as well (see `joining.ts`) */
+  around?: Around
 }
+
+/** the scripts whose letters join (see `joining.ts`), and the OpenType tag of each */
+const JOINING: Record<string, string> = { Arab: 'arab', Syrc: 'syrc', Nkoo: 'nko ' }
 
 /** [first, last, OpenType script tag, ISO 15924 code]: the scripts laid out here, in code point order */
 const SIMPLE: [number, number, string, string][] = [
@@ -298,6 +310,8 @@ export function layoutText(font: Font, text: string, opts: RunOptions = {}): Gly
   const kerning = opts.kerning !== false
   const spacing = opts.letterSpacing ?? 0
   const ligatures = opts.ligatures !== false && !spacing
+  // (over the whole text: a letter joins with one of another stretch too)
+  const forms = joinForms(text, opts.around)
   for (const seg of segments(text)) {
     const piece = text.slice(seg.from, seg.to)
     // Characters and their glyphs. The hidden ones are marked, for the font's ligatures: one may have a joiner or a tag
@@ -312,6 +326,16 @@ export function layoutText(font: Font, text: string, opts: RunOptions = {}): Gly
     let composed = false
     for (let i = 0; i < piece.length; ) {
       const cp = piece.codePointAt(i)!
+      if (opts.rtl) {
+        const g = mirrored(cp) !== cp ? font.glyphOf(mirrored(cp)) : 0
+        if (g) {
+          ids.push(g)
+          clusters.push(seg.from + i)
+          if (seg.shaped) set += String.fromCodePoint(cp)
+          i++
+          continue
+        }
+      }
       // a letter and its marks as the font's one glyph for them; its cluster stays where the letter is in `text`
       const c = composedAt(piece, i)
       const whole = c && [...c.text].map((ch) => font.glyphOf(ch.codePointAt(0)!))
@@ -347,7 +371,7 @@ export function layoutText(font: Font, text: string, opts: RunOptions = {}): Gly
     const tryShaper = () => {
       if (!opts.shaper || missing) return false
       const features = [...(kerning ? [] : ['-kern']), ...(ligatures ? [] : ['-liga', '-clig'])]
-      const shaped = opts.shaper.shape(font.sfnt(), piece, { script: seg.iso === 'Zyyy' ? 'Latn' : seg.iso, direction: seg.rtl ? 'rtl' : 'ltr', features: features.length ? features : undefined })
+      const shaped = opts.shaper.shape(font.sfnt(), piece, { script: seg.iso === 'Zyyy' ? 'Latn' : seg.iso, direction: opts.rtl || seg.rtl ? 'rtl' : 'ltr', features: features.length ? features : undefined })
       glyphs = shaped.map((g) => g.glyph)
       advances = shaped.map((g) => g.advance)
       dx = shaped.map((g) => g.dx)
@@ -360,10 +384,14 @@ export function layoutText(font: Font, text: string, opts: RunOptions = {}): Gly
     }
     advances = []
     dx = []
-    if (!(shaped && tryShaper())) {
+    // (right to left, a shaper orders and mirrors everything)
+    if (!((shaped || opts.rtl) && tryShaper())) {
       if (shaped) why.add('shaping')
       const before = [ids.slice(), clusters.slice()]
-      let ok = !font.gsub || substitute(font.gsub, seg.tag, ids, clusters, ligatures)
+      const joining = forms && JOINING[seg.iso]
+      // (the forms go by the place of each letter in the whole text, as the clusters do)
+      const tag = joining || seg.tag
+      let ok = !font.gsub || substitute(font.gsub, tag, ids, clusters, ligatures, joining ? forms! : undefined)
       if (ids.some((g) => g > 0xffff)) {
         const kept = ids.map((g, i) => [g, clusters[i]]).filter(([g, at]) => g <= 0xffff || !zero.push(at))
         refill(ids, kept.map((x) => x[0]))
@@ -371,7 +399,7 @@ export function layoutText(font: Font, text: string, opts: RunOptions = {}): Gly
       }
       advances = ids.map((g) => font.advanceOf(g))
       dx = ids.map(() => 0)
-      ok = position(font.gpos, font.kernPairs, seg.tag, ids, advances, dx, kerning) && ok
+      ok = position(font.gpos, font.kernPairs, tag, ids, advances, dx, kerning) && ok
       // Apple's own tables are not read at all; nor is a table of rules that is damaged or too long
       ok &&= !font.aat && !font.rulesUnread
       if (!ok) {
@@ -403,6 +431,9 @@ export function layoutText(font: Font, text: string, opts: RunOptions = {}): Gly
         run.clusters.push(zero[z])
       }
     }
+    // (a shaper's glyphs of a right-to-left text are in drawing order: what comes later in the text stands before)
+    const at = opts.rtl && !own ? 0 : run.glyphs.length
+    const tail = [run.glyphs.splice(at), run.advances.splice(at), run.dx.splice(at), run.dy.splice(at), run.clusters.splice(at)]
     for (let i = 0; i < glyphs.length; i++) {
       unseen(clusters[i])
       run.glyphs.push(glyphs[i])
@@ -412,6 +443,9 @@ export function layoutText(font: Font, text: string, opts: RunOptions = {}): Gly
       run.clusters.push(clusters[i])
     }
     unseen(Infinity)
+    ;[run.glyphs, run.advances, run.dx, run.dy, run.clusters].forEach((list, k) => {
+      for (const v of tail[k]) list.push(v)
+    })
   }
   run.width = run.advances.reduce((a, b) => a + b, 0)
   run.inexact = [...why]

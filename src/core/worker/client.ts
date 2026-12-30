@@ -1,8 +1,9 @@
 import { passwordError } from '../filetype'
 import { isCfb } from '../legacy/cfb'
 import { isWebImage } from '../opc'
+import { drawsStored, storedPixels } from '../stored'
 import { pictureUrl } from '../svgfile'
-import type { DocSource } from '../source'
+import { sourceError, type DocSource } from '../source'
 import type { Events, Evt, FileKind, Methods, OpenParams, OpenResult, Req, Res } from './protocol'
 import { Engine } from './engine'
 import { defaultWorker } from '#default-worker'
@@ -117,7 +118,7 @@ export class DocumentClient {
     if (!p) return
     this.pending.delete(msg.id)
     if (msg.ok) p.resolve(msg.result)
-    else p.reject(passwordError(msg.code) ?? new Error(msg.error))
+    else p.reject(passwordError(msg.code) ?? sourceError(msg.code, msg.error) ?? new Error(msg.error))
   }
 
   /**
@@ -126,7 +127,14 @@ export class DocumentClient {
    */
   interceptor?: (method: keyof Methods, args: unknown[]) => Promise<unknown> | undefined
 
+  /**
+   * A protected document (`info.protection`) is changed all the same: set by *Edit anyway*. Its tracked changes are
+   * accepted and rejected as a whole (`docx.settle`) only then, whoever asks
+   */
+  unlocked = false
+
   call<M extends keyof Methods>(method: M, ...args: Parameters<Methods[M]>): Promise<ReturnType<Methods[M]>> {
+    if (method === 'docx.settle' && args[1] !== null && this.info?.protection && !this.unlocked) return Promise.reject(new Error('The document is protected: its tracked changes are not accepted or rejected'))
     if (this.interceptor && !this.destroyed) {
       const r = this.interceptor(method, args)
       if (r) return r as Promise<ReturnType<Methods[M]>>
@@ -135,9 +143,10 @@ export class DocumentClient {
   }
 
   /**
-   * Set by a collaboration session: whether what has to wait for the others can be made now, and word of it changing
+   * Set by a collaboration session: whether what has to wait for the others can be made now, and word of it changing;
+   * and when what came in from them so far is in the document, and told
    */
-  link?: { live(): boolean; watch(fn: (live: boolean) => void): () => void }
+  link?: { live(): boolean; watch(fn: (live: boolean) => void): () => void; idle(): Promise<void> }
 
   /** calls the engine directly, bypassing `interceptor` */
   direct<M extends keyof Methods>(method: M, ...args: Parameters<Methods[M]>): Promise<ReturnType<Methods[M]>> {
@@ -168,11 +177,14 @@ export class DocumentClient {
     return () => set!.delete(fn as (d: unknown) => void)
   }
 
-  /** Object URL for a package part (images, media). Cached per client; revoked on destroy. */
+  /**
+   * Object URL for a package part (images, media). Cached per client; revoked on destroy. A photo of an Office document
+   * comes without its EXIF turn: the stored pixels are what is meant there, on the screen and in any canvas.
+   */
   mediaUrl(path: string): Promise<string> {
     let p = this.urls.get(path)
     if (!p) {
-      p = this.call('part', path).then(pictureUrl)
+      p = this.call('part', path).then(async (blob) => pictureUrl(drawsStored(this.info) ? await storedPixels(blob) : blob))
       this.urls.set(path, p)
     }
     return p

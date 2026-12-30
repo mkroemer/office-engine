@@ -102,7 +102,8 @@ describe('Find and Replace beside tracked deletions (#743)', () => {
     const looks = async (gone: string) => {
       const x = await open(p(run('a '), run('fi', '<w:b/>'), gone, run('ve b', '<w:b/>')))
       x.all('five', 'ten')
-      return x.runs().filter((r) => !r.tc).map((r) => [r.text, !!r.s.b])
+      // (letter by letter: where one run ends says nothing of how the text looks)
+      return x.runs().filter((r) => !r.tc).flatMap((r) => [...r.text].map((c) => [c, !!r.s.b]))
     }
     expect(await looks(del('x'))).toEqual(await looks(''))
   })

@@ -106,12 +106,13 @@ describe('host-placed controls around a headless viewer', () => {
     expect(v.errors).toEqual([])
   })
 
-  test('xlsx: sheet tabs switch sheets; no zoom, no outline list of headings', async () => {
+  test('xlsx: sheet tabs switch sheets; the zoom of the sheet, no outline list of headings', async () => {
     const v = await viewer({ src: 'samples/sample.xlsx', headless: true, chrome: true })
     const tabs = chrome(v, '.de-tabs [role="tab"]')
     await tabs.first().waitFor()
     expect(await tabs.allInnerTexts()).toEqual(['Sales', 'Notes', 'Data'])
-    expect(await chrome(v, '.de-ctl-zoom').count()).toBe(0)
+    // (a sheet has a zoom of its own: #195)
+    expect(await chrome(v, '.de-ctl-zoom').count()).toBe(1)
     await tabs.nth(1).click()
     await until(v, 's.outline.items[1].current')
     expect(await tabs.nth(1).getAttribute('aria-selected')).toBe('true')

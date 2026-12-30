@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { PresentationMeta, ShowJump } from '../../core/pptx/types'
 import type { DocumentClient } from '../../core/worker/client'
 import { SlideSlot } from './PptxView'
+import { docOf, winOf } from '../common/dom'
 import { keyOf } from '../common/keys'
 import { Icon } from '../edit/Toolbar'
-import { useStrings } from '../strings'
+import { langOf, useStrings } from '../strings'
 
 /** the keys of the show that are named; any other it knows types a character */
 const SHOW_KEYS = new Set(['Escape', 'Enter', 'Backspace', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'])
@@ -16,15 +17,39 @@ const WHEEL_GAP_MS = 200
 /** how far a finger goes to be a swipe */
 const SWIPE_PX = 40
 
+/** what next and previous go through: the slides not hidden (all of them, when every one is) */
+function shownOrder(meta: PresentationMeta): number[] {
+  const visible = meta.slides.filter((s) => !s.hidden).map((s) => s.index)
+  return visible.length ? visible : meta.slides.map((s) => s.index)
+}
+
+/**
+ * The slide a link leads to from slide `at`: `name` or the slide `jump` of what `data-act` says (`was`: the one seen
+ * before). Undefined where there is none to go to, also for "end show". In the show and in the view alike.
+ */
+export function linkedSlide(meta: PresentationMeta, name: string | undefined, jump: number, at: number, was: number): number | undefined {
+  const order = shownOrder(meta)
+  if (name === 'next') return order.find((i) => i > at)
+  if (name === 'previous') return [...order].reverse().find((i) => i < at)
+  if (name === 'first') return order[0]
+  if (name === 'last') return order[order.length - 1]
+  if (name === 'lastviewed') return was
+  return name === undefined && Number.isInteger(jump) && jump >= 0 && jump < meta.count ? jump : undefined
+}
+
+/** (slides by their part, not their number: a number is another slide's once one before it is deleted in a room) */
 interface Show {
-  /** the slide on the screen (its index) */
-  at: number
+  /** the slide on the screen */
+  path: string
   /** the one shown before it */
-  was: number
+  was: string
   /** after the last slide: the end screen */
   end: boolean
   blank: 'black' | 'white' | null
 }
+
+/** a show that was closed is leaving full screen */
+let leaving: Promise<void> | undefined
 
 /**
  * Full-screen slideshow, with PowerPoint's controls: ←/→/Space/PageUp/PageDown/Home/End, a number and Enter, B / W for a
@@ -33,17 +58,25 @@ interface Show {
  */
 export function Presenter({ client, meta, start, onClose }: { client: DocumentClient; meta: PresentationMeta; start: number; onClose: (slide: number) => void }) {
   const str = useStrings()
+  const name = useId()
   const ref = useRef<HTMLDivElement>(null)
-  const visible = meta.slides.filter((s) => !s.hidden).map((s) => s.index)
   // what next and previous go through. A hidden slide is shown only where it is asked for: by its number or by a link
-  const order = visible.length ? visible : meta.slides.map((s) => s.index)
+  const order = shownOrder(meta)
   const [show, setShow] = useState<Show>(() => {
     // (hidden, and none shown after it, as the spare slides at the end of a deck: that slide, which was asked for)
-    const at = order.find((i) => i >= start) ?? start
-    return { at, was: at, end: false, blank: null }
+    const path = meta.slides[order.find((i) => i >= start) ?? start]?.path ?? ''
+    return { path, was: path, end: false, blank: null }
   })
-  // (the slide list may change under a show, in a shared session)
-  const at = Math.min(show.at, meta.count - 1)
+  // The slide list may change under a show, in a shared session: the show stays with its slide. When that one is deleted
+  // it goes on with the one that took its place.
+  const found = meta.slides.findIndex((s) => s.path === show.path)
+  const stood = useRef(0)
+  const at = found >= 0 ? found : (order.find((i) => i >= stood.current) ?? order[order.length - 1])
+  const path = meta.slides[at].path
+  useEffect(() => {
+    stood.current = at
+    if (found < 0) setShow((s) => ({ ...s, path }))
+  }, [found, at, path])
   const pos = order.indexOf(at)
   const [vw, setVw] = useState({ w: window.innerWidth, h: window.innerHeight })
   const [awake, setAwake] = useState(false)
@@ -65,26 +98,44 @@ export function Presenter({ client, meta, start, onClose }: { client: DocumentCl
 
   const fullScreen = () => {
     const el = ref.current
-    if (el && document.fullscreenElement !== el) el.requestFullscreen?.().catch(() => {})
+    if (leaving) return void leaving.then(fullScreen)
+    if (el?.isConnected && el.ownerDocument.fullscreenElement !== el) el.requestFullscreen?.().catch(() => {})
   }
+  // (while the show is still in the page: the browser takes a moment to leave, and would take the next show along)
+  useLayoutEffect(() => {
+    const doc = docOf(ref.current)
+    return () => {
+      if (!doc.fullscreenElement) return
+      const out = (leaving = doc.exitFullscreen().catch(() => {}).then(() => {
+        if (leaving === out) leaving = undefined
+      }))
+    }
+  }, [])
   useEffect(() => {
     ref.current?.focus()
     fullScreen()
-    const resize = () => setVw({ w: window.innerWidth, h: window.innerHeight })
+    // (the window and the document the show is in: a frame's, when the host moved the viewer into one)
+    const doc = docOf(ref.current)
+    const win = winOf(ref.current)
+    const resize = () => setVw({ w: win.innerWidth, h: win.innerHeight })
+    resize()
     // (a browser leaves full screen to open a link in a new tab: the show goes on, as PowerPoint's does)
     // (no time limit: the event may come only when the user is back from the new tab and this one is drawn again)
+    // (the event of the show before this one: it left full screen, this one was not in it yet)
+    let full = false
     const exitFs = () => {
-      if (document.fullscreenElement) return
+      if (doc.fullscreenElement) full = true
+      if (doc.fullscreenElement || !full) return
+      full = false
       if (left.current) left.current = false
       else closeRef.current()
     }
-    window.addEventListener('resize', resize)
-    document.addEventListener('fullscreenchange', exitFs)
+    win.addEventListener('resize', resize)
+    doc.addEventListener('fullscreenchange', exitFs)
     return () => {
       clearTimeout(sleep.current)
-      window.removeEventListener('resize', resize)
-      document.removeEventListener('fullscreenchange', exitFs)
-      if (document.fullscreenElement) document.exitFullscreen().catch(() => {})
+      win.removeEventListener('resize', resize)
+      doc.removeEventListener('fullscreenchange', exitFs)
     }
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -98,7 +149,8 @@ export function Presenter({ client, meta, start, onClose }: { client: DocumentCl
   const forget = () => (typed.current = '')
   const goTo = (i: number) => {
     forget()
-    setShow((s) => ({ at: i, was: i === s.at ? s.was : s.at, end: false, blank: null }))
+    const to = meta.slides[i].path
+    setShow((s) => ({ path: to, was: to === s.path ? s.was : s.path, end: false, blank: null }))
   }
   const next = () => {
     forget()
@@ -117,17 +169,17 @@ export function Presenter({ client, meta, start, onClose }: { client: DocumentCl
   const unblank = () => setShow((s) => ({ ...s, blank: null }))
   // the keys go on being the show's when what had them (a link reached by Tab) left with its slide
   useEffect(() => {
-    if (!ref.current?.contains(document.activeElement)) ref.current?.focus()
+    if (!ref.current?.contains(docOf(ref.current).activeElement)) ref.current?.focus()
   }, [at, show.end])
 
   const act = (name: ShowJump | undefined, jump: number) => {
     if (name === 'next') next()
     else if (name === 'previous') previous()
-    else if (name === 'first') goTo(order[0])
-    else if (name === 'last') goTo(order[order.length - 1])
-    else if (name === 'lastviewed') goTo(show.was)
     else if (name === 'end') close()
-    else if (Number.isInteger(jump) && jump >= 0 && jump < meta.count) goTo(jump)
+    else {
+      const to = linkedSlide(meta, name, jump, at, meta.slides.findIndex((s) => s.path === show.was))
+      if (to !== undefined && to >= 0) goTo(to)
+    }
   }
 
   const onClick = (e: React.MouseEvent) => {
@@ -149,7 +201,7 @@ export function Presenter({ client, meta, start, onClose }: { client: DocumentCl
       return
     }
     // by touch, the left third goes back: there is no key for it on a phone
-    if (tap && e.clientX < window.innerWidth / 3) previous()
+    if (tap && e.clientX < vw.w / 3) previous()
     else next()
   }
 
@@ -242,6 +294,8 @@ export function Presenter({ client, meta, start, onClose }: { client: DocumentCl
     <div
       ref={ref}
       className="de-present"
+      role="region"
+      aria-labelledby={name}
       data-awake={awake || undefined}
       tabIndex={-1}
       onClick={onClick}
@@ -280,20 +334,26 @@ export function Presenter({ client, meta, start, onClose }: { client: DocumentCl
         wake()
       }}
     >
+      {/* the show's name, in its own language: said of the show itself it would pass to the slides' text */}
+      <span id={name} hidden lang={langOf(str)}>{str.pptx.show}</span>
       {!show.end && (
         <div style={{ width: meta.w * scale, height: meta.h * scale }}>
-          <SlideSlot key={at} client={client} index={at} meta={meta} scale={scale} live />
+          <SlideSlot key={path} client={client} index={at} meta={meta} scale={scale} live />
         </div>
       )}
-      {show.end && <div className="de-present-end">{str.pptx.endOfShow}</div>}
       {/* a hidden slide, asked for by number or link, has no place among the ones counted */}
       {!show.end && pos >= 0 && (
-        <div className="de-present-n">
+        <div className="de-present-n" aria-hidden="true">
           {pos + 1} / {order.length}
         </div>
       )}
+      {/* the end screen; before it, what a screen reader is told as the show goes on (a hidden slide goes by its own
+          number). One element, there all along: a status that comes with its text is not said */}
+      <div className={show.end ? 'de-present-end' : 'de-sr'} role="status" lang={langOf(str)}>
+        {show.end ? str.pptx.endOfShow : str.pptx.status(pos >= 0 ? pos + 1 : meta.firstNumber + at, pos >= 0 ? order.length : meta.firstNumber + meta.count - 1, str.locale)}
+      </div>
       {show.blank && <div className="de-present-blank" data-blank={show.blank} />}
-      <div className="de-show-ctls" onClick={(e) => e.stopPropagation()}>
+      <div className="de-show-ctls" lang={langOf(str)} onClick={(e) => e.stopPropagation()}>
         {control(str.pptx.previousSlide, previous, arrow(90))}
         {control(str.pptx.nextSlide, forward, arrow(-90))}
         {control(str.pptx.endShow, close, <Icon name="close" size={22} />)}

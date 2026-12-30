@@ -4,6 +4,7 @@
  */
 import { describe, expect, test } from 'bun:test'
 import type { PortablePages } from '../src/core/draw/portable'
+import type { SvgPages } from '../src/core/worker/protocol'
 import type { DrawItem, Page } from '../src/core/draw/types'
 import { MAX_COL, MAX_ROWS } from '../src/core/xlsx/limits'
 import { hfFor, nameAreas, pageSetup, pageSize, parseHeaderFooter, printNames } from '../src/core/xlsx/pagesetup'
@@ -15,6 +16,7 @@ import { FontBook } from '../src/core/font/book'
 import { Engine } from '../src/core/worker/engine'
 import { parseXml } from '../src/core/xml'
 import { testFont } from './font-builder'
+import { buildFont } from './font-tables'
 import { printBook, reportSheet, row, S, type PrintSheet } from './xlsx-print-builder'
 
 /** every printable character 1 em wide, the space half of one: widths are counted, not measured */
@@ -420,8 +422,8 @@ describe('cells drawn as the grid draws them', () => {
     expect(box('merged').h).toBe(20)
   })
 
-  test('a row is as high as its largest font, one set since the file was read too; a height the file says stays (#650)', async () => {
-    const { engine, wb } = await open([{ name: 'W', rows: row(1, ['one']) + row(2, ['two', 'x']) + row(3, ['three'], ' ht="15"') + row(4, ['four']) + row(5, ['end']) }])
+  test('a row is as high as its largest font, one set since the file was read too; a height set by hand stays (#650)', async () => {
+    const { engine, wb } = await open([{ name: 'W', rows: row(1, ['one']) + row(2, ['two', 'x']) + row(3, ['three'], ' ht="15" customHeight="1"') + row(4, ['four']) + row(5, ['end']) }])
     const heights = async () => {
       const { pages } = await workbookPages(wb, [0], opts())
       const at = ['one', 'two', 'four', 'end'].map((t) => texts(pages[0]).find((x) => x.text === t)!.y)
@@ -827,6 +829,168 @@ describe('PDF of a workbook', () => {
     expect(pages).toEqual([''])
     expect(warnings.join()).toContain('nothing to print')
   })
+})
+
+describe('pages a browser paints (`pages.svg`)', () => {
+  const ask = async (engine: Engine, o: Record<string, unknown> = {}) => (await engine.call('pages.svg', [o])) as SvgPages & { pdf?: Blob }
+  const words = (p: { svg: string }) => [...p.svg.matchAll(/<(?:text x|tspan x)="[^"]*"[^>]*>([^<]+)</g)].flatMap((m) => m[1].split(' '))
+  const viet = 'Tiếng Việt: ấ ờ đ'
+
+  /** a canvas that counts 7 px a character, where the engine looks for one */
+  async function withCanvas<T>(run: () => Promise<T>): Promise<T> {
+    const g = globalThis as { OffscreenCanvas?: unknown }
+    const was = g.OffscreenCanvas
+    g.OffscreenCanvas = class {
+      getContext = () => ({ font: '', measureText: (t: string) => ({ width: [...t].length * 7, fontBoundingBoxAscent: 9, fontBoundingBoxDescent: 3 }) })
+    }
+    try {
+      return await run()
+    } finally {
+      g.OffscreenCanvas = was
+    }
+  }
+
+  test('a PDF file when font files serve all the text; else the pages, with the files they are set in under names of their own', async () => {
+    const { engine } = await open([{ name: 'One', rows: row(1, ['Total', 'due']) }])
+    const { pdf } = await ask(engine, { pdf: true })
+    expect((await pdf!.text()).slice(0, 4)).toBe('%PDF')
+    const out = await ask(engine)
+    expect(out.pdf).toBeUndefined()
+    expect(out.platform).toEqual([])
+    expect(out.fonts).toEqual([{ family: 'de-pf0', bytes: EM, weight: 400, italic: false }])
+    expect(out.pages.map((p) => [p.w, p.h])).toEqual([[816, 1056]])
+    expect(out.pages[0].svg).toContain(`font-family="'de-pf0', sans-serif"`)
+    expect(words(out.pages[0])).toEqual(['Total', 'due'])
+  })
+
+  test('text no file serves is measured and drawn by the platform, as it is, and there is no PDF file', async () => {
+    await withCanvas(async () => {
+      const { engine, warnings } = await open([{ name: 'One', rows: row(1, [viet]) }])
+      const out = await ask(engine, { pdf: true })
+      expect(out.pdf).toBeUndefined()
+      expect(out.platform).toEqual(['Calibri'])
+      // ("T…ng" and the rest: what the file serves stays in it, the other characters in the platform's font)
+      expect(words(out.pages[0]).join('')).toBe(viet.replace(/ /g, ''))
+      expect(out.pages[0].svg).toContain('font-family="&quot;Calibri&quot;, Carlito, sans-serif"')
+      expect(out.pages[0].svg).not.toContain('?')
+      expect(warnings).toEqual([])
+    })
+  })
+
+  test('without a canvas such text is in Helvetica, and there is no PDF file either', async () => {
+    const { engine } = await open([{ name: 'One', rows: row(1, ['đồng']) }])
+    const out = await ask(engine, { pdf: true })
+    expect(out.pdf).toBeUndefined()
+    expect(out.pages[0].svg).toContain('Helvetica')
+  })
+
+  test('no PDF file of a font that may not be embedded, nor of text that a shaper is needed for', async () => {
+    for (const [bytes, text] of [
+      [buildFont({ family: 'Calibri', fsType: 0x0002, advances: [500, 600], chars: [[0x41, 1]] }), 'AAA'],
+      [buildFont({ family: 'Calibri', advances: [500, 600], chars: [[0x5d0, 1]] }), 'אאא'],
+    ] as const) {
+      const { engine } = await open([{ name: 'One', rows: row(1, [text]) }])
+      await engine.call('fonts.set', [[{ family: 'Calibri', src: bytes }]])
+      const out = await ask(engine, { pdf: true })
+      expect(out.pdf).toBeUndefined()
+      expect(out.fonts.length).toBe(1)
+    }
+  })
+
+  test('pages no PDF file can come of are not drawn past the 1,000 that are answered', async () => {
+    const breaks = Array.from({ length: 2000 }, (_, i) => `<brk id="${i + 1}" man="1"/>`).join('')
+    const rows = Array.from({ length: 2001 }, (_, i) => row(i + 1, ['đ'])).join('')
+    const { engine } = await open([{ name: 'Long', rows, tail: `<rowBreaks count="2000" manualBreakCount="2000">${breaks}</rowBreaks>` }])
+    const draw = SheetDrawer.prototype.page
+    let drawn = 0
+    SheetDrawer.prototype.page = function (i, num) {
+      drawn++
+      return draw.call(this, i, num)
+    }
+    try {
+      await withCanvas(async () => {
+        const out = await ask(engine, { pdf: true })
+        expect([out.pages.length, out.total, drawn]).toEqual([1000, 2001, 1000])
+      })
+    } finally {
+      SheetDrawer.prototype.page = draw
+    }
+  }, 30_000)
+
+  test('right-to-left text: the PDF file is written where a shaper sets it, and the pages a browser paints say which text is', async () => {
+    const { engine } = await open([{ name: 'One', rows: row(1, ['שלום עולם', 'Total']) }])
+    const chars = [...new Set('שלום עולםTotal')].map((c): [number, number] => [c.codePointAt(0)!, 1]).sort((a, b) => a[0] - b[0])
+    await engine.call('fonts.set', [[{ family: 'Calibri', src: buildFont({ family: 'Calibri', advances: [500, 600], chars }) }]])
+    // (no shaper: the browser draws it, each word an element of its own, the first word at the right)
+    const out = await ask(engine, { pdf: true })
+    expect(out.pdf).toBeUndefined()
+    const rtl = [...out.pages[0].svg.matchAll(/<text x="([\d.]+)"[^>]*direction="rtl" text-anchor="end">([^<]*)<\/text>/g)].map((m) => [m[2], Number(m[1])] as const)
+    expect(rtl.map((w) => w[0]).sort()).toEqual(['עולם', 'שלום'])
+    const at = Object.fromEntries(rtl)
+    expect(at['שלום']).toBeGreaterThan(at['עולם'])
+    engine.shaper = { shape: (_, text) => [...text].map((_, i) => ({ glyph: 1, cluster: i, advance: 600, dx: 0, dy: 0 })) }
+    await engine.call('fonts.set', [[{ family: 'Calibri', src: buildFont({ family: 'Calibri', advances: [500, 600], chars }) }]])
+    expect((await ask(engine, { pdf: true })).pdf).toBeDefined()
+  })
+
+  test("numbers and dates are written with the reader's signs, a General number giving up decimals by them too", async () => {
+    const styles = `<?xml version="1.0"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><cellXfs count="3"><xf/><xf numFmtId="4"/><xf numFmtId="14"/></cellXfs></styleSheet>`
+    const rows = '<row r="1"><c r="A1" s="1"><v>1234567.5</v></c><c r="B1" s="2"><v>45292</v></c><c r="C1"><v>3.14159265358979</v></c></row>'
+    const engine = new Engine(() => {})
+    await engine.open(await book({ sheets: [{ name: 'A', rows, head: '<cols><col min="1" max="2" width="20" customWidth="1"/></cols>' }], styles }), { name: 'book.xlsx' })
+    const shown = { decimal: ',', group: '.', date: 'dd.mm.yyyy' }
+    expect(words((await ask(engine, { shown })).pages[0])).toEqual(['1.234.567,50', '01.01.2024', expect.stringMatching(/^3,14\d*$/)])
+    expect(words((await ask(engine)).pages[0])).toEqual(['1,234,567.50', '1/1/2024', expect.stringMatching(/^3\.14\d*$/)])
+  })
+
+  test("a CSV file's columns are as wide on paper as on screen: a long number is whole", async () => {
+    await withCanvas(async () => {
+      const engine = new Engine(() => {})
+      await engine.open(new TextEncoder().encode('id,code\n123456789,1234567890123456\n87654321,x\n'), { name: 'list.csv' })
+      expect(words((await ask(engine)).pages[0])).toEqual(['id', 'code', '123456789', '1234567890123456', '87654321', 'x'])
+    })
+  })
+
+  test('pages given up before their turn are not drawn; what is asked afterwards is', async () => {
+    const { engine } = await open([{ name: 'One', rows: row(1, ['a']) }, { name: 'Two', rows: row(1, ['b']) }])
+    // (both behind a write, as after typing)
+    void engine.call('xlsx.set', [0, [{ r: 4, c: 0, v: 'x' }]])
+    const given = engine.call('pages.svg', [{}])
+    given.catch(() => {})
+    void engine.call('pages.cancel', [])
+    await expect(given).rejects.toThrow('given up')
+    expect((await ask(engine)).pages).toHaveLength(2)
+  })
+
+  test('there is a place to give pages up before each sheet is laid out', async () => {
+    const { wb } = await open([{ name: 'One', rows: row(1, ['a']) }, { name: 'Two', rows: row(1, ['b']) }])
+    let asked = 0
+    const stop = async () => {
+      if (++asked) throw new Error('given up')
+    }
+    await expect(workbookPages(wb, [1], { ...opts(), between: stop })).rejects.toThrow('given up')
+    expect(wb.sheetsData.has(1)).toBe(false)
+  })
+
+  test('the pages show the workbook as edited; `pdf` and `pages` are as before', async () => {
+    const { engine } = await open([{ name: 'One', rows: row(1, ['before']) }])
+    await engine.call('xlsx.set', [0, [{ r: 0, c: 0, input: 'after' }]])
+    expect(words((await ask(engine)).pages[0])).toEqual(['after'])
+    expect(((await engine.call('pages', [{}])) as PortablePages).pages[0].items.length).toBeGreaterThan(0)
+  })
+
+  test('more pages than a browser can hold are cut, and it says so', async () => {
+    const breaks = Array.from({ length: 2000 }, (_, i) => `<brk id="${i + 1}" man="1"/>`).join('')
+    const rows = Array.from({ length: 2001 }, (_, i) => row(i + 1, ['x'])).join('')
+    const { engine, warnings } = await open([{ name: 'Long', rows, tail: `<rowBreaks count="2000" manualBreakCount="2000">${breaks}</rowBreaks>` }])
+    const cut = await ask(engine)
+    expect([cut.pages.length, cut.total]).toEqual([1000, 2001])
+    // (the viewer tells it, each time: a warning of the engine is told once a document)
+    expect(warnings).toEqual([])
+    // (a PDF file the engine writes itself is not held by a browser as elements: all its pages)
+    const { pdf } = await ask(engine, { pdf: true })
+    expect(await pdf!.text()).toContain('/Count 2001')
+  }, 30_000)
 })
 
 /** the items of a page, groups counted and the items in them */

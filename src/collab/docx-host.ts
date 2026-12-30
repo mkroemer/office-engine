@@ -3,6 +3,7 @@
  * `compact` (snapshots, the arbiter's fingerprint). DOCX edits are made by the editor (its model, then the paragraphs
  * it writes to the worker): a history is applied by one, as on every collaborator's copy.
  */
+import type { DocxMeta } from '../core/docx/types'
 import type { DocumentClient } from '../core/worker/client'
 import { DocxEditor, type DocState } from '../react/docx/DocxEditor'
 import { getHost, registerHost } from './hosts'
@@ -16,11 +17,16 @@ export async function docxHost(client: DocumentClient): Promise<DocxHost> {
   const offBlocks = client.on('docx:blocks', (b) => st.blocks.push(...b))
   let offDone = () => {}
   const done = new Promise<void>((resolve) => (offDone = client.on('docx:done', () => resolve())))
+  // (which tracked changes are moves: a review of them is made from the document, see docx-moves.ts)
+  let moves: DocxMeta | undefined
+  const offMeta = client.on('docx:meta', (m) => m.final && (moves = m))
   void client.call('docx.start')
   await done
   offBlocks()
   offDone()
+  offMeta()
   const host: DocxHost = { editor: new DocxEditor(client, st, () => {}), st }
+  if (moves) host.editor.movesRead(moves)
   registerHost(client, 'docx', host)
   return host
 }

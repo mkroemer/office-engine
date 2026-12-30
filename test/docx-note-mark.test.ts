@@ -29,7 +29,7 @@ describe('a note with a mark of its own', () => {
     expect(shown(d)).toBe('A1 B† C2 D3x E*')
     expect(shown(d, 1)).toBe('F‡ Gi')
     expect(docxToText(d.st.blocks)).toContain('A1 B† C2 D3x E*')
-    expect(docxToMarkdown(d.st.blocks)).toContain('A1 B† C2 D3x E\\*')
+    expect(docxToMarkdown(d.st.blocks)).toContain('A<sup>1</sup> B<sup>†</sup> C<sup>2</sup> D<sup>3x</sup> E<sup>\\*</sup>')
     expect(docxToHtml(d.st.blocks)).toContain('B<sup>†</sup> C<sup>2</sup>')
   })
 
@@ -169,7 +169,7 @@ describe('a note with a mark of its own', () => {
     d = await suggest('†', 4, 4, t('Next'))
     d.ed.input.lastSel = { a: { pa: '0', o: 4 }, f: { pa: '1', o: 2 } }
     opDelete(d.ed, d.ed.input.lastSel)
-    expect(struck(d)).toMatch(/^One~\^† two.*~xt$/)
+    expect([struck(d), (d.st.blocks[1] as Paragraph).runs.map((r) => ((r.tc ? '-' : '') + ('text' in r ? r.text : ''))).join('|')]).toEqual(['One~^† two~', '-Ne|xt'])
   })
 
   test('Track changes: accepted, both are gone; rejected or undone, both are back', async () => {

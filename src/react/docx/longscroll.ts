@@ -49,6 +49,13 @@ export class ScrollMap {
     return this.maxTop > 0 && this.maxY > this.maxTop
   }
 
+  /** whether the box is at an end of its range with more of the document that way: no scroll of it shows the rest */
+  stuck(end = this.top >= this.last): boolean {
+    if (!this.capped) return false
+    const y = this.top + this.off
+    return (this.top <= 0 && y > 0.5) || (end && y < this.maxY - 0.5)
+  }
+
   /** the last whole scroll position */
   private get last(): number {
     return Math.floor(this.maxTop)
@@ -115,8 +122,7 @@ export class ScrollMap {
     if (!this.capped) return false
     // (a whole pixel of the document: the pages are not drawn at a fraction of one for it)
     if (Math.abs(d) > Math.max(this.view, JUMP) && !drawn()) this.off = (end ? this.maxY : Math.round(this.place(top))) - top
-    const y = top + this.off
-    return (top <= 0 && y > 0.5) || (end && y < this.maxY - 0.5)
+    return this.stuck(end)
   }
 
   /**
@@ -162,8 +168,8 @@ export interface LongScroll {
   /** how much higher the pages are drawn in the box than they are in the document: 0 until the document is longer than the box scrolls over */
   off: number
   map: ScrollMap
-  /** scrolls to the place `y` of the document */
-  to(y: number): void
+  /** scrolls to the place `y` of the document; `sync`: the view is drawn for it before the next paint */
+  to(y: number, sync?: boolean): void
   /** scrolls by `delta` pixels of the document */
   by(delta: number): void
   /** the place shown now, by the element's own scroll position (the view may not be drawn for it yet) */
@@ -173,9 +179,9 @@ export interface LongScroll {
 /**
  * The scroll position of the box a document is paged in, batched to animation frames like `useScroll`, and the place
  * of the document it shows: the same number until the document is longer than a browser lets a box scroll (`ScrollMap`).
- * `pages`: a selector of the pages drawn in the box.
+ * `pages`: a selector of the pages drawn in the box; none for a box that draws what shows from the place alone.
  */
-export function useLongScroll(ref: React.RefObject<HTMLElement | null>, pages: string): LongScroll {
+export function useLongScroll(ref: React.RefObject<HTMLElement | null>, pages?: string): LongScroll {
   const map = useMemo(() => new ScrollMap(), [])
   const [pos, setPos] = useState({ x: 0, y: 0, off: 0 })
   const [el, setEl] = useState<HTMLElement | null>(null)
@@ -196,6 +202,13 @@ export function useLongScroll(ref: React.RefObject<HTMLElement | null>, pages: s
     if (e && top !== null) {
       set(e, top)
       read()
+    } else if (e && map.capped && Math.abs(e.scrollTop - map.top) < 1 && map.stuck(e.scrollTop >= e.scrollHeight - e.clientHeight - 1)) {
+      // (the document grew past a box that is at an end of its range: no scroll would tell. Not while a scroll is on
+      // its way to the map: it says so itself)
+      const home = map.settle()
+      if (home === null) return
+      set(e, home)
+      read()
     }
   })
   useEffect(() => {
@@ -212,7 +225,7 @@ export function useLongScroll(ref: React.RefObject<HTMLElement | null>, pages: s
     /** true when a page that is drawn is in the box */
     const drawn = () => {
       const box = el.getBoundingClientRect()
-      for (const p of el.querySelectorAll(pages)) {
+      for (const p of pages ? el.querySelectorAll(pages) : []) {
         const r = p.getBoundingClientRect()
         if (r.bottom > box.top && r.top < box.bottom) return true
       }
@@ -239,11 +252,11 @@ export function useLongScroll(ref: React.RefObject<HTMLElement | null>, pages: s
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [el, map])
-  const to = (y: number) => {
+  const to = (y: number, sync?: boolean) => {
     const e = ref.current
     if (!e) return
     // a short document: the scroll position is the place, and the view follows the scroll event
-    if (!map.capped) return void (e.scrollTop = clamp(y, 0, map.maxY))
+    if (!map.capped && !sync) return void (e.scrollTop = clamp(y, 0, map.maxY))
     set(e, map.to(y))
     read()
   }

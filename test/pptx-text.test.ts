@@ -3,12 +3,17 @@
  * symbol characters, centred and turned text, compound lines and the table styles PowerPoint has built in (#267).
  */
 import { describe, expect, test } from 'bun:test'
+import { strFromU8, strToU8, unzipSync, unzlibSync, zipSync } from 'fflate'
 import type { DrawItem, Matrix } from '../src/core/draw/types'
+import { pageToSvg } from '../src/core/draw/svg'
+import { writePdf } from '../src/core/pdf/writer'
+import { png } from '../src/core/pptx/shadow'
 import { multiply } from '../src/core/draw/path'
 import { FontBook } from '../src/core/font/book'
 import { stdWidth } from '../src/core/draw/stdfont'
 import type { MNode } from '../src/core/math/tex'
 import { slidePage } from '../src/core/pptx/draw'
+import { frameOfText } from '../src/core/pptx/textframe'
 import type { SlideEl, SlideModel, TextBody, TRun } from '../src/core/pptx/types'
 import { buildFont } from './font-tables'
 import { symbolShown, symbolToUnicode } from '../src/core/symbol'
@@ -226,14 +231,15 @@ describe('#263: alignment marks, alphabets, boxes and limits', () => {
   const r = (t: string, pr = '') => `<m:r>${pr ? `<m:rPr>${pr}</m:rPr>` : ''}<m:t>${t}</m:t></m:r>`
   const sty = (v: string) => `<m:sty m:val="${v}"/>`
   const scr = (v: string) => `<m:scr m:val="${v}"/>`
-  const drawnAs = async (omml: string) => ml((await runsOf(equation(omml)))[0].math!).slice('<math>'.length, -'</math>'.length)
+  const drawnAs = async (omml: string) => ml((await runsOf(equation(omml)))[0].math!).slice('<math>'.length, -'</math>'.length).replace(/ class="tex-[^"]*"/g, '') // (the classes beside the styles: math.test.ts)
 
   test('the rows of an equation array are split at "&", right and left in turn', async () => {
     const got = await drawnAs(`<m:eqArr><m:e>${r('a&amp;=b')}</m:e><m:e>${r('&amp;=d&amp;e&amp;=f')}</m:e></m:eqArr>`)
     expect(got).not.toContain('&')
     expect(got).toStartWith('<mtable columnalign="right left right left" columnspacing="0em 2em">')
-    expect(got.match(/<mtd columnalign="right">/g)).toHaveLength(4)
-    expect(got).toContain('<mtr><mtd columnalign="right"><mi>a</mi></mtd><mtd columnalign="left"><mrow><mo>=</mo><mi>b</mi></mrow></mtd>')
+    expect(got.match(/<mtd columnalign="right"/g)).toHaveLength(4)
+    // (the sides and the room between pairs are CSS too: Chromium reads no `columnalign`)
+    expect(got).toContain('<mtr><mtd columnalign="right" style="text-align:right;padding-left:0;padding-right:0"><mi>a</mi></mtd><mtd columnalign="left" style="text-align:left;padding-left:0;padding-right:0"><mrow><mo>=</mo><mi>b</mi></mrow></mtd>')
     // without a mark it is one column, and a literal "&" is a character
     expect(await drawnAs(`<m:eqArr><m:e>${r('a')}</m:e></m:eqArr>`)).toBe('<mtable><mtr><mtd><mi>a</mi></mtd></mtr></mtable>')
     expect(await drawnAs(r('&amp;', '<m:lit/>'))).toContain('&')
@@ -242,8 +248,8 @@ describe('#263: alignment marks, alphabets, boxes and limits', () => {
   test('bold and other alphabets are their own characters, a box is drawn, and limits stand by their operator', async () => {
     expect(await drawnAs(r('v', sty('b')) + r('x', sty('bi')))).toBe('<mi>𝐯</mi><mi>𝒙</mi>')
     expect(await drawnAs(r('R', scr('double-struck')) + r('B', scr('script')) + r('g', scr('fraktur')) + r('1', sty('b')))).toBe('<mi>ℝ</mi><mi>ℬ</mi><mi>𝔤</mi><mn>𝟏</mn>')
-    expect(await drawnAs(`<m:borderBox><m:e>${r('b')}</m:e></m:borderBox>`)).toBe('<menclose notation="box"><mi>b</mi></menclose>')
-    expect(await drawnAs(`<m:borderBox><m:borderBoxPr><m:hideTop m:val="1"/><m:hideLeft m:val="1"/><m:hideRight m:val="1"/></m:borderBoxPr><m:e>${r('b')}</m:e></m:borderBox>`)).toBe('<menclose notation="bottom"><mi>b</mi></menclose>')
+    expect(await drawnAs(`<m:borderBox><m:e>${r('b')}</m:e></m:borderBox>`)).toBe('<mrow style="border:0.06em solid;padding:0.15em"><mi>b</mi></mrow>')
+    expect(await drawnAs(`<m:borderBox><m:borderBoxPr><m:hideTop m:val="1"/><m:hideLeft m:val="1"/><m:hideRight m:val="1"/></m:borderBoxPr><m:e>${r('b')}</m:e></m:borderBox>`)).toBe('<mrow style="border-bottom:0.06em solid;padding-bottom:0.15em"><mi>b</mi></mrow>')
     const nary = (chr: string, loc = '') => `<m:nary><m:naryPr><m:chr m:val="${chr}"/>${loc ? `<m:limLoc m:val="${loc}"/>` : ''}</m:naryPr><m:sub>${r('0')}</m:sub><m:sup>${r('1')}</m:sup><m:e>${r('x')}</m:e></m:nary>`
     expect(await drawnAs(nary('∫'))).toContain('<msubsup>')
     expect(await drawnAs(nary('∮'))).toContain('<msubsup>')
@@ -285,6 +291,26 @@ describe('#267: smaller properties of text and lines', () => {
     expect(d.text.map((x) => x.s)).toEqual(['✓'])
   })
 
+  test('ordinary letters of a run whose own font is Symbol are its Greek letters and signs, in the PDF too (#829)', async () => {
+    const own = '<a:latin typeface="Symbol" pitchFamily="18" charset="2"/>'
+    const slide = shape(
+      para(run('a b £ S p', '', own)) +
+        para(run('\uf061 \uf062 \uf0a3 \uf053 \uf070', '', own)) +
+        // Greek and signs typed as such stay; `a:sym` over a text font says nothing of its letters
+        para(run('α ≤ 10', '', own)) +
+        para(run('a \uf061', '', '<a:latin typeface="Body"/><a:sym typeface="Symbol"/>')) +
+        para(run('b', '', '<a:latin typeface="Body"/>'), '<a:pPr><a:buFont typeface="Wingdings"/><a:buChar char="§"/></a:pPr>') +
+        para(run('l x', '', '<a:latin typeface="Wingdings"/>')),
+    )
+    const t = await read(slide)
+    expect(t.paras.map((p) => p.runs[0].symText)).toEqual([true, true, true, undefined, undefined, true])
+    // (the model keeps the file's characters)
+    expect(t.paras[0].runs[0].text).toBe('a b £ S p')
+    expect(t.paras[4].bullet?.text).toBe('▪')
+    const d = await drawn(slide)
+    expect(d.text.map((x) => x.s).join('|')).toBe('α β ≤ Σ π|α β ≤ Σ π|α ≤ 10|a α|▪|b|● ⌧')
+  })
+
   test('a PDF given the symbol font has its glyphs, of the text and of bullets; else those of a font that shows them', async () => {
     const family = (name: string, chars: string) => ({ family: name, src: buildFont({ family: name, advances: [1000, ...[...chars].map(() => 1000)], chars: [...chars].map((c, i) => [c.codePointAt(0)!, i + 1] as [number, number]) }) })
     const SYM = '<a:sym typeface="Wingdings"/>'
@@ -299,6 +325,12 @@ describe('#267: smaller properties of text and lines', () => {
       const d = await drawn(shape(para(run(all, '', `<a:sym typeface="${f}"/>`))), new FontBook([family(f, all)]))
       expect([f, d.text.map((x) => x.s).join('')]).toEqual([f, all])
     }
+  })
+
+  test('Wingdings pointing hand, cancer and star keep their glyphs', () => {
+    // the pointing hand is 0x46, the cancer sign 0x61, the star 0xAC
+    expect(symbolShown('\uf046\uf061\uf0ac', 'Wingdings')).toBe('☞♋✶')
+    expect(symbolToUnicode('\uf046 \uf0ac \uf061', 'Wingdings')).toBe('☞ ✶ ♋')
   })
 
   test('the PDF spaces letters, draws small capitals smaller and the underline kinds', async () => {
@@ -453,5 +485,195 @@ describe('editing keeps what the source says and writes nothing inherited', () =
     expect((await t.paras())[0]).not.toContain('a14:m')
     t.e.undo()
     expect((await t.paras())[0]).toContain(equation(E_MC2))
+  })
+})
+
+describe('outlines, gradients and underline colors of text (#886)', () => {
+  const grad = '<a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs><a:gs pos="100000"><a:srgbClr val="0000FF"/></a:gs></a:gsLst><a:lin ang="0"/></a:gradFill>'
+  const red = '<a:solidFill><a:srgbClr val="C00000"/></a:solidFill>'
+  const lst = `<a:lvl1pPr><a:defRPr><a:ln w="19050">${red}</a:ln><a:noFill/></a:defRPr></a:lvl1pPr>`
+  const slide = shape(
+    para(
+      run('open', '', `<a:ln w="19050">${red}</a:ln><a:noFill/>`) +
+        run('grad', '', grad) +
+        run('under', ' u="sng"', `<a:uFill>${red}</a:uFill>`) +
+        run('line', ' u="sng"', `<a:uLn w="12700">${red}</a:uLn>`) +
+        run('text', ' u="sng"', `<a:uFillTx/>`) +
+        run('plain'),
+    ),
+  )
+
+  test('are read, what a run says taking the place of what it inherits', async () => {
+    const runs = (await read(slide)).paras[0].runs
+    expect(runs.map((r) => [r.line, r.hollow, r.grad, r.uColor, r.color])).toEqual([
+      [{ w: 2, c: '#c00000' }, true, undefined, undefined, '#000000'],
+      [undefined, undefined, 'linear-gradient(90deg, #ff0000 0%, #0000ff 100%)', undefined, '#ff0000'],
+      [undefined, undefined, undefined, '#c00000', '#000000'],
+      [undefined, undefined, undefined, '#c00000', '#000000'],
+      [undefined, undefined, undefined, undefined, '#000000'],
+      [undefined, undefined, undefined, undefined, '#000000'],
+    ])
+    const inherited = (await read(shape(para(run('a') + run('b', '', red) + run('c', '', `${grad}<a:uFillTx/>`) + run('d', '', '<a:ln><a:noFill/></a:ln>')), { lst }))).paras[0].runs
+    expect(inherited.map((r) => [!!r.line, r.hollow, !!r.grad])).toEqual([
+      [true, true, false],
+      [true, undefined, false],
+      [true, undefined, true],
+      [false, true, false],
+    ])
+  })
+
+  test('are drawn in the PDF', async () => {
+    const family = { family: 'Body', src: buildFont({ family: 'Body', advances: [1000, ...[...'abcdefghijklmnopqrstuvwxyz'].map(() => 1000)], chars: [...'abcdefghijklmnopqrstuvwxyz'].map((c, i) => [c.codePointAt(0)!, i + 1] as [number, number]) }) }
+    const page = await slidePage(await (await open(slide)).slide(), { fonts: new FontBook([family]), part: async () => null })
+    const texts: Extract<DrawItem, { t: 'text' }>[] = []
+    const unders: unknown[] = []
+    const walk = (items: DrawItem[]) => {
+      for (const it of items) {
+        if (it.t === 'group') walk(it.items)
+        else if (it.t === 'text') texts.push(it)
+        else if (it.t === 'path' && it.fill?.t === 'color' && it.fill.color.r === 192) unders.push(it)
+      }
+    }
+    walk(page.items)
+    expect(texts[0]).toMatchObject({ text: 'open', fill: { a: 0 }, outline: { width: 2, color: { r: 192 } } })
+    expect(texts[1]).toMatchObject({ text: 'grad', paint: { t: 'linear' } })
+    expect(unders).toHaveLength(2)
+    const pdf = new TextDecoder('latin1').decode(await writePdf([page]))
+    // (the page's content is deflated: inflate it)
+    const bytes = await writePdf([page])
+    const at = (s: string, from: number) => pdf.indexOf(s, from)
+    let content = ''
+    for (let i = at('stream\n', 0); i >= 0; i = at('stream\n', at('endstream', i) + 9)) {
+      try {
+        content += new TextDecoder('latin1').decode(unzlibSync(bytes.subarray(i + 7, at('\nendstream', i))))
+      } catch {}
+    }
+    expect(content).toContain('1 Tr')
+    expect(content).toContain('7 Tr')
+    expect(pageToSvg(page)).toContain('stroke-width="2"')
+  })
+})
+
+describe('picture bullets (#887)', () => {
+  const blip = '<a:buBlip><a:blip r:embed="rIdB"/></a:buBlip>'
+  const hung = 'marL="457200" indent="-457200"'
+  const rows = (w: number, h: number) => png(w, h, new Uint8Array(h * (1 + w * 4)).fill(255).map((v, i) => (i % (1 + w * 4) ? v : 0)))
+
+  /** the deck, the master's body text bulleted with its own `rIdB`: another picture than the slide's */
+  async function deck(shapes: string) {
+    const built = await buildDeck({ els: [[2, shapes]], rels: [['rIdB', 'image', '../media/b.png']], parts: {}, types: {} })
+    const z = unzipSync(new Uint8Array(await built.arrayBuffer()))
+    const master = 'ppt/slideMasters/slideMaster1.xml'
+    z[master] = strToU8(strFromU8(z[master]).replace(/(<p:bodyStyle>\s*<a:lvl1pPr[^>]*>.*?)<a:bu(Char|None)[^>]*\/>/s, `$1${blip}`))
+    const rels = 'ppt/slideMasters/_rels/slideMaster1.xml.rels'
+    z[rels] = strToU8(strFromU8(z[rels]).replace('</Relationships>', '<Relationship Id="rIdB" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/m.png"/></Relationships>'))
+    z['ppt/media/b.png'] = (await rows(10, 10)) as Uint8Array<ArrayBuffer>
+    z['ppt/media/m.png'] = (await rows(20, 10)) as Uint8Array<ArrayBuffer>
+    return { file: new Blob([zipSync(z) as Uint8Array<ArrayBuffer>]), parts: z }
+  }
+
+  const own = shape(para(run('Picture', ' sz="2800"'), `<a:pPr ${hung}>${blip}</a:pPr>`) + para(run('Text', ' sz="2800"'), `<a:pPr ${hung}><a:buChar char="•"/></a:pPr>`))
+  const inherited = `<p:sp><p:nvSpPr><p:cNvPr id="3" name="body"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="99"/></p:nvPr></p:nvSpPr><p:spPr>${XFRM}</p:spPr><p:txBody><a:bodyPr/><a:lstStyle/>${para(run('Inherited'))}</p:txBody></p:sp>`
+
+  test('are the picture of the part that names it, and the paragraph is a bulleted one', async () => {
+    const m = await (await open((await deck(own + inherited)).file)).slide()
+    const paras = m.els.flatMap((e) => (e.t === 'shape' && e.sid && e.text ? e.text.paras : []))
+    expect(paras.map((p) => [p.buKind, p.bullet?.text, p.bullet?.img])).toEqual([
+      ['bullet', '•', 'ppt/media/b.png'],
+      ['bullet', '•', undefined],
+      ['bullet', '•', 'ppt/media/m.png'],
+    ])
+  })
+
+  test('are drawn in the PDF where the bullet is, the text in line with that after a text bullet', async () => {
+    const { file, parts } = await deck(own)
+    const page = await slidePage(await (await open(file)).slide(), { fonts: new FontBook([]), part: async (n) => parts[n] ?? null })
+    const images: Extract<DrawItem, { t: 'image' }>[] = []
+    const texts: Extract<DrawItem, { t: 'text' }>[] = []
+    const walk = (items: DrawItem[]) => {
+      for (const it of items) {
+        if (it.t === 'group') walk(it.items)
+        else if (it.t === 'image') images.push(it)
+        else if (it.t === 'text') texts.push(it)
+      }
+    }
+    walk(page.items)
+    const [first, second] = ['Picture', 'Text'].map((s) => texts.find((t) => t.text === s)!)
+    expect(first.x).toBeCloseTo(second.x, 5)
+    expect(images.length).toBe(1)
+    // 0.7 of the text's size high (28 pt), square as its picture is, on the text's baseline
+    const h = (0.7 * 28 * 4) / 3
+    expect([images[0].w, images[0].h, images[0].x].map(Math.round)).toEqual([h, h, first.x - 48].map(Math.round))
+    expect(images[0].y + images[0].h).toBeCloseTo(first.y, 1)
+    expect(texts.filter((t) => t.text === '•').length).toBe(1)
+  })
+})
+
+describe('auto-numbered lists (#691)', () => {
+  const num = (type: string, lvl = 0, attrs = '') => `<a:pPr lvl="${lvl}"><a:buAutoNum type="${type}"${attrs}/></a:pPr>`
+  const bullet = (lvl = 0) => `<a:pPr lvl="${lvl}"><a:buChar char="•"/></a:pPr>`
+  const numbers = async (...list: string[]) =>
+    (await read(shape(list.map((pPr) => para(run('x'), pPr)).join('')))).paras.map((p) => p.bullet?.text)
+
+  test('start again under a new bullet, and with another scheme or start number', async () => {
+    const two = [num('arabicPeriod', 1), num('arabicPeriod', 1)]
+    expect(await numbers(bullet(), ...two, bullet(), ...two)).toEqual(['•', '1.', '2.', '•', '1.', '2.'])
+    expect(await numbers(num('arabicPeriod'), num('arabicPeriod'), num('alphaLcPeriod'), num('alphaLcPeriod'))).toEqual(['1.', '2.', 'a.', 'b.'])
+    const five = num('arabicPeriod', 0, ' startAt="5"')
+    expect(await numbers(num('arabicPeriod'), num('arabicPeriod'), five, five)).toEqual(['1.', '2.', '5.', '6.'])
+    // a bullet deeper down is no end of the list above it, and an empty paragraph with a bullet ends none
+    expect(await numbers(num('arabicPeriod'), bullet(1), num('arabicPeriod'))).toEqual(['1.', '•', '2.'])
+    const paras = (await read(shape(para(run('a'), num('arabicPeriod')) + para('', bullet()) + para(run('b'), num('arabicPeriod'))))).paras
+    expect(paras[2].bullet?.text).toBe('2.')
+  })
+
+  test('are written in the digits of their scheme, and in plain ones in a PDF no font serves', async () => {
+    const types = ['circleNumDbPlain', 'circleNumWdBlackPlain', 'arabicDbPeriod', 'thaiNumPeriod', 'hindiNumParenR', 'ea1JpnChsDbPeriod', 'ea1ChsPlain']
+    expect(await numbers(...types.map((t) => num(t, 0, ' startAt="11"')))).toEqual(['⑪', '⓫', '１１．', '๑๑.', '११)', '十一．', '十一'])
+    expect(await numbers(num('circleNumDbPlain', 0, ' startAt="21"'), num('ea1ChsPlain', 0, ' startAt="120"'), num('ea1ChsPlain', 0, ' startAt="20"'))).toEqual(['21', '120', '二十'])
+    const { text } = await drawn(shape(['circleNumDbPlain', 'circleNumWdBlackPlain', 'arabicDbPeriod', 'thaiNumPeriod'].map((t) => para(run('x'), num(t, 0, ' startAt="12"'))).join('')))
+    expect(text.map((t) => t.s).filter((s) => s !== 'x')).toEqual(['12', '12', '12.', '12.'])
+  })
+})
+
+describe('the text rectangle of a shape (#827)', () => {
+  const sp = (geom: string, { flip = '', body = '' } = {}) =>
+    `<p:sp><p:nvSpPr><p:cNvPr id="2" name="s"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm${flip}><a:off x="0" y="0"/><a:ext cx="3810000" cy="1905000"/></a:xfrm>${geom}</p:spPr>` +
+    `<p:txBody><a:bodyPr lIns="0" tIns="0" rIns="0" bIns="0"${body}/><a:lstStyle/>${para(run('x', ' sz="1500"'))}</p:txBody></p:sp>`
+  const prst = (name: string) => `<a:prstGeom prst="${name}"><a:avLst/></a:prstGeom>`
+  const custom = (rect: string) => `<a:custGeom><a:avLst/><a:gdLst/>${rect}<a:pathLst><a:path w="100" h="100"><a:moveTo><a:pt x="0" y="0"/></a:moveTo><a:lnTo><a:pt x="100" y="100"/></a:lnTo></a:path></a:pathLst></a:custGeom>`
+  const margins = async (xml: string) => {
+    const el = (await (await open(xml)).slide()).els.find((e) => e.t === 'shape' && e.sid === 2) as Extract<SlideEl, { t: 'shape' }>
+    return frameOfText(el)?.map(Math.round)
+  }
+
+  test('is that of its preset or its own, mirrored with the outline', async () => {
+    // (a box 400 × 200; the right triangle keeps its text low on the left)
+    expect(await margins(sp(prst('rect')))).toBeUndefined()
+    expect(await margins(sp(prst('ellipse')))).toEqual([59, 29, 59, 29])
+    expect(await margins(sp(prst('rtTriangle')))).toEqual([33, 117, 167, 17])
+    // either flip swaps the sides (a vertical one turns the text round too), both swap them back
+    expect(await margins(sp(prst('rtTriangle'), { flip: ' flipH="1"' }))).toEqual([167, 117, 33, 17])
+    expect(await margins(sp(prst('rtTriangle'), { flip: ' flipV="1"' }))).toEqual([167, 117, 33, 17])
+    expect(await margins(sp(prst('rtTriangle'), { flip: ' flipH="1" flipV="1"' }))).toEqual([33, 117, 167, 17])
+    expect(await margins(sp(custom('<a:rect l="381000" t="190500" r="r" b="b"/>')))).toEqual([40, 20, 0, 0])
+    // what is no rectangle inside the box is the whole box
+    for (const bad of ['<a:rect l="r" t="0" r="0" b="b"/>', '<a:rect l="9999999999" t="0" r="1e308" b="b"/>', '<a:rect l="nonsense" t="t" r="r" b="b"/>', ''])
+      expect(await margins(sp(custom(bad)))).toBeUndefined()
+  })
+
+  test('is where the PDF sets the text, also turned on its side', async () => {
+    const at = async (geom: string, body = '') => {
+      const { text } = await drawn(sp(geom, { body }))
+      return [Math.round(text[0].x), Math.round(text[0].y)]
+    }
+    const rect = '<a:rect l="381000" t="190500" r="r" b="b"/>'
+    const [x0, y0] = await at(custom('<a:rect l="0" t="0" r="r" b="b"/>'))
+    expect(await at(custom(rect))).toEqual([x0 + 40, y0 + 20])
+    // vertical text starts at the top right: the margin above moves it down, one on the right would move it left
+    for (const [vert, dx, dy] of [['vert', 0, 20], ['vert270', 40, 0]] as const) {
+      const [x, y] = await at(custom('<a:rect l="0" t="0" r="r" b="b"/>'), ` vert="${vert}"`)
+      expect(await at(custom(rect), ` vert="${vert}"`)).toEqual([x + dx, y + dy])
+    }
   })
 })

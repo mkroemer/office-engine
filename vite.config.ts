@@ -1,10 +1,12 @@
 import react from '@vitejs/plugin-react'
 import { defineConfig } from 'vite'
+import { buildInfo } from './scripts/build-info.ts'
 import { thirdPartyLicenses } from './scripts/third-party-licenses.ts'
 
 // Library build: ESM, React external, worker inlined (no extra asset to host).
 export default defineConfig({
   plugins: [react(), thirdPartyLicenses()],
+  define: buildInfo(),
   build: {
     outDir: 'dist',
     emptyOutDir: false,

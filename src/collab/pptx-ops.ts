@@ -3,8 +3,8 @@ import type { TextSize } from '../core/pptx/fit'
 import type { PParaSpec, ShapeOp } from '../core/pptx/types'
 
 export type PSlideOp =
-  | { op: 'add'; after: string | null; layout?: 'title' | 'content' | 'blank' }
-  | { op: 'duplicate'; path: string }
+  | { op: 'add'; after: string | null; layout?: string }
+  | { op: 'duplicate'; path: string; after?: string | null }
   | { op: 'delete'; path: string }
   | { op: 'move'; path: string; to: number }
   | { op: 'hide'; path: string; hidden: boolean }
@@ -19,8 +19,12 @@ import type { CommentOp } from './comments'
 export interface PRec {
   path: string
   shapes: [key: string, before: string | null, after: string | null][]
+  /** individual table cells (`a:tc`) changed when the rest of the graphic frame stayed the same */
+  cells?: [key: string, r: number, c: number, before: string, after: string][]
   order?: { before: string[]; after: string[] }
   bg?: { before: string | null; after: string | null }
+  /** the part of the slide's layout */
+  layout?: { before: string | null; after: string | null }
 }
 
 /**
@@ -41,7 +45,7 @@ export type POp =
   | { t: 'text'; id: string; slide: string; sid: number; cell?: [number, number]; paras?: PParaSpec[]; xml?: string[]; size?: TextSize }
   /** shape edits; an inserted picture refers to its image by `key`, and by the part that holds it (`media`) */
   | { t: 'shapes'; id: string; slide: string; ops: (ShapeOp & { key?: string; media?: string })[] }
-  | { t: 'image'; id: string; key: string; slide: string; bytes: Uint8Array; ext: string }
+  | { t: 'image'; id: string; key: string; slide: string; bytes: Uint8Array; ext: string; svg?: Uint8Array }
   | { t: 'slides'; id: string; op: PSlideOp }
   /**
    * Puts the slide touched by op `target` back to its state before (`prev`) / after (`next`) it. `rec`: what `target`
@@ -54,7 +58,7 @@ export type POp =
 const MAX_SHAPE_ID = 0x7fffffff
 
 /**
- * The id of a shape about to be inserted or duplicated, chosen once by whoever creates it (the client making the edit,
+ * The id of a shape about to be inserted or duplicated, or of a new group, chosen once by whoever creates it (the client making the edit,
  * before the operation is shared) and carried in the operation: every replica, a rebase and `compact` use it. Counted
  * up on each replica (the slide's largest id + 1) two people inserting at once both got 4, and the next edit of one
  * of them ("move my new shape") hit the other's shape after the merge. 31 random bits: practically unique on a slide
@@ -71,6 +75,7 @@ export function newShapeId(): number {
 export function readableRec(x: unknown): x is PRec {
   const str = (v: unknown) => typeof v === 'string'
   const strOrNull = (v: unknown) => v === null || str(v)
+  const idx = (v: unknown) => typeof v === 'number' && Number.isInteger(v) && v >= 0
   // (`every` passes over the holes of a sparse list, which the codec carries: see each entry)
   const list = (v: unknown, is: (v: unknown) => boolean) => Array.isArray(v) && Array.from(v).every(is)
   const sides = (v: unknown, is: (v: unknown) => boolean) => !!v && typeof v === 'object' && is((v as { before?: unknown }).before) && is((v as { after?: unknown }).after)
@@ -80,8 +85,10 @@ export function readableRec(x: unknown): x is PRec {
     typeof r === 'object' &&
     str(r.path) &&
     list(r.shapes, (s) => Array.isArray(s) && str(s[0]) && strOrNull(s[1]) && strOrNull(s[2])) &&
+    (!r.cells || list(r.cells, (c) => Array.isArray(c) && str(c[0]) && idx(c[1]) && idx(c[2]) && str(c[3]) && str(c[4]))) &&
     (!r.order || sides(r.order, (l) => list(l, str))) &&
-    (!r.bg || sides(r.bg, strOrNull))
+    (!r.bg || sides(r.bg, strOrNull)) &&
+    (!r.layout || sides(r.layout, strOrNull))
   )
 }
 
@@ -89,7 +96,10 @@ export function readableRec(x: unknown): x is PRec {
  * Whether a record holds a shape or a background that jumps to a slide (a link, a zoom): with a slide deleted it may
  * name one that is no more, and putting it back would leave the file naming nothing.
  */
-export const jumps = (rec: PRec): boolean => [...rec.shapes.flatMap(([, before, after]) => [before, after]), rec.bg?.before, rec.bg?.after].some((x) => !!x && /hlinksldjump|sldZm|sectionZm|summaryZm/.test(x))
+export const jumps = (rec: PRec): boolean =>
+  [...rec.shapes.flatMap(([, before, after]) => [before, after]), ...(rec.cells?.flatMap(([, , , before, after]) => [before, after]) ?? []), rec.bg?.before, rec.bg?.after].some(
+    (x) => !!x && /hlinksldjump|sldZm|sectionZm|summaryZm/.test(x),
+  )
 
 export function transformP(op: POp, prior: POp): POp | null {
   if (prior.t === 'slides' && prior.op.op === 'delete') {

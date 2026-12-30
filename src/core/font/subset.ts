@@ -15,6 +15,8 @@ export interface FontSubset {
   bytes: Uint8Array<ArrayBuffer>
   /** glyph of the font → glyph of the subset. Glyph 0 (the "missing glyph") is always kept, as 0 */
   glyphs: Map<number, number>
+  /** where the copies asked for are in the subset: copy `i` is its glyph `copies + i` */
+  copies: number
   outlines: 'glyf' | 'cff'
   /** PostScript outlines: the CFF table alone, which is what a PDF embeds for them (`FontFile3`, `CIDFontType0C`) */
   cff?: Uint8Array
@@ -122,7 +124,7 @@ function commonTables(font: Font, kept: number[], chars: [number, number][], gly
   return tables
 }
 
-function subsetGlyf(font: Font, used: Iterable<number>, chars: [number, number][]): FontSubset {
+function subsetGlyf(font: Font, used: Iterable<number>, chars: [number, number][], copies: number[]): FontSubset {
   const t = font.tables
   const glyf = t.get('glyf')
   const loca = t.get('loca')
@@ -161,6 +163,8 @@ function subsetGlyf(font: Font, used: Iterable<number>, chars: [number, number][
   }
   const kept = [...keep].sort((a, b) => a - b)
   const glyphs = new Map(kept.map((g, i) => [g, i]))
+  const unique = kept.length
+  for (const g of copies) kept.push(g)
   const parts: Uint8Array[] = []
   const offsets: number[] = []
   let size = 0
@@ -188,7 +192,7 @@ function subsetGlyf(font: Font, used: Iterable<number>, chars: [number, number][
   tables.set('maxp', maxp)
   // what the glyphs' instructions use
   for (const tag of ['cvt ', 'fpgm', 'prep', 'gasp']) if (t.has(tag)) tables.set(tag, t.get(tag)!)
-  return { bytes: writeSfnt(tables, 'glyf'), glyphs, outlines: 'glyf' }
+  return { bytes: writeSfnt(tables, 'glyf'), glyphs, copies: unique, outlines: 'glyf' }
 }
 
 // ---------------------------------------------------------------- CFF
@@ -316,7 +320,7 @@ const XUID = 14
 /** the strings every CFF has: a font's own strings are numbered after them */
 const STANDARD_STRINGS = 391
 
-function subsetCff(font: Font, used: Iterable<number>, chars: [number, number][]): FontSubset {
+function subsetCff(font: Font, used: Iterable<number>, chars: [number, number][], copies: number[]): FontSubset {
   const cff = font.tables.get('CFF ')!
   const v = view(cff)
   if (v.getUint8(0) !== 1) throw new FontError('This font has PostScript outlines of a version that is not read')
@@ -337,6 +341,8 @@ function subsetCff(font: Font, used: Iterable<number>, chars: [number, number][]
   for (const g of used) if (g >= 0 && g < numGlyphs) keep.add(g)
   const kept = [...keep].sort((a, b) => a - b)
   const glyphs = new Map(kept.map((g, i) => [g, i]))
+  const unique = kept.length
+  for (const g of copies) kept.push(g)
 
   // the name (or the CID) of every glyph of the font: glyph 0 has none
   const ids = new Uint16Array(numGlyphs)
@@ -481,7 +487,7 @@ function subsetCff(font: Font, used: Iterable<number>, chars: [number, number][]
   view(maxp).setUint32(0, 0x00005000)
   view(maxp).setUint16(4, kept.length)
   tables.set('maxp', maxp)
-  return { bytes: writeSfnt(tables, 'cff'), glyphs, outlines: 'cff', cff: table }
+  return { bytes: writeSfnt(tables, 'cff'), glyphs, copies: unique, outlines: 'cff', cff: table }
 }
 
 /** PostScript outlines keyed by CID (CJK fonts): their glyphs are not their CIDs, so the whole font cannot stand in for a subset in a PDF */
@@ -500,11 +506,12 @@ export function isCidKeyed(font: Font): boolean {
 /**
  * The font with only the glyphs `used` (and what they are made of), renumbered. `chars`: the characters the subset's
  * own character map should give (code point, glyph of the font): what a browser needs to draw text in it; a PDF
- * draws by glyph number and needs none.
+ * draws by glyph number and needs none. `copies`: glyphs (of those `used`) to have once more each, after the rest: a
+ * PDF gives a glyph number one text and one width, so the same outline with others needs a number of its own.
  */
-export function subsetFont(font: Font, used: Iterable<number>, chars: Iterable<[number, number]> = []): FontSubset {
+export function subsetFont(font: Font, used: Iterable<number>, chars: Iterable<[number, number]> = [], copies: number[] = []): FontSubset {
   try {
-    return font.outlines === 'cff' ? subsetCff(font, used, [...chars]) : subsetGlyf(font, used, [...chars])
+    return font.outlines === 'cff' ? subsetCff(font, used, [...chars], copies) : subsetGlyf(font, used, [...chars], copies)
   } catch (e) {
     throw e instanceof FontError ? e : new FontError(`${DAMAGED}: its outlines end early`)
   }

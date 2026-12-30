@@ -6,7 +6,10 @@
 import type { Part } from '../../ooxml'
 import { escAttr, escText } from '../../raw'
 import type { PptDocument, SlideRef } from './document'
-import { adjustments, arcPath, colorRef, freeformPath, isLineType, P, presetOf, Props, readFopt, type BlipStore, type ColorCtx } from './escher'
+import { geomXml, isLineType } from '../art/geometry'
+import { anchorAttrs, blipXml, fillXml, lineExplicit, lineXml, rotationOf, solid, srcRectXml, srgb, turned, xfrmXml } from '../art/paint'
+import { P, Props, readFopt, shapeColors, type Prop } from '../art/props'
+import type { BlipStore } from './escher'
 import { emu, paragraphsXml, type TextEnv } from './paragraphs'
 import { Rec, RT } from './records'
 import { ppt9, readStyle9, readText, type TextBlock } from './text'
@@ -32,7 +35,7 @@ export interface ShapeInfo {
 /** reads a shape container (the master shapes table resolves hspMaster: properties it does not set) */
 export function shapeInfo(sp: Rec, masters?: Map<number, Props>, child = false): ShapeInfo {
   const fsp = sp.kid(RT.FSP)
-  const own = new Map<number, { value: number; complex?: Uint8Array }>()
+  const own = new Map<number, Prop>()
   for (const r of sp.kids()) if (r.type === RT.FOPT || r.type === RT.SecondaryFOPT || r.type === RT.TertiaryFOPT) readFopt(r, own)
   const hsp = own.get(P.hspMaster)?.value
   const props = new Props(own, hsp !== undefined ? masters?.get(hsp) : undefined)
@@ -130,11 +133,8 @@ function frameOf(s: ShapeInfo): Box | undefined {
   let h = Math.max(0, b - t)
   let x = l
   let y = t
-  let rot = s.props.fixed(P.rotation, 0) % 360
-  if (rot < 0) rot += 360
-  if (!Number.isFinite(rot)) rot = 0
-  const quadrant = Math.floor((rot + 45) / 90) % 4
-  if (quadrant === 1 || quadrant === 3) {
+  const rot = rotationOf(s.props)
+  if (turned(rot)) {
     const cx = x + w / 2
     const cy = y + h / 2
     ;[w, h] = [h, w]
@@ -148,133 +148,48 @@ const C = 27273042316900
 const coord = (v: number) => Math.max(-C, Math.min(C, emu(v)))
 const ext = (v: number) => Math.max(0, Math.min(C, emu(v)))
 
-function xfrmXml(b: Box, tag = 'a:xfrm', child?: [number, number, number, number]): string {
-  const rot = Math.round(b.rot * 60000) % 21600000
-  const attrs = (rot ? ` rot="${rot}"` : '') + (b.flipH ? ' flipH="1"' : '') + (b.flipV ? ' flipV="1"' : '')
-  const ch = child ? `<a:chOff x="${coord(child[0])}" y="${coord(child[1])}"/><a:chExt cx="${ext(child[2])}" cy="${ext(child[3])}"/>` : ''
-  return `<${tag}${attrs}><a:off x="${coord(b.x)}" y="${coord(b.y)}"/><a:ext cx="${ext(b.w)}" cy="${ext(b.h)}"/>${ch}</${tag}>`
+/** the a:xfrm of a frame in master units (of a group: with the space of its children) */
+function frameXml(b: Box, child?: [number, number, number, number]): string {
+  const ch = child ? { x: coord(child[0]), y: coord(child[1]), cx: ext(child[2]), cy: ext(child[3]) } : undefined
+  return xfrmXml({ x: coord(b.x), y: coord(b.y), cx: ext(b.w), cy: ext(b.h), rot: b.rot, flipH: b.flipH, flipV: b.flipV }, ch)
 }
-
-const solid = (c: string, alpha?: number) => `<a:solidFill><a:srgbClr val="${c}"${alpha !== undefined && alpha < 1 ? `><a:alpha val="${Math.round(Math.max(0, alpha) * 100000)}"/></a:srgbClr>` : '/>'}</a:solidFill>`
-const srgb = (c: string, alpha?: number) => `<a:srgbClr val="${c}"${alpha !== undefined && alpha < 1 ? `><a:alpha val="${Math.round(Math.max(0, alpha) * 100000)}"/></a:srgbClr>` : '/>'}`
-
-const DASH = ['solid', 'sysDash', 'sysDot', 'sysDashDot', 'sysDashDotDot', 'dot', 'dash', 'lgDash', 'dashDot', 'lgDashDot', 'lgDashDotDot']
-const CMPD = ['sng', 'dbl', 'thickThin', 'thinThick', 'tri']
-const ARROW = ['none', 'triangle', 'stealth', 'diamond', 'oval', 'arrow', 'arrow', 'arrow']
-const SIZE = ['sm', 'med', 'lg']
-const ANCHOR = ['t', 'ctr', 'b', 't', 'ctr', 'b', 't', 'b', 't', 'b']
-const FLOW: Record<number, string> = { 1: 'vert', 2: 'vert270', 3: 'vert', 5: 'eaVert' }
 
 /** Writes the shapes of drawings into one part (a slide, layout, master or notes page). */
 export class DrawingWriter {
   constructor(private c: DrawCtx) {}
 
   /** the color context of a shape (its own fill and line colors for colors defined relative to them) */
-  private colors(p: Props): ColorCtx {
-    const base: ColorCtx = { scheme: this.c.env.scheme }
-    const fill = colorRef(p.get(P.fillColor) ?? 0xffffff, base)
-    const line = colorRef(p.get(P.lineColor) ?? 0, base)
-    return { ...base, fill, line, fillBack: colorRef(p.get(P.fillBackColor) ?? 0xffffff, { ...base, fill, line }), lineBack: colorRef(p.get(P.lineBackColor) ?? 0xffffff, base), shadow: '808080' }
+  private colors(p: Props) {
+    return shapeColors(p, this.c.env.scheme)
   }
 
   /** DrawingML fill of a shape (undefined: not filled) */
   async fill(p: Props, picture = true): Promise<string | undefined> {
-    if (!p.flag(P.fillBooleans, 4, true)) return undefined
     const ctx = this.colors(p)
-    const color = ctx.fill ?? 'FFFFFF'
-    const alpha = p.fixed(P.fillOpacity, 1)
     const type = p.num(P.fillType, 0)
-    switch (type) {
-      case 1: {
-        // a pattern: its bitmap in the fill's colors, tiled
-        const name = picture ? await this.c.pattern(p.num(P.fillBlip, 0), color, ctx.fillBack ?? 'FFFFFF') : undefined
-        if (name) return `<a:blipFill dpi="0" rotWithShape="1"><a:blip r:embed="${this.c.part.rel('image', `../media/${name}`)}"/><a:srcRect/><a:tile tx="0" ty="0" sx="100000" sy="100000" flip="none" algn="tl"/></a:blipFill>`
-        return solid(color, alpha)
-      }
-      case 2:
-      case 3: {
-        const name = picture ? await this.c.media(p.num(P.fillBlip, 0)) : undefined
-        if (name) {
-          const rid = this.c.part.rel('image', `../media/${name}`)
-          return `<a:blipFill dpi="0" rotWithShape="1"><a:blip r:embed="${rid}"/><a:srcRect/>${type === 2 ? '<a:tile tx="0" ty="0" sx="100000" sy="100000" flip="none" algn="tl"/>' : '<a:stretch><a:fillRect/></a:stretch>'}</a:blipFill>`
-        }
-        return solid(color, alpha)
-      }
-      case 4:
-      case 5:
-      case 6:
-      case 7:
-      case 8:
-        return this.gradient(p, ctx, type)
-      case 9:
-        return undefined
-      default:
-        return solid(color, alpha)
+    let name: string | undefined
+    // a pattern's bitmap is recolored with the fill's colors and tiled; a picture fill takes the picture
+    if (picture && p.flag(P.fillBooleans, 4, true)) {
+      if (type === 1) name = await this.c.pattern(p.num(P.fillBlip, 0), ctx.fill ?? 'FFFFFF', ctx.fillBack ?? 'FFFFFF')
+      else if (type === 2 || type === 3) name = await this.c.media(p.num(P.fillBlip, 0))
     }
-  }
-
-  /** shaded fills: a linear gradient along the fill angle, or from the center (the focus says where the fill color sits) */
-  private gradient(p: Props, ctx: ColorCtx, type: number): string {
-    const a = ctx.fill ?? 'FFFFFF'
-    const b = ctx.fillBack ?? 'FFFFFF'
-    const alphaA = p.fixed(P.fillOpacity, 1)
-    const alphaB = p.fixed(P.fillBackOpacity, 1)
-    let focus = p.int(P.fillFocus, 0)
-    let [fill, back, fa, ba] = [a, b, alphaA, alphaB]
-    if (focus < 0) {
-      focus = -focus
-      ;[fill, back, fa, ba] = [back, fill, ba, fa]
-    }
-    const gs = (pos: number, c: string, al: number) => `<a:gs pos="${pos}">${srgb(c, al)}</a:gs>`
-    // preset shade colors (positions along the gradient)
-    const shades = (p.complex(P.fillShadeColors) && shadeStops(p.complex(P.fillShadeColors)!, ctx)) || undefined
-    if (type === 5 || type === 6) {
-      const stops = focus >= 50 ? gs(0, fill, fa) + gs(100000, back, ba) : gs(0, back, ba) + gs(100000, fill, fa)
-      return `<a:gradFill rotWithShape="1"><a:gsLst>${stops}</a:gsLst><a:path path="${type === 6 ? 'shape' : 'rect'}"><a:fillToRect l="50000" t="50000" r="50000" b="50000"/></a:path></a:gradFill>`
-    }
-    let angle = p.fixed(P.fillAngle, 0)
-    if (angle < 0) angle += 180
-    const ang = Math.round((((270 + angle) % 360) + 360) % 360) * 60000
-    let stops: string
-    if (shades && shades.length > 1) stops = shades.map(([pos, c]) => gs(Math.round(pos * 100000), c, 1)).join('')
-    else if (focus > 40 && focus < 60) stops = gs(0, back, ba) + gs(50000, fill, fa) + gs(100000, back, ba)
-    else if (focus >= 50) stops = gs(0, back, ba) + gs(100000, fill, fa)
-    else stops = gs(0, fill, fa) + gs(100000, back, ba)
-    return `<a:gradFill rotWithShape="1"><a:gsLst>${stops}</a:gsLst><a:lin ang="${ang}" scaled="1"/></a:gradFill>`
+    return fillXml(p, ctx, name ? () => this.c.part.rel('image', `../media/${name}`) : undefined)
   }
 
   /** DrawingML line (undefined: no line); `explicitOnly`: only a line turned on explicitly (pictures) */
   line(p: Props, explicitOnly = false): string | undefined {
     const on = explicitOnly ? lineExplicit(p) : p.flag(P.lineBooleans, 3, true)
-    if (!on) return undefined
-    const ctx = this.colors(p)
-    const color = ctx.line ?? '000000'
-    const w = Math.max(0, Math.min(20116800, p.num(P.lineWidth, 9525)))
-    const style = p.num(P.lineStyle, 0)
-    const dash = DASH[p.num(P.lineDashing, 0)] ?? 'solid'
-    const end = (tag: string, type: number, wp: number, lp: number) => {
-      const t = ARROW[p.num(type, 0)] ?? 'none'
-      if (t === 'none') return ''
-      return `<a:${tag} type="${t}" w="${SIZE[p.num(wp, 1)] ?? 'med'}" len="${SIZE[p.num(lp, 1)] ?? 'med'}"/>`
-    }
-    return (
-      `<a:ln w="${w}"${style ? ` cmpd="${CMPD[style] ?? 'sng'}"` : ''}>${solid(color, p.fixed(P.lineOpacity, 1))}<a:prstDash val="${dash}"/><a:round/>` +
-      end('headEnd', P.lineStartArrowhead, P.lineStartArrowWidth, P.lineStartArrowLength) +
-      end('tailEnd', P.lineEndArrowhead, P.lineEndArrowWidth, P.lineEndArrowLength) +
-      '</a:ln>'
-    )
+    return on ? lineXml(p, this.colors(p)) : undefined
   }
 
   /** an outer shadow (effectLst) when the shape has one */
   private shadow(p: Props): string {
     if (!p.flag(0x023f, 1, false)) return ''
-    const ctx = this.colors(p)
-    const color = colorRef(p.get(0x0201) ?? 0x808080, ctx) ?? '808080'
     const dx = p.int(0x0205, 25400)
     const dy = p.int(0x0206, 25400)
     const dist = Math.round(Math.min(2147483647, Math.hypot(dx, dy)))
     const dir = Math.round(((((Math.atan2(dy, dx) * 180) / Math.PI) % 360) + 360) % 360) * 60000
-    return `<a:effectLst><a:outerShdw dist="${dist}" dir="${dir % 21600000}" algn="ctr" rotWithShape="0">${srgb(color, p.fixed(0x0204, 1))}</a:outerShdw></a:effectLst>`
+    return `<a:effectLst><a:outerShdw dist="${dist}" dir="${dir % 21600000}" algn="ctr" rotWithShape="0">${srgb(this.colors(p).shadow, p.fixed(0x0204, 1))}</a:outerShdw></a:effectLst>`
   }
 
   /** the shapes of a drawing (its group tree) */
@@ -340,7 +255,7 @@ export class DrawingWriter {
       const [l, t, r, b] = [spgr.i32(0), spgr.i32(4), spgr.i32(8), spgr.i32(12)]
       if (r > l && b > t) child = [l, t, r - l, b - t]
     }
-    return `<p:grpSp>${this.nv('GrpSp', s, 'Group', '<p:cNvGrpSpPr/>')}<p:grpSpPr>${xfrmXml(f, 'a:xfrm', child)}</p:grpSpPr>${kids}</p:grpSp>`
+    return `<p:grpSp>${this.nv('GrpSp', s, 'Group', '<p:cNvGrpSpPr/>')}<p:grpSpPr>${frameXml(f, child)}</p:grpSpPr>${kids}</p:grpSp>`
   }
 
   private hidden(s: ShapeInfo): boolean {
@@ -383,24 +298,15 @@ export class DrawingWriter {
     const body = block && block.text.length ? paragraphsXml(block, this.c.env) : wordArt ? this.wordArt(s, wordArt, f) : ''
     const hasText = /<a:(r|fld)[ >]/.test(body)
 
-    // geometry
-    let geom: string
-    const free = s.spt === 0 ? freeformPath(p) : undefined
     const fill = s.spt >= 136 && s.spt <= 175 && wordArt && !(block && block.text.length) ? undefined : await this.fill(p)
-    if (s.spt === 19) geom = arcPath(p, !!fill)
-    else if (free) {
-      geom = `<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="l" t="t" r="r" b="b"/><a:pathLst><a:path w="${free.w}" h="${free.h}">${free.d}</a:path></a:pathLst></a:custGeom>`
-    } else {
-      const prst = presetOf(s.spt)
-      geom = `<a:prstGeom prst="${prst}"><a:avLst>${adjustments(s.spt, p, f.w, f.h)}</a:avLst></a:prstGeom>`
-    }
+    const geom = geomXml(s.spt, p, f.w, f.h, !!fill)
     // WordArt: the fill and line color the letters, not the frame
     const glyphs = !!wordArt && !(block && block.text.length)
     const ln = glyphs ? undefined : this.line(p)
     const line = isLineType(s.spt) && !hasText
     if (line) {
       if (!ln) return ''
-      return `<p:cxnSp>${this.nv('CxnSp', s, 'Connector', '<p:cNvCxnSpPr/>')}<p:spPr>${xfrmXml(f)}${geom}${ln}${this.shadow(p)}</p:spPr></p:cxnSp>`
+      return `<p:cxnSp>${this.nv('CxnSp', s, 'Connector', '<p:cNvCxnSpPr/>')}<p:spPr>${frameXml(f)}${geom}${ln}${this.shadow(p)}</p:spPr></p:cxnSp>`
     }
     if (!ph && !hasText && !fill && !ln) return ''
     const txBody = hasText || ph ? `<p:txBody>${this.bodyPr(p, block === undefined && !!wordArt)}<a:lstStyle/>${body || '<a:p><a:endParaRPr lang="en-US" dirty="0"/></a:p>'}</p:txBody>` : ''
@@ -408,22 +314,15 @@ export class DrawingWriter {
     const locks = ph ? '<p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr>' : `<p:cNvSpPr${hasText && !fill && !ln ? ' txBox="1"' : ''}/>`
     const kind = ph ? 'Placeholder' : hasText ? 'TextBox' : 'Shape'
     return (
-      `<p:sp>${this.nv('Sp', s, kind, locks, nvPr)}<p:spPr>${xfrmXml(f)}${geom}${fill ?? '<a:noFill/>'}${ln ?? '<a:ln><a:noFill/></a:ln>'}${this.shadow(p)}</p:spPr>` +
+      `<p:sp>${this.nv('Sp', s, kind, locks, nvPr)}<p:spPr>${frameXml(f)}${geom}${fill ?? '<a:noFill/>'}${ln ?? '<a:ln><a:noFill/></a:ln>'}${this.shadow(p)}</p:spPr>` +
       `${txBody}</p:sp>`
     )
   }
 
   /** a text body's bodyPr from the shape's text properties */
   private bodyPr(p: Props, wordArt = false): string {
-    const ins = (pid: number, def: number) => Math.max(0, Math.min(51206400, p.int(pid, def)))
-    const anchor = p.num(P.anchorText, 0)
-    let a = ` wrap="${p.num(P.wrapText, 0) === 2 ? 'none' : 'square'}" lIns="${ins(P.dxTextLeft, 91440)}" tIns="${ins(P.dyTextTop, 45720)}" rIns="${ins(P.dxTextRight, 91440)}" bIns="${ins(P.dyTextBottom, 45720)}"`
-    a += ` anchor="${wordArt ? 'ctr' : (ANCHOR[anchor] ?? 't')}"`
-    if (anchor >= 3 && anchor <= 5) a += ' anchorCtr="1"'
-    const vert = FLOW[p.num(P.txflTextFlow, 0)]
-    if (vert) a += ` vert="${vert}"`
     const fit = p.flag(P.textBooleans, 1, false)
-    return `<a:bodyPr${a} rtlCol="0">${fit ? '<a:spAutoFit/>' : '<a:noAutofit/>'}</a:bodyPr>`
+    return `<a:bodyPr${anchorAttrs(p, wordArt)} rtlCol="0">${fit ? '<a:spAutoFit/>' : '<a:noAutofit/>'}</a:bodyPr>`
   }
 
   /** WordArt: its text in its font, colored like the shape's fill, sized to the frame */
@@ -447,37 +346,13 @@ export class DrawingWriter {
     if (!name) return undefined
     const p = s.props
     const rid = this.c.part.rel('image', `../media/${name}`)
-    const crop = (pid: number) => Math.round(Math.max(-1, Math.min(1, p.fixed(pid, 0))) * 100000)
-    const [t, b, l, r] = [crop(P.cropFromTop), crop(P.cropFromBottom), crop(P.cropFromLeft), crop(P.cropFromRight)]
-    const src = t || b || l || r ? `<a:srcRect l="${l}" t="${t}" r="${r}" b="${b}"/>` : ''
+    const src = srcRectXml(p)
     const ln = this.line(p, true)
     const ph = phXml(s.ph)
     return (
       `<p:pic>${this.nv('Pic', s, s.flags & 0x10 ? 'Object' : 'Picture', '<p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr>', ph ? `<p:nvPr>${ph}</p:nvPr>` : '<p:nvPr/>')}` +
-      `<p:blipFill><a:blip r:embed="${rid}"/>${src}<a:stretch><a:fillRect/></a:stretch></p:blipFill>` +
-      `<p:spPr>${xfrmXml(f)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>${ln ?? '<a:ln><a:noFill/></a:ln>'}${this.shadow(p)}</p:spPr></p:pic>`
+      `<p:blipFill>${blipXml(p, rid)}${src}<a:stretch><a:fillRect/></a:stretch></p:blipFill>` +
+      `<p:spPr>${frameXml(f)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>${ln ?? '<a:ln><a:noFill/></a:ln>'}${this.shadow(p)}</p:spPr></p:pic>`
     )
   }
-}
-
-/** a picture's line only when it is turned on explicitly */
-function lineExplicit(p: Props): boolean {
-  return p.flag(P.lineBooleans, 3, false) && (p.has(P.lineBooleans) || p.has(P.lineColor))
-}
-
-/** fillShadeColors: [position 0-1, color] pairs */
-function shadeStops(b: Uint8Array, ctx: ColorCtx): [number, string][] | undefined {
-  if (b.length < 6) return undefined
-  const n = b[0] | (b[1] << 8)
-  const size = b[4] | (b[5] << 8)
-  if (size !== 8) return undefined
-  const out: [number, string][] = []
-  for (let i = 0; i < n && 6 + (i + 1) * 8 <= b.length; i++) {
-    const k = 6 + i * 8
-    const v = (b[k] | (b[k + 1] << 8) | (b[k + 2] << 16) | (b[k + 3] << 24)) >>> 0
-    const pos = (b[k + 4] | (b[k + 5] << 8) | (b[k + 6] << 16) | (b[k + 7] << 24)) / 65536
-    const c = colorRef(v, ctx)
-    if (c) out.push([Math.max(0, Math.min(1, pos)), c])
-  }
-  return out.length ? out : undefined
 }

@@ -4,6 +4,8 @@ import { ToolbarRow } from '../edit/Toolbar'
 import type { DocumentClient } from '../../core/worker/client'
 import type { Printable } from '../file/print'
 import type { ViewController } from '../controller'
+import type { Zoom } from './ZoomControl'
+import type { Place } from '../docx/place'
 
 /** inserts pictures dropped at a point of the window */
 export type DropPictures = (files: File[], at: { x: number; y: number }) => Promise<void>
@@ -15,8 +17,13 @@ export interface FileOps {
    * `keepTyped`: what is being typed stays where it is being typed (a save that was asked for before it).
    */
   flush?(keepTyped?: boolean): Promise<void>
-  /** all pages, for PDF / print and HTML (a view without it offers neither) */
-  printable?(): Promise<Printable>
+  /** all pages, for PDF / print and HTML (a view without it offers neither). `web`: for HTML, where links can be followed */
+  printable?(web?: boolean): Promise<Printable>
+  /**
+   * File → Print and Download as PDF, when their pages are not `printable`'s: the pages for paper, or, asked with
+   * `pdf`, the PDF file itself where the view can write it (else the pages are printed). `signal`: the person gave it up
+   */
+  paper?(pdf: boolean, title: string, signal: AbortSignal): Promise<Printable | Blob>
   /** File → Print, when the view prints otherwise than through `printable` (a PDF file: the file itself) */
   print?(): Promise<void>
   /** text formats: 'txt' / 'md' / 'html' (documents; 'txt' for presentations), 'csv' / 'tsv' (current sheet; a Blob, as a sheet can be large). `base`: the Markdown / HTML source the document was opened from, which what was not edited is kept from */
@@ -40,18 +47,41 @@ export interface ViewerApi {
   client: DocumentClient | null
   /** set by the mounted view (see useFileOps) */
   fileOps: { current: FileOps | null }
-  /** set by the mounted view (see useSelectAll): Ctrl/⌘+A */
-  selectAll: { current: (() => void) | null }
+  /** set by the mounted view (see useSelectAll): Ctrl/⌘+A. `fromPage`: the key was pressed outside the viewer, which keeps its focus */
+  selectAll: { current: ((fromPage: boolean) => void) | null }
   /** set by a view with a Find bar that leaves the key to the viewer (see useFind): Ctrl/⌘+F */
   find: { current: (() => void) | null }
   /** the viewer's controller: the view publishes its state and registers its commands there */
   ctl: ViewController | null
   /** the host draws the controls: the view shows no zoom, outline, sheet tabs or slide list of its own */
   headless: boolean
+  /** the currency the host names for amounts (ISO 4217); absent: dollars */
+  currency?: string
+  /** addresses typed in a document become links; its quotes, dashes and signs those of typography (`DocViewerProps.autoFormat`) */
+  autoLinks: boolean
+  typography: boolean
   /** report that something is being typed which is not yet in the document, and would be lost with it */
   setTyping: (typing: boolean) => void
+  /** set by a view while what it shows has no text to download (a chart sheet) */
+  setNoText: (on: boolean) => void
   /** set by a view that takes dropped pictures (see useDropPictures) */
   pictures: { current: DropPictures | null }
+  /** the view is of the document built again from its edited source: it takes over from the one before it */
+  rebuilt: boolean
+  /** what that one left for it (see `KeptView`) */
+  kept: { current: KeptView }
+}
+
+/**
+ * What a view leaves, as it goes, for the view of the same document built again from its source: to the person it is
+ * the same document. A new view takes it in a layout effect (the old one has left it by then, not yet as it renders).
+ */
+export interface KeptView {
+  /** the keyboard was in the view; `typing`: in the field of its Find bar, with the caret there */
+  focused?: boolean
+  typing?: [number, number]
+  /** of a document: where it was read, how large, and what was open beside it */
+  docx?: { zoom: Zoom; outline: boolean; find: { open: boolean; q: string; idx: number }; place?: Place }
 }
 
 export const ViewerContext = createContext<ViewerApi>({
@@ -66,8 +96,13 @@ export const ViewerContext = createContext<ViewerApi>({
   find: { current: null },
   ctl: null,
   headless: false,
+  autoLinks: true,
+  typography: false,
   setTyping: () => {},
+  setNoText: () => {},
   pictures: { current: null },
+  rebuilt: false,
+  kept: { current: {} },
 })
 
 export const useViewer = () => useContext(ViewerContext)
@@ -87,7 +122,7 @@ export function useFileOps(ops: FileOps) {
 }
 
 /** Publishes the view's select-all: Ctrl/⌘+A from the viewer chrome or, with `captureSelectAll`, from anywhere on the page. */
-export function useSelectAll(fn: () => void) {
+export function useSelectAll(fn: (fromPage: boolean) => void) {
   const slot = useViewer().selectAll
   useEffect(() => {
     slot.current = fn

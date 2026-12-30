@@ -54,17 +54,25 @@ const badInfo = () => damaged('the description of its encryption cannot be read'
 /** protected, but not in a way a password typed here opens (see `PasswordError`) */
 const unsupported = () => new Error(PASSWORD_MESSAGE)
 
+/** the password Excel encrypts with when the user set none (a protected workbook): tried before one is asked for */
+export const DEFAULT_PASSWORD = 'VelvetSweatshop'
+/** as slow as Office makes a guess; where a file is slower to try, its password is asked for at once */
+const OFFICE_SPIN = 100_000
+
 /** the encryption of a file, as its descriptor says */
 interface Scheme {
-  /** decrypts, in place and once, the EncryptedPackage stream `data`: the `size` bytes (whole blocks) after its size field */
+  /** hashes a password takes */
+  spins: number
+  /** (called again after a wrong password) decrypts, in place and once, the EncryptedPackage stream `data`: the `size` bytes (whole blocks) after its size field */
   open(data: Uint8Array, size: number, password: Uint8Array, signal?: AbortSignal): Promise<void>
 }
 
 /**
  * The Office package in a compound file, decrypted; null when the file is not an encrypted package. Fails with a
- * `PasswordError` when a password would open the file but none was given, or another one.
+ * `PasswordError` when a password would open the file but none was given, or another one. `byPassword`: false for a
+ * file that opens with Excel's own password, which its author never set.
  */
-export async function decryptPackage(bytes: Uint8Array, password: string | undefined, signal?: AbortSignal): Promise<Uint8Array | null> {
+export async function decryptPackage(bytes: Uint8Array, password: string | undefined, signal?: AbortSignal): Promise<{ data: Uint8Array; byPassword: boolean } | null> {
   let cfb: Cfb
   try {
     cfb = Cfb.open(bytes)
@@ -84,10 +92,19 @@ export async function decryptPackage(bytes: Uint8Array, password: string | undef
   const size = head.getUint32(0, true) + head.getUint32(4, true) * 2 ** 32
   if (!size || size > wholeBlocks(data.length - 8)) throw damaged('its encrypted content ends too soon (an incomplete download or copy?)')
   // told only now: a file no password opens is not one to ask a password for
-  if (password === undefined) throw new PasswordError('password-required')
-  // (the last block whole: what pads it is cut off below)
-  await scheme.open(data, Math.ceil(size / AES_BLOCK) * AES_BLOCK, utf16(password), signal)
-  return data.subarray(8, 8 + size)
+  const opens = async (pw: string) => {
+    try {
+      // (the last block whole: what pads it is cut off below)
+      await scheme.open(data, Math.ceil(size / AES_BLOCK) * AES_BLOCK, utf16(pw), signal)
+      return true
+    } catch (e) {
+      if (e instanceof PasswordError) return false
+      throw e
+    }
+  }
+  const byPassword = password !== undefined && (await opens(password))
+  if (!byPassword && !(scheme.spins <= OFFICE_SPIN && (await opens(DEFAULT_PASSWORD)))) throw new PasswordError(password === undefined ? 'password-required' : 'wrong-password')
+  return { data: data.subarray(8, 8 + size), byPassword }
 }
 
 function readInfo(b: Uint8Array): Scheme {
@@ -114,9 +131,8 @@ function readStandard(dv: DataView): Scheme {
   if (keyBits !== AES_ALG[alg] || dv.getUint32(at, true) !== 16 || dv.getUint32(at + 36, true) !== 20) throw badInfo()
   const bytes = (o: number, n: number) => new Uint8Array(dv.buffer, dv.byteOffset + o, n).slice()
   const salt = bytes(at + 4, 16)
-  const verifier = bytes(at + 20, 16)
-  const verifierHash = bytes(at + 40, 32)
   return {
+    spins: STANDARD_SPIN,
     async open(data, size, password, signal) {
       const h = await spin('SHA1', salt, password, STANDARD_SPIN, signal)
       const sha = newHash('SHA1')
@@ -124,6 +140,8 @@ function readStandard(dv: DataView): Scheme {
       // 2.3.4.7: the key is the hashes of the hash mixed into 64 bytes of 0x36, then of 0x5c
       const half = (pad: number) => sha.update(Uint8Array.from({ length: 64 }, (_, i) => (i < last.length ? last[i] ^ pad : pad))).digest()
       const aes = new AesDecrypter(concat(half(0x36), half(0x5c)).subarray(0, keyBits / 8))
+      const verifier = bytes(at + 20, 16)
+      const verifierHash = bytes(at + 40, 32)
       aes.ecb(verifier)
       aes.ecb(verifierHash)
       if (!same(sha.update(verifier).digest(), verifierHash.subarray(0, 20))) throw new PasswordError('wrong-password')
@@ -160,8 +178,8 @@ function readAgile(b: Uint8Array): Scheme {
   const pkg = readCipher(keyData)
   const pw = readCipher(key)
   const spins = int(key, 'spinCount', 0, MAX_SPIN)
-  const verifierInput = encrypted(key, 'encryptedVerifierHashInput', pw.salt.length)
-  const verifierValue = encrypted(key, 'encryptedVerifierHashValue', newHash(pw.hash).size)
+  const input = encrypted(key, 'encryptedVerifierHashInput', pw.salt.length)
+  const value = encrypted(key, 'encryptedVerifierHashValue', newHash(pw.hash).size)
   const keyValue = encrypted(key, 'encryptedKeyValue', pkg.keySize)
   // The schema lets it be left out, and a file without it is read as it is: it is a check against damage. Against who
   // means harm it is none, the element being theirs to take away.
@@ -169,7 +187,9 @@ function readAgile(b: Uint8Array): Scheme {
   const hmacKey = integrity && encrypted(integrity, 'encryptedHmacKey', 1)
   const hmacValue = integrity && encrypted(integrity, 'encryptedHmacValue', newHash(pkg.hash).size)
   return {
+    spins,
     async open(data, size, password, signal) {
+      const [verifierInput, verifierValue] = [input.slice(), value.slice()]
       const h = await spin(pw.hash, pw.salt, password, spins, signal)
       const sha = newHash(pw.hash)
       const pwIv = fit(pw.salt, AES_BLOCK)

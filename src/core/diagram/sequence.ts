@@ -26,11 +26,11 @@ export interface SeqBox {
 export type MsgHead = 'filled' | 'open' | 'cross' | 'half' | 'none'
 
 export type SeqEvent =
-  | { t: 'msg'; from: string; to: string; text: string; dashed: boolean; head: MsgHead; both?: boolean; activate?: boolean; deactivate?: boolean }
+  | { t: 'msg'; from: string; to: string; text: string; dashed: boolean; head: MsgHead; both?: boolean; activate?: boolean; deactivate?: boolean; num?: string }
   | { t: 'act'; who: string; on: boolean }
   | { t: 'note'; pos: 'left' | 'right' | 'over'; who: string[]; text: string }
   | { t: 'block'; kind: string; label: string; fill?: string }
-  | { t: 'else'; label: string }
+  | { t: 'else'; label: string; fill?: string }
   | { t: 'end' }
   | { t: 'divider'; text: string }
   | { t: 'delay'; text: string }
@@ -41,7 +41,6 @@ export interface Sequence {
   title?: string
   participants: Participant[]
   events: SeqEvent[]
-  autonumber?: boolean
   /** participants drawn again at the bottom (default true) */
   footer?: boolean
   /** Mermaid `box … end` groups of participants */
@@ -52,6 +51,36 @@ export class SequenceBuilder {
   readonly s: Sequence = { participants: [], events: [] }
   private ids = new Map<string, Participant>()
   private open?: number
+  /** the numbering of the messages: the number of the next one (several levels: 1.2.3), how it counts, how it is written */
+  private numbers = { on: false, at: [1], step: 1, format: '' }
+
+  /**
+   * `autonumber`: numbering begins (at `start`, counting by `step`, written as `format` has it, whose `0` and `#` are
+   * the digits), stops, or goes on where it stopped.
+   */
+  autonumber(op: 'start' | 'stop' | 'resume', o: { start?: string; step?: number; format?: string } = {}) {
+    const n = this.numbers
+    n.on = op !== 'stop'
+    if (op === 'start') Object.assign(n, { at: (o.start ?? '1').split('.').slice(0, 8).map(Number), step: o.step ?? 1, format: o.format ?? '' })
+    else {
+      if (o.step !== undefined) n.step = o.step
+      if (o.format !== undefined) n.format = o.format
+    }
+  }
+
+  /** `autonumber inc A`: a level of 1.1.1 counts up */
+  increment(level: number) {
+    if (level < this.numbers.at.length) this.numbers.at[level]++
+  }
+
+  private number(): string {
+    const { at, format, step } = this.numbers
+    const digits = /[0#]+/.exec(format)
+    const own = at.join('.')
+    const out = digits ? format.slice(0, digits.index) + own.padStart(Math.min(12, digits[0].split('0').length - 1), '0') + format.slice(digits.index + digits[0].length) : format + own
+    at[at.length - 1] += step
+    return out
+  }
 
   /** participants first declared until `endBox` belong to the box */
   beginBox(label: string, fill?: string) {
@@ -79,6 +108,7 @@ export class SequenceBuilder {
   }
 
   push(e: SeqEvent) {
+    if (e.t === 'msg' && this.numbers.on) e.num = this.number()
     if (e.t === 'msg') {
       this.participant(e.from)
       this.participant(e.to)
@@ -221,7 +251,7 @@ interface Frame {
   lo: number
   hi: number
   depth: number
-  elses: { y: number; label: string }[]
+  elses: { y: number; label: string; fill?: string }[]
 }
 
 export function renderSequence(s: Sequence): Rendered {
@@ -245,14 +275,12 @@ export function renderSequence(s: Sequence): Rendered {
     const add = (v - have) / (b - a)
     for (let k = a + 1; k <= b; k++) gap[k] += add
   }
-  const num = (k: number) => (s.autonumber ? textWidth(String(k), 10) + 14 : 0)
-  let count = 0
+  const num = (k: string | undefined) => (k ? textWidth(k, 10) + 14 : 0)
   for (const e of s.events) {
     if (e.t === 'msg') {
-      count++
       const a = idx.get(e.from)!
       const b = idx.get(e.to)!
-      const tw = Math.max(0, ...lines(e.text).map((l) => textWidth(l, MSG))) + num(count)
+      const tw = Math.max(0, ...lines(e.text).map((l) => textWidth(l, MSG))) + num(e.num)
       if (a === b) {
         if (a + 1 < n) need(a, a + 1, boxes[a + 1].w / 2 + tw + 44)
         else rightExtra = Math.max(rightExtra, tw + 44 - boxes[a].w / 2)
@@ -264,6 +292,11 @@ export function renderSequence(s: Sequence): Rendered {
       const b = Math.max(...ks)
       if (e.pos === 'over') {
         if (a !== b) need(a, b, tw - 50)
+        else {
+          // over an outer lifeline: room for the half that is outside it
+          if (a === 0) leftExtra = Math.max(leftExtra, tw / 2 - boxes[0].w / 2)
+          if (b === n - 1) rightExtra = Math.max(rightExtra, tw / 2 - boxes[b].w / 2)
+        }
       } else if (e.pos === 'left') {
         if (a > 0) need(a - 1, a, tw + 16 + boxes[a - 1].w / 2)
         else leftExtra = Math.max(leftExtra, tw + 16 - boxes[0].w / 2)
@@ -317,17 +350,15 @@ export function renderSequence(s: Sequence): Rendered {
     const y0 = active[k].pop()
     if (y0 !== undefined) bars.push({ k, y0, y1: at, depth: active[k].length })
   }
-  count = 0
   for (const e of s.events) {
     switch (e.t) {
       case 'msg': {
-        count++
         const a = idx.get(e.from)!
         const b = idx.get(e.to)!
         const text = lines(e.text)
         const th = text.length * MLH
         const paint = { stroke: THEME.line, sw: 1.4, dash: e.dashed ? '6 4' : undefined }
-        const nw = num(count)
+        const nw = num(e.num)
         if (a === b) {
           y += th + 4
           const x0 = actX(a, 1)
@@ -344,7 +375,7 @@ export function renderSequence(s: Sequence): Rendered {
           )
           arrowHead(svgMid, e.head, x0, y + 20, -1)
           svgFront.text(x0 + 6 + nw, y - 4 - th / 2, text, { size: MSG })
-          if (s.autonumber) numberBadge(svgFront, x0, y, count)
+          if (e.num) numberBadge(svgFront, x0, y, e.num)
           touch(cx[a] - 10, x0 + loopW + 6 + nw + Math.max(...text.map((l) => textWidth(l, MSG))))
           y += 20
           if (e.activate) activate(b, y)
@@ -361,7 +392,7 @@ export function renderSequence(s: Sequence): Rendered {
         arrowHead(svgMid, e.head, x2, y, dir)
         if (e.both) arrowHead(svgMid, e.head, x1, y, -dir)
         svgFront.text((x1 + x2) / 2 + (dir * nw) / 2, y - 5 - th / 2, text, { anchor: 'middle', size: MSG })
-        if (s.autonumber) numberBadge(svgFront, x1, y, count)
+        if (e.num) numberBadge(svgFront, x1, y, e.num)
         if (e.deactivate) deactivate(a, y)
         touch(Math.min(cx[a], cx[b]), Math.max(cx[a], cx[b]))
         y += 14
@@ -410,7 +441,7 @@ export function renderSequence(s: Sequence): Rendered {
         const f = open[open.length - 1]
         if (!f) break
         y += 8
-        f.elses.push({ y, label: e.label })
+        f.elses.push({ y, label: e.label, fill: e.fill })
         y += 24
         break
       }
@@ -475,6 +506,12 @@ export function renderSequence(s: Sequence): Rendered {
       continue
     }
     const frameP = { stroke: THEME.muted, sw: 1.2 }
+    // the ground of a group, and of each branch of it that has its own
+    if (f.fill) svgBack.rect(x0, f.y0, x1 - x0, (f.elses[0]?.y ?? f.y1) - f.y0, { fill: f.fill })
+    f.elses.forEach((el, k) => {
+      const fill = el.fill ?? f.fill
+      if (fill) svgBack.rect(x0, el.y, x1 - x0, (f.elses[k + 1]?.y ?? f.y1) - el.y, { fill })
+    })
     svgMid.rect(x0, f.y0, x1 - x0, f.y1 - f.y0, frameP)
     const tw = tab
     svgMid.poly(
@@ -527,8 +564,10 @@ export function renderSequence(s: Sequence): Rendered {
   return { svg: out.toString(width, height), w: Math.ceil(width), h: Math.ceil(height) }
 }
 
-function numberBadge(svg: Svg, x: number, y: number, k: number) {
-  const r = Math.max(8, textWidth(String(k), 10) / 2 + 4)
-  svg.circle(x, y, r, { fill: THEME.dark })
-  svg.text(x, y, String(k), { anchor: 'middle', size: 10, color: '#ffffff', bold: true })
+function numberBadge(svg: Svg, x: number, y: number, k: string) {
+  const w = textWidth(k, 10)
+  // a long one (`Message 001`) in a pill, not a circle that covers its neighbours
+  if (w > 24) svg.rect(x - w / 2 - 5, y - 8, w + 10, 16, { fill: THEME.dark }, 8)
+  else svg.circle(x, y, Math.max(8, w / 2 + 4), { fill: THEME.dark })
+  svg.text(x, y, k, { anchor: 'middle', size: 10, color: '#ffffff', bold: true })
 }

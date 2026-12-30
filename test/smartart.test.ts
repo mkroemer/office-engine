@@ -11,6 +11,7 @@ import { registerHost } from '../src/collab/hosts'
 import { MemoryTransport } from '../src/collab/transport'
 import { docxPages, readDocx } from '../src/core/docx/layout'
 import { DocxDocument } from '../src/core/docx/parser'
+import { frameOfText } from '../src/core/pptx/textframe'
 import type { Block, Inline } from '../src/core/docx/types'
 import type { DrawItem } from '../src/core/draw/types'
 import { FontBook } from '../src/core/font/book'
@@ -89,6 +90,18 @@ describe('pptx: SmartArt from its saved drawing', () => {
     expect(textsOf(a)).toEqual(['first'])
     expect(textsOf(b)).toEqual(['second'])
     expect(shapesOf(b).at(-1)!.fill).toEqual({ t: 'img', target: 'ppt/media/node.png', tile: false })
+  })
+
+  test('text in a frame of its own has no margins of the shape\'s text rectangle: it stands in it already', async () => {
+    const shapes = drawing(node('Framed', 0) + node('Bare', 476250, { tx: '' }))
+    const slide = shapesOf(diagrams(await (await open(deck([{ drawing: shapes }]))).slide())[0])
+    const inDocument = objects((await readDoc(await docx(inline('rDm'), shapes))).input.blocks)[0].diagram!.els as typeof slide
+    for (const els of [slide, inDocument]) {
+      const [framed, bare] = els.filter((s) => s.text)
+      expect(frameOfText(framed)).toBeUndefined()
+      // (a shape without such a frame keeps its text inside its rounded corners)
+      expect(frameOfText(bare)!.map(Math.round)).toEqual([1, 1, 1, 1])
+    }
   })
 
   test('the angle of a text frame is from its shape\'s own', async () => {

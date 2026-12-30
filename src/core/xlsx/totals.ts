@@ -93,7 +93,7 @@ export async function totalsFor(d: SheetData, range: Range, whole: boolean, list
   let r = r1 + 1
   for (let read = r1; r < MAX_ROWS; r++) {
     if (r > read && r <= last) await ensure(r, (read = Math.min(last, r + STEP)))
-    if (!filteredRow(lists, r, !!d.rowAttrs.get(r)?.hidden) && under.every((c) => free(r, c))) break
+    if (!filteredRow(lists, r, d.rowHidden(r)) && under.every((c) => free(r, c))) break
   }
   if (r >= MAX_ROWS) return []
   return [

@@ -42,3 +42,5 @@ export function formatCommand(cmd: FormatCommand): FormatCommand | null {
     default: return null
   }
 }
+
+export { stepSize } from '../../core/sizes'

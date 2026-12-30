@@ -14,6 +14,8 @@ const table = (s: string): Record<string, string> => {
 
 /** letters and other ordinary symbols: an `mi` */
 export const ORD = table(`
+  R ℝ reals ℝ Reals ℝ N ℕ natnums ℕ Z ℤ cnums ℂ Complex ℂ empty ∅ infin ∞ exist ∃ alef ℵ alefsym ℵ weierp ℘ image ℑ
+  real ℜ thetasym ϑ clubs ♣ diamonds ♢ hearts ♡ spades ♠ sect §
   alpha α beta β gamma γ delta δ epsilon ϵ varepsilon ε zeta ζ eta η theta θ vartheta ϑ iota ι kappa κ varkappa ϰ
   lambda λ mu μ nu ν xi ξ omicron ο pi π varpi ϖ rho ρ varrho ϱ sigma σ varsigma ς tau τ upsilon υ phi ϕ varphi φ
   chi χ psi ψ omega ω digamma ϝ
@@ -33,6 +35,8 @@ export const UPRIGHT = table(`
 
 /** binary operators, relations, arrows, punctuation: an `mo` */
 export const OP = table(`
+  lt < gt > isin ∈ sub ⊂ sube ⊆ supe ⊇ plusmn ± bull ∙ sdot ⋅ lq ‘ rq ’ vcentcolon ∶ dblcolon ∷
+  larr ← rarr → harr ↔ lrarr ↔ uarr ↑ darr ↓ lArr ⇐ Larr ⇐ rArr ⇒ Rarr ⇒ lrArr ⇔ Lrarr ⇔ hArr ⇔ Harr ⇔ uArr ⇑ Uarr ⇑ dArr ⇓ Darr ⇓
   pm ± mp ∓ times × div ÷ cdot ⋅ ast ∗ star ⋆ circ ∘ bullet ∙ oplus ⊕ ominus ⊖ otimes ⊗ oslash ⊘ odot ⊙ cap ∩ cup ∪
   sqcap ⊓ sqcup ⊔ uplus ⊎ wedge ∧ land ∧ vee ∨ lor ∨ setminus ∖ smallsetminus ∖ wr ≀ amalg ⨿ diamond ⋄
   bigtriangleup △ bigtriangledown ▽ triangleleft ◃ triangleright ▹ lhd ⊲ rhd ⊳ unlhd ⊴ unrhd ⊵ cdotp ⋅ centerdot ⋅
@@ -73,16 +77,16 @@ export const INTEGRAL = new Set(['∫', '∬', '∭', '⨌', '∮', '∯', '∰'
 export const BIG_CHARS = new Set(Object.values(BIG))
 
 /** named functions, upright; the second set takes its limits under it in display style */
-export const FUNC = new Set('arccos arcsin arctan arg cos cosh cot coth csc deg dim exp hom ker lg ln log sec sin sinh tan tanh sgn sech csch arccot arcsec arccsc'.split(' '))
-export const FUNC_LIMITS = new Set('det gcd inf lim liminf limsup max min Pr sup injlim projlim'.split(' '))
-const FUNC_TEXT: Record<string, string> = dict({ liminf: 'lim inf', limsup: 'lim sup', injlim: 'inj lim', projlim: 'proj lim' })
+export const FUNC = new Set('arccos arcsin arctan arg cos cosh cot coth csc arcctg arctg cosec cotg ctg cth sh ch th tg deg dim exp hom ker lg ln log sec sin sinh tan tanh sgn sech csch arccot arcsec arccsc'.split(' '))
+export const FUNC_LIMITS = new Set('det gcd inf lim liminf limsup max min Pr sup injlim projlim argmin argmax plim'.split(' '))
+const FUNC_TEXT: Record<string, string> = dict({ argmin: 'arg min', argmax: 'arg max', liminf: 'lim inf', limsup: 'lim sup', injlim: 'inj lim', projlim: 'proj lim' })
 export const funcText = (name: string) => FUNC_TEXT[name] ?? name
 
 /** delimiters after \left, \right, \big…, and on their own */
 export const DELIM = table(`
   langle ⟨ rangle ⟩ lvert | rvert | vert | lVert ‖ rVert ‖ Vert ‖ lfloor ⌊ rfloor ⌋ lceil ⌈ rceil ⌉ lbrace { rbrace }
   lbrack [ rbrack ] lgroup ⟮ rgroup ⟯ lmoustache ⎰ rmoustache ⎱ ulcorner ┌ urcorner ┐ llcorner └ lrcorner ┘
-  backslash \\ uparrow ↑ downarrow ↓ updownarrow ↕ Uparrow ⇑ Downarrow ⇓ Updownarrow ⇕ { { } } | ‖
+  lang ⟨ rang ⟩ backslash \\ uparrow ↑ downarrow ↓ updownarrow ↕ Uparrow ⇑ Downarrow ⇓ Updownarrow ⇕ { { } } | ‖
 `)
 /** characters that are delimiters after \left / \right */
 export const DELIM_CHARS = new Set(['(', ')', '[', ']', '|', '/', '<', '>'])

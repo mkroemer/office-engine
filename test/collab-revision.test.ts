@@ -5,7 +5,7 @@
 import { describe, expect, test } from 'bun:test'
 import { compact, startCollab } from '../src/collab'
 import { CollabHub, type HubConnection } from '../src/collab/hub'
-import { MARKDOWN_REV, OPS_REV, type Batch, type ClientMsg, type HubMsg, type Snapshot } from '../src/collab/protocol'
+import { CSV_REV, DIAGRAM_REV, MARKDOWN_REV, needsRev, OPS_REV, type Batch, type ClientMsg, type HubMsg, type Snapshot } from '../src/collab/protocol'
 import { MemoryBlobStore, RoomStore } from '../src/collab/store'
 import { MemoryTransport } from '../src/collab/transport'
 import { docxHost } from '../src/collab/docx-host'
@@ -154,7 +154,7 @@ describe('the revision of a room', () => {
 })
 
 describe('a Markdown room stored before the file was read as CommonMark', () => {
-  const EARLIER = 'This shared document holds changes made with an older version of the editor, which cannot be applied to this Markdown file as it is read now: save it with the older version and share the saved file'
+  const EARLIER = 'This shared document holds changes made with an older version of the editor, which cannot be applied to this file as it is read now: save it with the older version and share the saved file'
   const MD = new TextEncoder().encode('- a\n  - b\n\nText\n')
   /** what the old editor left: a batch of revision 1 (that of v0.23.1) */
   const old = [{ t: 'del', pid: 2 }]
@@ -217,5 +217,62 @@ describe('a Markdown room stored before the file was read as CommonMark', () => 
     collab.close()
     doc.destroy()
     server.destroy()
+  })
+})
+
+describe('the documents a diagram is drawn into', () => {
+  test('a client of a Markdown or diagram file needs the revision that draws them as now', () => {
+    for (const imported of ['mermaid', 'plantuml', 'graphviz']) expect([imported, needsRev({ imported, kind: 'docx' })]).toEqual([imported, DIAGRAM_REV])
+    expect(needsRev({ imported: 'markdown', kind: 'docx' })).toBe(MARKDOWN_REV)
+    expect([DIAGRAM_REV, MARKDOWN_REV, OPS_REV].every((r) => r >= 77)).toBe(true)
+  })
+})
+
+describe('a CSV file that opens as another table than before', () => {
+  const OTHERWISE: [string, string | Uint8Array, string][] = [
+    ['a title above `;`', 'Stock\nItem;Price\nPen;5\n', 'a.csv'],
+    ['a quoted header of two lines', '"a\n(b)";c;d\n1;2;3,5\n', 'a.csv'],
+    ['`|`', 'name|qty\npen|3\n', 'a.csv'],
+    ['a `sep=` line', 'sep=,\na,b\n', 'a.csv'],
+    ['a `sep=` line of a tab file', 'sep=\t\na\tb\n', 'a.tsv'],
+    ['a `sep=` line in UTF-16', new Uint8Array(Buffer.from('\uFEFFsep=;\r\na;b\r\n', 'utf16le')), 'a.csv'],
+  ]
+  const AS_BEFORE: [string, string | Uint8Array, string][] = [
+    ['commas', 'a,b\n1,2\n', 'a.csv'],
+    ['semicolons', 'a;b\n1,5;2\n', 'a.csv'],
+    ['one column of lists', 'tags\nred;green\n', 'a.csv'],
+    ['tabs', 'a\tb\n1\t2\n', 'a.tsv'],
+    ['Windows-1252', new Uint8Array([0x80, 0x3b, 0x62, 0x0a, 0x31, 0x3b, 0xe9, 0x0a]), 'a.csv'],
+    ['an empty file', '', 'a.csv'],
+  ]
+  const open = (file: string | Uint8Array, name: string) => DocumentClient.open(new File([file as BlobPart], name), { worker: false })
+
+  test('only its room asks for the new revision', async () => {
+    for (const [what, file, name] of [...OTHERWISE, ...AS_BEFORE]) {
+      const doc = await open(file, name)
+      expect([what, needsRev(doc.info)]).toEqual([what, OTHERWISE.some((o) => o[0] === what) ? CSV_REV : 0])
+      doc.destroy()
+    }
+  })
+
+  test('a history of before is not applied to it, and is to a file read as before', async () => {
+    for (const [file, refused] of [['name|qty\npen|3\n', true], ['name,qty\npen,3\n', false]] as const) {
+      const hub = new CollabHub()
+      const old = hub.connect(() => {})
+      old.receive({ t: 'hello', room: 'r', user: { name: 'before' }, rev: CSV_REV - 1 })
+      await sleep(5)
+      old.receive({ t: 'ops', id: 'x1', base: 0, ops: [{ t: 'set', id: 'o1', sheet: 'xl/worksheets/sheet1.xml', cells: [{ r: 0, c: 0, input: 'x', read: ['s'] }] }] })
+      await sleep(5)
+      const doc = await open(file, 'a.csv')
+      if (refused) await expect(compact(doc, { batches: hub.rooms.get('r')!.log })).rejects.toThrow('history of this delimited file')
+      await doc.call('xlsx.load', 0)
+      const collab = startCollab(doc, { transport: new MemoryTransport(hub), room: 'r', user: { name: 'now' } })
+      for (let i = 0; i < 200 && collab.status !== 'error' && collab.status !== 'live'; i++) await sleep(5)
+      expect(collab.status).toBe(refused ? 'error' : 'live')
+      if (refused) expect(String(collab.session.error)).toContain('cannot be applied to this file as it is read now')
+      expect([hub.rooms.get('r')!.seq]).toEqual([1])
+      collab.close()
+      doc.destroy()
+    }
   })
 })

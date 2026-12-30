@@ -114,7 +114,7 @@ async function openBuilt(body: string, sectPr: string) {
 }
 
 describe('docx sections of different paper', () => {
-  test('a table and a picture inserted are as wide as the column the caret is in', async () => {
+  test('a table inserted is as wide as the column the caret is in, a picture in it as wide as its cell', async () => {
     for (const [first, second, width] of [['Bravo', 'Alpha', 602], ['Alpha', 'Bravo', 931]] as const) {
       const v = await openBuilt(`${para('Alpha one')}${sectionEnd(TALL)}${para('Bravo two')}`, WIDE)
       // (a click that only moves the caret renders nothing)
@@ -131,8 +131,10 @@ describe('docx sections of different paper', () => {
       await (await chooser).setFiles({ name: 'wide.svg', mimeType: 'image/svg+xml', buffer: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="4000" height="200"><rect width="4000" height="200"/></svg>') })
       await v.page.locator('.de-pages img').waitFor()
       const widths = await v.page.locator('.de-pages table, .de-pages img').evaluateAll((els) => els.map((el) => (el as HTMLElement).offsetWidth))
-      for (const w of widths) expect(Math.abs(w - width)).toBeLessThanOrEqual(2)
+      // (the caret is in the first of the table's two cells, whose margins are 14.4 px together)
       expect(widths.length).toBe(2)
+      expect(Math.abs(widths[0] - width)).toBeLessThanOrEqual(2)
+      expect(Math.abs(widths[1] - (width / 2 - 14.4))).toBeLessThanOrEqual(2)
       expect(v.errors).toEqual([])
       await v.page.context().close()
     }

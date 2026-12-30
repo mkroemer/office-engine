@@ -10,7 +10,7 @@ import { drawingEl } from '../src/react/xlsx/drawings'
 import type { ChartModel } from '../src/core/xlsx/chart'
 
 const noop = () => {}
-const find = <FindBar query="Office" index={1} count={3} editable replace onQuery={noop} onNav={noop} onClose={noop} onReplace={noop} onUndo={noop} />
+const find = <FindBar query="Office" index={1} count={3} editable replace onQuery={noop} onNav={noop} onFirst={noop} onClose={noop} onReplace={noop} onUndo={noop} />
 
 describe('rendered UI strings', () => {
   test('German find/replace labels and a partial override reach the rendered controls', () => {

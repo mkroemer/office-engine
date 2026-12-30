@@ -235,7 +235,7 @@ describe('code in a table cell, and long paragraphs', () => {
     }
     const t = { t: 'tbl', rows: [{ cells: [{ blocks: [code], colSpan: 1, rowSpan: 1 }] }] } as unknown as Block
     expect(docxToText([t])).toBe('curl HOSTLINK1$$x^2$$\n')
-    expect(docxToMarkdown([t])).toBe('| curl [HOSTLINK](#a)1$$x^2$$ |\n| --- |\n')
+    expect(docxToMarkdown([t])).toBe('| curl [HOSTLINK](#a)<sup>1</sup>$$x^2$$ |\n| --- |\n')
     expect(docxBodyHtml([t])).toContain('<td>curl <a href="#a">HOSTLINK</a><sup>1</sup><math')
   })
 

@@ -1,0 +1,110 @@
+/** Indents and spacing of paragraphs: the entries of the spacing menu and the Paragraph dialog (#869) */
+import { expect, test } from 'bun:test'
+import { bareDocx, para } from '../test/docx-builder'
+import { docxParas, useBrowser, viewer, type Viewer } from './harness'
+
+useBrowser()
+
+const open = async (body: string, params = {}) => {
+  const b64 = Buffer.from(await (await bareDocx(body)).arrayBuffer()).toString('base64')
+  return viewer({ src: `data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,${b64}`, name: 'case.docx', editable: true, onSave: true, ...params }, { viewport: { width: 1400, height: 800 } })
+}
+const select = (v: Viewer, from: string, to: string) =>
+  v.page.evaluate(([a, b]) => {
+    const at = (pa: string) => document.createTreeWalker(document.querySelector(`[data-pa="${pa}"]`)!, NodeFilter.SHOW_TEXT).nextNode()!
+    document.querySelector<HTMLElement>('.de-pages')!.focus()
+    getSelection()!.setBaseAndExtent(at(a), 0, at(b), 2)
+  }, [from, to])
+const menu = async (v: Viewer, entry: string) => {
+  await v.btn('Line & paragraph spacing').click()
+  await v.page.getByRole('option', { name: entry, exact: true }).click()
+}
+const ps = async (v: Viewer) => (await docxParas((await v.save()).bytes)).map((p) => p.ps)
+const field = (v: Viewer, name: string) => v.page.getByRole('dialog').getByLabel(name, { exact: true })
+
+test('the menu adds the space and takes it away', async () => {
+  const v = await open(para('one') + para('two') + para('three'))
+  await select(v, '0', '1')
+  await menu(v, 'Add space after')
+  await v.page.waitForTimeout(200)
+  expect((await ps(v)).map((x) => x.after ?? 0)).toEqual([12, 12, 0])
+  await menu(v, 'Remove space after')
+  await v.page.waitForTimeout(200)
+  await menu(v, 'Add space before')
+  await v.page.waitForTimeout(200)
+  expect((await ps(v)).map((x) => [x.before ?? 0, x.after ?? 0])).toEqual([[12, 0], [12, 0], [0, 0]])
+  expect(v.errors).toEqual([])
+})
+
+test('the dialog: empty where the paragraphs differ, sets what was changed, and typing goes on where it was', async () => {
+  const v = await open(para('one', '<w:spacing w:before="120" w:after="60"/>') + para('two', '<w:spacing w:before="120"/><w:ind w:left="567"/>') + para('three'))
+  await select(v, '0', '1')
+  await menu(v, 'Custom…')
+  expect(await field(v, 'Before (pt)').inputValue()).toBe('6')
+  expect(await field(v, 'After (pt)').inputValue()).toBe('')
+  expect(await field(v, 'Left (cm)').inputValue()).toBe('')
+  expect(await field(v, 'Right (cm)').inputValue()).toBe('0')
+  await field(v, 'First line').selectOption({ label: 'Hanging' })
+  expect(await field(v, 'By (cm)').inputValue()).toBe('1.27')
+  await field(v, 'By (cm)').fill('1')
+  await field(v, 'Lines').selectOption({ label: 'Exactly' })
+  await field(v, 'Line spacing (pt)').fill('')
+  expect(await v.page.getByRole('button', { name: 'Apply' }).isDisabled()).toBe(true)
+  await field(v, 'Line spacing (pt)').fill('18')
+  await v.page.keyboard.press('Enter')
+  await v.page.getByRole('dialog').waitFor({ state: 'detached' })
+  await v.page.waitForTimeout(200)
+  const [a, b, c] = await ps(v)
+  expect([a.after, a.line, a.lineRule, Math.round(a.indFirst! * 20), Math.round(a.indL! * 20)]).toEqual([3, 18, 'exact', -567, 567])
+  expect([b.after ?? 0, b.line, b.lineRule, Math.round(b.indFirst! * 20), Math.round(b.indL! * 20)]).toEqual([0, 18, 'exact', -567, 1134])
+  expect([c.line ?? 0, c.indFirst ?? 0]).toEqual([0, 0])
+  await v.page.keyboard.press('ControlOrMeta+z')
+  await v.page.waitForTimeout(200)
+  expect((await ps(v)).map((x) => [x.line ?? 0, x.indFirst ?? 0])).toEqual([[0, 0], [0, 0], [0, 0]])
+  // (the selection is still that of the document: what is typed takes its place)
+  await v.page.keyboard.type('X')
+  await v.page.waitForTimeout(200)
+  expect((await ps(v)).length).toBe(2)
+  expect(v.errors).toEqual([])
+})
+
+test('from the right-click menu, in German with a decimal comma', async () => {
+  const v = await open(para('one'), { locale: 'de-DE' })
+  await v.page.locator('[data-pa="0"]').click({ button: 'right', position: { x: 8, y: 8 } })
+  await v.page.getByRole('menuitem', { name: 'Paragraph…' }).click()
+  await field(v, 'Right (cm)').fill('1,5')
+  await field(v, 'After (pt)').fill('4,5')
+  await v.page.getByRole('button', { name: 'Apply' }).click()
+  await v.page.waitForTimeout(200)
+  const [a] = await ps(v)
+  expect([Math.round(a.indR! * 20), a.after]).toEqual([850, 4.5])
+  expect(v.errors).toEqual([])
+})
+
+test('what is not touched stays as the file has it: an indent below zero, and a length that is shown rounded', async () => {
+  const v = await open(para('one', '<w:ind w:left="-567"/>') + para('two', '<w:ind w:left="720" w:hanging="357"/><w:spacing w:line="259" w:lineRule="auto"/>'))
+  const x = async (i: number) => (({ indL = 0, indFirst = 0, line }) => [Math.round(indL * 20), Math.round(indFirst * 20), line && Math.round(line * 240)])((await ps(v))[i])
+  await select(v, '0', '0')
+  await menu(v, 'Custom…')
+  expect(await field(v, 'Left (cm)').inputValue()).toBe('-1')
+  await field(v, 'First line').selectOption({ label: 'Indented' })
+  await v.page.getByRole('button', { name: 'Apply' }).click()
+  await v.page.waitForTimeout(200)
+  expect(await x(0)).toEqual([-567, 720, undefined])
+  await select(v, '1', '1')
+  await menu(v, 'Custom…')
+  // (another kind and back is no change)
+  await field(v, 'First line').selectOption({ label: 'No indent' })
+  await field(v, 'First line').selectOption({ label: 'Hanging' })
+  await field(v, 'Lines').selectOption({ label: 'Exactly' })
+  await field(v, 'Lines').selectOption({ label: 'Multiple' })
+  await v.page.getByRole('button', { name: 'Apply' }).click()
+  await v.page.waitForTimeout(200)
+  expect(await x(1)).toEqual([720, -357, 259])
+  await menu(v, 'Custom…')
+  await field(v, 'First line').selectOption({ label: 'Indented' })
+  await v.page.getByRole('button', { name: 'Apply' }).click()
+  await v.page.waitForTimeout(200)
+  expect(await x(1)).toEqual([363, 357, 259])
+  expect(v.errors).toEqual([])
+})

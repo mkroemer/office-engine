@@ -6,7 +6,7 @@
 import { dict } from '../dict'
 import { escAttr, escText } from '../raw'
 import type { TexMath } from './scan'
-import { textOf, texToMathml, type MNode } from './tex'
+import { textOf, texToMathml, type MNode, type MNote } from './tex'
 
 export const M_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/math'
 export const MC_NS = 'http://schemas.openxmlformats.org/markup-compatibility/2006'
@@ -109,6 +109,7 @@ class Writer {
       }
       case 'mrow':
       case 'mpadded': {
+        if (n.n?.lines) return borderBox(n.n.lines, this.row(k, color))
         const f = n.n?.fence
         if (!f) return this.row(k, color)
         // \left( … \middle| … \right): one delimiter object, the parts between \middle as its arguments
@@ -168,19 +169,32 @@ class Writer {
           mcs += `<m:mc><m:mcPr><m:count m:val="${e - c}"/><m:mcJc m:val="${aligns[c]}"/></m:mcPr></m:mc>`
           c = e
         }
-        const body = rows.map((r) => `<m:mr>${Array.from({ length: cols }, (_, c) => this.arg('e', r.k?.[c]?.k?.[0], color)).join('')}</m:mr>`).join('')
+        // (Word's matrix has no rules: a ruled cell is a box with the lines of those sides)
+        const cell = (td: MNode | undefined) => {
+          const n = td?.k?.[0]
+          const lines = td?.n?.lines
+          return lines ? `<m:e>${borderBox(lines, n ? this.node(n, color) : '')}</m:e>` : this.arg('e', n, color)
+        }
+        const body = rows.map((r) => `<m:mr>${Array.from({ length: cols }, (_, c) => cell(r.k?.[c])).join('')}</m:mr>`).join('')
         return `<m:m><m:mPr><m:mcs>${mcs}</m:mcs></m:mPr>${body}</m:m>`
       }
       case 'mphantom':
         return `<m:phant><m:phantPr><m:show m:val="0"/></m:phantPr><m:e>${this.row(k, color)}</m:e></m:phant>`
-      case 'menclose':
-        return `<m:borderBox><m:e>${this.row(k, color)}</m:e></m:borderBox>`
       case 'annotation':
         return ''
       default:
         return this.row(k, color)
     }
   }
+}
+
+/** `m:borderBox` showing the sides and strikes told (the properties in the order of CT_BorderBoxPr) */
+function borderBox({ sides, strikes }: NonNullable<MNote['lines']>, body: string): string {
+  const on = (name: string) => `<m:${name} m:val="1"/>`
+  const pr =
+    ([['top', 'hideTop'], ['bottom', 'hideBot'], ['left', 'hideLeft'], ['right', 'hideRight']] as const).map(([side, name]) => (sides.includes(side) ? '' : on(name))).join('') +
+    ([['h', 'strikeH'], ['v', 'strikeV'], ['bltr', 'strikeBLTR'], ['tlbr', 'strikeTLBR']] as const).map(([k, name]) => (strikes.includes(k) ? on(name) : '')).join('')
+  return `<m:borderBox>${pr ? `<m:borderBoxPr>${pr}</m:borderBoxPr>` : ''}${body ? `<m:e>${body}</m:e>` : '<m:e/>'}</m:borderBox>`
 }
 
 interface Big {
@@ -207,6 +221,14 @@ function bigOf(n: MNode): Big | undefined {
 }
 
 const isStop = (n: MNode) => n.t === 'mo' && STOP.has(n.x ?? '')
+
+/** an equation (`m:oMath`, `m:oMathPara` for one that stands by itself) of a MathML tree, with its namespace declared */
+export function nodeOmml(node: MNode, display: boolean, w = 'w:'): string {
+  const body = new Writer(w).node(node)
+  if (!body) return ''
+  const decl = ` xmlns:m="${M_NS}"`
+  return display ? `<m:oMathPara${decl}><m:oMath>${body}</m:oMath></m:oMathPara>` : `<m:oMath${decl}>${body}</m:oMath>`
+}
 
 /** the attribute value of a text: line breaks and tabs as character references, so they come back as they were */
 const attrText = (s: string) => escAttr(s).replace(/\r/g, '&#13;').replace(/\n/g, '&#10;').replace(/\t/g, '&#9;')

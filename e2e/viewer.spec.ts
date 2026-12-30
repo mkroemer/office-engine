@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import { gunzipSync } from 'node:zlib'
 import { parasToDocx } from '../src/core/convert'
 import { BlobSource } from '../src/core/source'
 import { ZipArchive } from '../src/core/zip'
@@ -252,9 +253,11 @@ describe('viewing', () => {
       await input.fill((await input.inputValue()).replace('Opened from an SVG file', 'Edited picture'))
       await page.waitForFunction((was) => (document.querySelector('[data-testid=de-picture] img') as HTMLImageElement | null)?.src !== was, before)
       const saved = await v.download(() => v.barButton('Save').click())
-      expect(saved.name).toBe('picture.svg')
-      expect(saved.text).toContain('Edited picture')
-      expect(saved.text).toStartWith('<?xml')
+      // saved under its own name, so a .svgz is compressed again
+      expect(saved.name).toBe(name)
+      const text = name.endsWith('.svgz') ? gunzipSync(saved.bytes).toString() : saved.text
+      expect(text).toContain('Edited picture')
+      expect(text).toStartWith('<?xml')
       const labels = await v.menuLabels()
       expect(labels).toContain('SVG picture')
       expect(labels).not.toContain('Web page')
@@ -374,10 +377,14 @@ describe('viewing', () => {
     expect(await svgText()).toContain('>Charge the card<')
     expect(await page.locator('.de-badge').innerText()).toBe('MMD')
     if (process.env.DIAGRAM_SHOTS) await page.screenshot({ path: `${process.env.DIAGRAM_SHOTS}/split-mmd.png` })
-    // a broken diagram: why, and the source, in the document
+    // a broken diagram: the last picture stays and the pane says why; with the pane closed, the reason and the source
+    // are the document
     await input.fill('flowchart TD\n  A --> B\ngitGraph')
     await page.waitForFunction(() => document.querySelector('.de-page-inner img') !== null)
     await input.fill('gitGraph\n  commit')
+    await page.locator('.de-src-notice', { hasText: 'not drawn' }).waitFor()
+    expect(await page.locator('.de-page-inner img').count()).toBe(1)
+    await page.getByTestId('de-code-toggle').click()
     await page.waitForFunction(() => document.querySelector('.de-page-inner')?.textContent?.includes('not drawn'))
     expect(v.errors).toEqual([])
   })

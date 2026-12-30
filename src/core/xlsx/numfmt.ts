@@ -1,6 +1,7 @@
 /** Excel number-format subset: General, fixed/grouped/percent/scientific/fraction, dates & times, sections & colors. */
 import { INDEXED } from '../color'
 import { dict } from '../dict'
+import { foreignDecimal } from '../number-input'
 
 /** Round a nonnegative value's 15 significant decimal digits without returning to binary. */
 export function fixedDecimal(v: number, decimals: number): string {
@@ -65,7 +66,8 @@ type Tok = { fill?: string } & (
   | { k: 'pct' }
   | { k: 'exp'; sign: boolean }
   | { k: 'slash' }
-  | { k: 'date'; v: string }
+  /** `at`: where the code of a field stands in its section, for those written with `y m d h s` */
+  | { k: 'date'; v: string; at?: number }
   | { k: 'text' }
   /** the word `General` inside a longer section: the number in the General format, at that place */
   | { k: 'general' }
@@ -85,7 +87,11 @@ interface Section {
   cond?: { op: string; v: number }
   /** language of `[$-LCID]` */
   lcid?: number
+  /** `[DBNum1]`: numbers in East Asian numerals */
+  dbnum?: boolean
   hasDigits: boolean
+  /** it has a text in quotes, be it an empty one: `""` alone shows nothing */
+  quoted?: boolean
 }
 
 const COLORS: Record<string, string> = dict({
@@ -98,10 +104,50 @@ const NUMBERED = ['black', 'white', 'red', 'green', 'blue', 'yellow', 'magenta',
 const numberedColor = (n: number): string | undefined => (n >= 1 && n <= 8 ? COLORS[NUMBERED[n - 1]] : n >= 9 && n <= 56 ? INDEXED[n + 7] : undefined)
 
 const JAPANESE = 0x11
-/** the eras of the `g` code by their first day (year, month from 0, day), the newest first */
-const ERAS: [string, number, number, number][] = [['R', 2019, 4, 1], ['H', 1989, 0, 8], ['S', 1926, 11, 25], ['T', 1912, 6, 30], ['M', 1868, 0, 1]]
+/** the eras of the `g` codes by their first day (year, month from 0, day), the newest first: as `g`, `gg` and `ggg` write them */
+const ERAS: [string[], number, number, number][] = [
+  [['R', '令', '令和'], 2019, 4, 1], [['H', '平', '平成'], 1989, 0, 8], [['S', '昭', '昭和'], 1926, 11, 25], [['T', '大', '大正'], 1912, 6, 30], [['M', '明', '明治'], 1868, 0, 1],
+]
 const eraOf = (Y: number, M: number, D: number) => ERAS.find(([, y, m, d]) => Y > y || (Y === y && (M > m || (M === m && D >= d))))!
-const WEEKDAYS_JA = ['日曜日', '月曜日', '火曜日', '水曜日', '木曜日', '金曜日', '土曜日']
+
+const CHINESE = 0x04
+const KOREAN = 0x12
+/** whether the LCID is of a Chinese written in traditional characters (Taiwan, Hong Kong, Macau) */
+const traditional = (lcid: number | undefined) => lcid !== undefined && [0x0404, 0x0c04, 0x1404, 0x7c04].includes(lcid & 0xffff)
+
+/**
+ * `n` (a whole number of up to 16 digits, or one with decimals) as `[DBNum1]` writes it: 一百二十三, in Japanese 百二十三.
+ * `field`: a part of a date, where ten is 十 and not 一十. Undefined: it is not read out.
+ */
+function numerals(n: number, lcid: number | undefined, field = false): string | undefined {
+  const [whole, decimals] = String(n).split('.')
+  if (!/^\d{1,16}$/.test(whole) || (decimals !== undefined && !/^\d+$/.test(decimals))) return undefined
+  const japanese = lcid !== undefined && (lcid & 0x3ff) === JAPANESE
+  const digit = '〇一二三四五六七八九'
+  const big = traditional(lcid) ? ['', '萬', '億', '兆'] : japanese ? ['', '万', '億', '兆'] : ['', '万', '亿', '兆']
+  let out = ''
+  /** zeros passed since the last digit written: one 〇 stands for them in Chinese */
+  let gap = false
+  for (let i = 0; i < whole.length; i++) {
+    const at = whole.length - 1 - i
+    const d = Number(whole[i])
+    const unit = ['', '十', '百', '千'][at % 4]
+    if (d === 0) gap = out !== ''
+    else {
+      if (gap && !japanese) out += digit[0]
+      gap = false
+      // (Japanese says no "one" before ten, a hundred and a thousand; neither does Chinese for the ten of a date)
+      out += (d === 1 && unit && (japanese || (field && !out && unit === '十')) ? '' : digit[d]) + unit
+    }
+    // the name of the group of four, where the group holds something
+    if (at && at % 4 === 0 && Number(whole.slice(Math.max(0, i - 3), i + 1))) {
+      out += big[at / 4]
+      gap = false
+    }
+  }
+  out ||= digit[0]
+  return decimals === undefined ? out : `${out}.${[...decimals].map((d) => digit[Number(d)]).join('')}`
+}
 
 interface Names {
   months: string[]
@@ -147,7 +193,18 @@ const LOCALES: Record<number, Names> = {
   },
 }
 
-const namesOf = (lcid: number | undefined): Names => (lcid === undefined ? EN : (LOCALES[lcid & 0x3ff] ?? EN))
+const cjk = (month: string, days: string, daysShort: string): Names => {
+  const months = words('1,2,3,4,5,6,7,8,9,10,11,12').map((m) => m + month)
+  return { months, monthsShort: months, days: words(days), daysShort: words(daysShort) }
+}
+const CJK: Record<number, Names> = {
+  [JAPANESE]: cjk('月', '日曜日,月曜日,火曜日,水曜日,木曜日,金曜日,土曜日', '日,月,火,水,木,金,土'),
+  [CHINESE]: cjk('月', '星期日,星期一,星期二,星期三,星期四,星期五,星期六', '周日,周一,周二,周三,周四,周五,周六'),
+  [KOREAN]: cjk('월', '일요일,월요일,화요일,수요일,목요일,금요일,토요일', '일,월,화,수,목,금,토'),
+}
+const TRADITIONAL = cjk('月', '星期日,星期一,星期二,星期三,星期四,星期五,星期六', '週日,週一,週二,週三,週四,週五,週六')
+
+const namesOf = (lcid: number | undefined): Names => (lcid === undefined ? EN : traditional(lcid) ? TRADITIONAL : (CJK[lcid & 0x3ff] ?? LOCALES[lcid & 0x3ff] ?? EN))
 
 function splitSections(fmt: string): string[] {
   const out: string[] = []
@@ -178,7 +235,9 @@ function parseSection(src: string): Section {
   let color: string | undefined
   let cond: Section['cond']
   let lcid: number | undefined
+  let dbnum = false
   let isDate = false
+  let quoted = false
   let i = 0
   /** a fill read, and the place of the token it stands before (of several, the first counts) */
   let fill: { v: string; at: number } | undefined
@@ -194,8 +253,8 @@ function parseSection(src: string): Section {
   }
   const lower = src.toLowerCase()
   const japanese = () => lcid !== undefined && (lcid & 0x3ff) === JAPANESE
-  /** Japanese codes taken for date fields, with what each stands for in a section that turns out to hold a number */
-  const japaneseAt: { at: number; v: string }[] = []
+  /** East Asian codes taken for date fields, with what each stands for in a section that turns out to hold a number */
+  const eastAsianAt: { at: number; v: string }[] = []
   while (i < src.length) {
     filled()
     const c = src[i]
@@ -203,6 +262,7 @@ function parseSection(src: string): Section {
     if (c === '"') {
       const e = src.indexOf('"', i + 1)
       lit(src.slice(i + 1, e < 0 ? undefined : e))
+      quoted = true
       i = e < 0 ? src.length : e + 1
     } else if (c === '\\') {
       lit(src[i + 1] ?? '')
@@ -221,6 +281,7 @@ function parseSection(src: string): Section {
       const body = src.slice(i + 1, e < 0 ? undefined : e)
       const bl = body.toLowerCase()
       if (COLORS[bl]) color = COLORS[bl]
+      else if (bl === 'dbnum1') dbnum = true
       else if (/^color\s*\d+$/.test(bl)) color = numberedColor(Number(bl.slice(5)))
       else if (/^(h+|m+|s+)$/.test(bl)) {
         toks.push({ k: 'elapsed', v: bl[0] as 'h' | 'm' | 's', n: bl.length })
@@ -279,20 +340,25 @@ function parseSection(src: string): Section {
       toks.push({ k: 'date', v: src[i] === 'a' ? 'a/p' : 'A/P' })
       isDate = true
       i += 3
-    } else if (japanese() && !toks.length && /^ge(?![a-z0-9+-])/.test(lower.slice(i, i + 3))) {
-      // only where the section starts: further on a `g` or an `e` may be part of something else
-      japaneseAt.push({ at: toks.push({ k: 'date', v: 'g' }) - 1, v: '' })
-      japaneseAt.push({ at: toks.push({ k: 'date', v: 'e' }) - 1, v: src[i + 1] })
-      i += 2
-    } else if (japanese() && /^aaaa(?!a)/.test(lower.slice(i, i + 5)) && lower[i - 1] !== 'a') {
-      japaneseAt.push({ at: toks.push({ k: 'date', v: 'aaaa' }) - 1, v: src.slice(i, i + 4) })
-      i += 4
+    } else if (japanese() && (lc === 'g' || lc === 'e')) {
+      // the era (`g`, `gg`, `ggg`) and the year in it (`e`, `ee`)
+      let j = i
+      while (lower[j] === lc) j++
+      // (beside a number they are letters, but for the `g` of `ge`, which shows as nothing there too)
+      eastAsianAt.push({ at: toks.push({ k: 'date', v: lower.slice(i, j) }) - 1, v: lc === 'g' && lower[j] === 'e' ? '' : src.slice(i, j) })
+      i = j
+    } else if (lower.startsWith('aaa', i)) {
+      // the day of the week, short and whole, in the section's language
+      let j = i
+      while (lower[j] === 'a') j++
+      eastAsianAt.push({ at: toks.push({ k: 'date', v: j - i > 3 ? 'aaaa' : 'aaa' }) - 1, v: src.slice(i, j) })
+      i = j
     } else if ('ymdhs'.includes(lc) || (lc === 'g' && lower.startsWith('ge', i)) || lc === 'b') {
       let j = i
       while (lower[j] === lc) j++
       if (lc === 'b' || lc === 'g') lit('')
       else {
-        toks.push({ k: 'date', v: lower.slice(i, j) })
+        toks.push({ k: 'date', v: lower.slice(i, j), at: i })
         isDate = true
       }
       i = j
@@ -315,9 +381,9 @@ function parseSection(src: string): Section {
     if (toks[a]?.k !== 'digit' || !(den?.k === 'digit' || (den?.k === 'lit' && /^\s*[1-9]/.test(den.v)))) toks[at] = { k: 'lit', v: '/', fill: t.fill }
   })
   const hasDigits = toks.some((t) => t.k === 'digit')
-  if (hasDigits) for (const j of japaneseAt) toks[j.at] = { k: 'lit', v: j.v, fill: toks[j.at].fill }
-  else if (japaneseAt.length) isDate = true
-  return { toks, color, isDate, cond, lcid, hasDigits }
+  if (hasDigits) for (const j of eastAsianAt) toks[j.at] = { k: 'lit', v: j.v, fill: toks[j.at].fill }
+  else if (eastAsianAt.length) isDate = true
+  return { toks, color, isDate, cond, lcid, hasDigits, ...(quoted ? { quoted } : {}), ...(dbnum && !(lcid !== undefined && (lcid & 0x3ff) === KOREAN) ? { dbnum } : {}) }
 }
 
 const cache = new Map<string, Section[]>()
@@ -340,6 +406,35 @@ export function isDateFormat(fmt: string): boolean {
   return compile(fmt)[0].isDate
 }
 
+/** how many of the sections of a format are for numbers: in a date's, a last one with `@` is for text (`h:mm;@`, as Excel writes them) */
+const forNumbers = (secs: Section[]): number => (secs.length > 1 && secs.length < 4 && secs[0].isDate && secs[secs.length - 1].toks.some((t) => t.k === 'text') ? secs.length - 1 : secs.length)
+
+/**
+ * The format a sum of times (`v` days) is shown in, made of the cells' format `fmt`: a time of day runs round after 24
+ * hours (31:12 reads 7:12), which is wrong of a duration, so the largest unit the format writes goes on counting: the
+ * hours from a day on (`[h]`); where it writes none, the minutes from an hour on (`[mm]`), the seconds from a minute on.
+ * A format of a date, one that counts on already and one with AM / PM (a time of the clock: an average of them is one,
+ * a sum runs round as it does in a cell) stay as they are. A negative sum has the section for negative numbers.
+ */
+export function elapsedFormat(fmt: string, v: number): string {
+  if (!fmt || fmt === 'General') return fmt
+  const secs = compile(fmt)
+  const used = v < 0 && forNumbers(secs) > 1 && !secs.some((s) => s.cond) ? 1 : 0
+  const { isDate, toks } = secs[used]
+  if (!isDate) return fmt
+  const fields = toks.flatMap((t) => (t.k === 'date' ? [t] : []))
+  if (toks.some((t) => t.k === 'elapsed') || fields.some((t) => !/^[hms.]/.test(t.v))) return fmt
+  const of = (unit: string) => fields.find((t) => t.v.startsWith(unit))
+  const seconds = of('s')
+  // (an `m` with neither hours nor seconds is the month)
+  const [code, from] = of('h') ? [of('h'), 1] : seconds && of('m') ? [of('m'), 1 / 24] : [seconds, 1 / 1440]
+  if (!code || Math.abs(v) < from) return fmt
+  const parts = splitSections(fmt)
+  const own = parts[used]
+  parts[used] = `${own.slice(0, code.at)}[${own.slice(code.at, code.at! + code.v.length)}]${own.slice(code.at! + code.v.length)}`
+  return parts.join(';')
+}
+
 /** whether `fmt` shows a number as a percentage: a `%` that is not quoted, nor the width of one (`0_%`) */
 export const isPercentFormat = (fmt: string): boolean => fmt.replace(/"[^"]*"|\\.|[_*].|\[[^\]]*\]/g, '').includes('%')
 
@@ -348,7 +443,12 @@ export const isPercentFormat = (fmt: string): boolean => fmt.replace(/"[^"]*"|\\
  * decimals that fit, rounded, and scientific notation when the integer part does not fit or the number is below
  * 1E-4. `#` when not even that fits.
  */
-export function formatGeneral(v: number, max = Infinity): string {
+export function formatGeneral(v: number, max = Infinity, decimal = '.'): string {
+  const text = general(v, max)
+  return decimal === '.' ? text : text.replace('.', decimal)
+}
+
+function general(v: number, max: number): string {
   if (!Number.isFinite(v)) return String(v)
   if (v === 0) return '0'
   const neg = v < 0 ? 1 : 0
@@ -379,8 +479,50 @@ export function formatGeneral(v: number, max = Infinity): string {
   return (neg ? '-' : '') + mant + 'E' + (exp < 0 ? '-' : '+') + String(Math.abs(exp)).padStart(2, '0')
 }
 
-function group(intStr: string): string {
-  return intStr.replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+/**
+ * The signs numbers are shown with for a reader: what a format code writes as `.` and `,` (the code itself, the file and
+ * formulas keep those), and the short date that the built-in formats 14 and 22 stand for. None given: a point, commas
+ * and m/d/yyyy. They are plain characters, so that every copy of a room that is given them writes the same.
+ */
+export interface ShownSigns {
+  decimal: string
+  group: string
+  /** the format code of the reader's short date */
+  date?: string
+}
+
+const POINT: ShownSigns = { decimal: '.', group: ',' }
+
+/** `x` when it is a `ShownSigns` (it may come from another machine) */
+export function signsOf(x: unknown): ShownSigns | undefined {
+  const s = x as Partial<ShownSigns> | null | undefined
+  const sign = (c: unknown) => typeof c === 'string' && c.length <= 1 && !/\d/.test(c)
+  return s && sign(s.decimal) && s.decimal && sign(s.group) && (s.date === undefined || (typeof s.date === 'string' && s.date.length <= 40)) ? (s as ShownSigns) : undefined
+}
+
+/** `text` as it is searched and matched where thousands are set apart by a space: the no-break spaces count as the one that is typed (same length) */
+export const spaced = (text: string, signs: ShownSigns | undefined): string => (signs?.group === '\u00a0' ? text.replace(/[\u00a0\u202f]/g, ' ') : text)
+
+/**
+ * What came of replacing in a number shown with the signs of `s`, as `parseInput` reads it without a locale. Null: it
+ * has a separator and is no number written with these signs ("1.5", "0.250" or "1,500 €" where a comma is the decimal
+ * sign), so it could be read as another number: it stays the text. By the signs alone, not by a locale's data: every
+ * copy of a room replaces alike. `padded`: the cell itself writes 250 as "0.250" (its format is `0,000`).
+ */
+export function replacedNumber(text: string, s: ShownSigns, padded = false): string | null {
+  // (a space is typed for the no-break one between thousands, and either apostrophe for the other)
+  const group = s.group === '\u00a0' ? ' ' : s.group
+  const t = spaced(text, s).replace(/\u2019/g, "'").trim()
+  // (without any of these signs nothing is read in two ways; a formula has its own)
+  if (t.startsWith('=') || !(/[.,]/.test(t) || t.includes(s.decimal) || (group && t.includes(group)))) return text
+  const lit = (c: string) => c.replace(/[\\^$.*+?()[\]{}|/-]/g, '\\$&')
+  const whole = group ? `(?:\\d{1,3}(?:${lit(group)}\\d{3})+|\\d+)` : '\\d+'
+  const m = new RegExp(`^([-+]?)(${whole})?(?:${lit(s.decimal)}(\\d*))?((?:[eE][-+]?\\d+)?%?)$`).exec(t)
+  return m && (m[2] || m[3]) && (padded || !!m[3] || !foreignDecimal(m[2] ?? '')) ? `${m[1]}${(m[2] ?? '0').replace(/\D/g, '')}${m[3] ? '.' + m[3] : ''}${m[4]}` : null
+}
+
+function group(intStr: string, sign: string): string {
+  return intStr.replace(/\B(?=(\d{3})+(?!\d))/g, sign)
 }
 
 /** Digits to the placeholders they fill from the right: the ones left over show 0, a space (`?`) or nothing (`#`). */
@@ -417,7 +559,7 @@ function scientific(val: number, intPlaces: number, decs: number): { fixed: stri
   }
 }
 
-function formatNumber(v: number, sec: Section): string {
+function formatNumber(v: number, sec: Section, signs: ShownSigns): string {
   const toks = sec.toks
   let val = Math.abs(v)
   const pctCount = toks.filter((t) => t.k === 'pct').length
@@ -474,7 +616,7 @@ function formatNumber(v: number, sec: Section): string {
   let out = ''
   if (!hasInnerLit) {
     let placed = false
-    const body = grouping ? group(intPart) : intPart
+    const body = grouping ? group(intPart, signs.group) : intPart
     for (let i = 0; i < intEnd; i++) {
       const t = toks[i]
       out += mark(t)
@@ -511,7 +653,7 @@ function formatNumber(v: number, sec: Section): string {
   }
   if (dotIdx >= 0) {
     out += mark(toks[dotIdx])
-    out += decPart.length || decToks.some((t) => (t as { v: string }).v === '0') ? '.' + decPart : decCount ? '.' : ''
+    out += decPart.length || decToks.some((t) => (t as { v: string }).v === '0') ? signs.decimal + decPart : decCount ? signs.decimal : ''
   }
   const tailStart = expIdx >= 0 ? expIdx : dotIdx >= 0 ? dotIdx + 1 : intEnd
   for (let i = tailStart; i < toks.length; i++) {
@@ -664,7 +806,139 @@ function civil(n: number, date1904: boolean): { Y: number; M: number; D: number;
   return { Y: d.getUTCFullYear(), M: d.getUTCMonth(), D: d.getUTCDate(), dow }
 }
 
-function formatDate(v: number, sec: Section, date1904: boolean): string {
+/** whether the `m` at `idx` is the minutes, not the month: it is beside the hours or the seconds */
+function isMinute(toks: Tok[], idx: number): boolean {
+  for (let j = idx - 1; j >= 0; j--) {
+    const t = toks[j]
+    if (t.k === 'date') return t.v[0] === 'h'
+    if (t.k === 'elapsed') return t.v === 'h'
+  }
+  for (let j = idx + 1; j < toks.length; j++) {
+    const t = toks[j]
+    if (t.k === 'date') return t.v[0] === 's'
+    if (t.k === 'elapsed') return t.v === 's'
+  }
+  return false
+}
+
+/** one field of a date in a text: how it is written, what it says, and whether digits beside it could be taken for its own */
+interface ShownField {
+  kind: 'year' | 'short year' | 'month' | 'day' | 'weekday' | 'hour' | 'minute' | 'second' | 'half'
+  source: string
+  read: (said: string) => number
+  open?: boolean
+}
+
+interface ShownDate {
+  fields: ShownField[]
+  pattern: RegExp
+}
+
+const shownDates = new WeakMap<Section, ShownDate | null>()
+/** the fields of a date that section `sec` writes and the pattern of such a text; null for one that is not read back */
+function shownDate(sec: Section): ShownDate | null {
+  let of = shownDates.get(sec)
+  if (of === undefined) shownDates.set(sec, (of = readShownDate(sec)))
+  return of
+}
+
+function readShownDate(sec: Section): ShownDate | null {
+  const names = namesOf(sec.lcid)
+  const lit = (t: string) => t.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&').replace(/\s+/g, '\\s+')
+  const named = (kind: ShownField['kind'], ...lists: string[][]): ShownField => {
+    const at = (said: string) => lists.map((l) => l.findIndex((x) => x.toLowerCase() === said.toLowerCase())).find((i) => i >= 0) ?? -1
+    return { kind, source: lists.flat().sort((x, y) => y.length - x.length).map(lit).join('|'), read: at, open: /\d/.test(lists.flat().join('')) }
+  }
+  const digits = (kind: ShownField['kind'], n: number): ShownField => ({ kind, source: n > 1 ? `\\d{${n}}` : '\\d{1,2}', read: Number, open: n < 2 })
+  const fields: ShownField[] = []
+  let pattern = ''
+  // (12/1 and 1/21 are the same text where nothing is between a day and a month of one digit or two)
+  let [open, digit] = [false, false]
+  const write = (source: string, first: boolean, last: boolean, opens = false): boolean => {
+    if ((open && first) || (opens && digit)) return false
+    pattern += source
+    if (source) [open, digit] = [opens, last]
+    return true
+  }
+  for (const [i, t] of sec.toks.entries()) {
+    const text = t.k === 'lit' ? t.v : t.k === 'comma' ? ',' : t.k === 'dot' ? '.' : undefined
+    if (text !== undefined) {
+      if (!write(lit(text), /^\d/.test(text), /\d$/.test(text))) return null
+      continue
+    }
+    if (t.k !== 'date') return null
+    const [c, n] = [t.v[0], t.v.length]
+    let f: ShownField
+    if (/^(am\/pm|a\/p)$/i.test(t.v)) f = { kind: 'half', source: n > 3 ? '[ap]m' : '[ap]', read: (said) => (/^p/i.test(said) ? 1 : 0) }
+    else if (c === 'y') f = n > 2 ? digits('year', 4) : digits('short year', 2)
+    // (a name may be written in full where the format cuts it, not the other way round)
+    else if (c === 'm' && n > 2 && n !== 5) f = n === 3 ? named('month', names.monthsShort, names.months) : named('month', names.months)
+    else if (c === 'd' && n > 2) f = n === 3 ? named('weekday', names.daysShort, names.days) : named('weekday', names.days)
+    else if ('mdhs'.includes(c) && n <= 2) f = digits(c === 'd' ? 'day' : c === 'h' ? 'hour' : c === 's' ? 'second' : isMinute(sec.toks, i) ? 'minute' : 'month', n)
+    else return null
+    const number = f.source.startsWith('\\d') || !!f.open
+    if (!write(`(${f.source})`, number, number, f.open)) return null
+    fields.push(f)
+  }
+  return { fields, pattern: new RegExp(`^\\s*${pattern.trim()}\\s*$`, 'iu') }
+}
+
+/**
+ * The date `v` with what `text` says of it: `text` is what the format `fmt` writes for `v`, or that with something in it
+ * changed. What the format does not write (the time of a day, the year of "9 Dec", the century of "9-Dec-25") stays as
+ * `v` has it, and the weekday goes with the day. Read by the format alone, not by a locale's data: every copy of a room
+ * reads alike. Undefined: a text the format would not write, with a digit or a letter less than it writes too (it would
+ * be another date, and nobody would see it), and any text of a format that counts hours on (`[h]`), names an era or
+ * parts a second.
+ */
+export function readAsShown(text: string, v: number, fmt: string, date1904 = false): number | undefined {
+  const sec = compile(fmt)[0]
+  if (!sec.isDate || v < 0 || v > 2958465) return undefined
+  const shown = shownDate(sec)
+  const said = shown?.pattern.exec(text)
+  if (!shown || !said) return undefined
+  // (rounded to the second, as it is shown)
+  let day = Math.floor(v)
+  let secs = Math.round((v - day) * 86400)
+  if (secs >= 86400) [day, secs] = [day + 1, 0]
+  const { Y, M, D } = civil(day, date1904)
+  let [y, mo, d, h, mi, s] = [Y, M + 1, D, Math.floor(secs / 3600), Math.floor(secs / 60) % 60, secs % 60]
+  let half: number | undefined
+  for (const [i, f] of shown.fields.entries()) {
+    const n = f.read(said[i + 1])
+    if (f.kind === 'year') y = n
+    else if (f.kind === 'short year') y = Y - (Y % 100) + n
+    else if (f.kind === 'month') mo = f.read === Number ? n : n + 1
+    else if (f.kind === 'day') d = n
+    else if (f.kind === 'hour') h = n
+    else if (f.kind === 'minute') mi = n
+    else if (f.kind === 'second') s = n
+    else if (f.kind === 'half') half = n
+  }
+  if (half !== undefined) {
+    if (shown.fields.some((f) => f.kind === 'hour') && (h < 1 || h > 12)) return undefined
+    h = (h % 12) + half * 12
+  }
+  if (h > 23 || mi > 59 || s > 59) return undefined
+  const now = h * 3600 + mi * 60 + s
+  // (a part of the day finer than is shown stays, where the time does)
+  const time = now === secs ? (day === Math.floor(v) ? v - day : 0) : now / 86400
+  let next = now === secs ? v : day + time
+  if (y !== Y || mo !== M + 1 || d !== D) {
+    if (y < (date1904 ? 1904 : 1900) || y > 9999 || mo < 1 || mo > 12 || d < 1 || d > new Date(Date.UTC(y, mo, 0)).getUTCDate()) return undefined
+    const serial = Date.UTC(y, mo - 1, d) / 86400000 + 25569 - (date1904 ? 1462 : 0)
+    // (Excel counts a 29 February 1900: its days before March of that year are not those of the calendar)
+    if (!date1904 && serial < 61) return undefined
+    next = serial + time
+  }
+  // What is shown then is to say the same, field by field: not a year written twice of which one was changed, nor
+  // another weekday (the one of before goes with its day).
+  const [was, then] = [v, next].map((x) => shown.pattern.exec(formatValue(x, fmt, date1904).text))
+  const same = (f: ShownField, x: string, z: string | undefined) => z !== undefined && f.read(x) === f.read(z)
+  return shown.fields.every((f, i) => same(f, said[i + 1], then?.[i + 1]) || (f.kind === 'weekday' && same(f, said[i + 1], was?.[i + 1]))) ? next : undefined
+}
+
+function formatDate(v: number, sec: Section, date1904: boolean, decimal: string): string {
   const toks = sec.toks
   const hasAmPm = toks.some((t) => t.k === 'date' && /^(am\/pm|a\/p)$/i.test(t.v ?? ''))
   // Excel rounds to seconds (also for date-only formats), or the digits of ".0", before
@@ -685,26 +959,15 @@ function formatDate(v: number, sec: Section, date1904: boolean): string {
   const Mi = Math.floor((secOfDay % 3600) / 60)
   const S = secOfDay % 60
   const frac = ticks % unit
-  const pad = (n: number, w = 2) => String(n).padStart(w, '0')
+  // (in numerals a field is a number, with no zero before it; a year is its digits one by one)
+  const numeral = (n: number) => (sec.dbnum ? numerals(n, sec.lcid, true)! : String(n))
+  const pad = (n: number, w = 2) => (sec.dbnum ? numeral(n) : String(n).padStart(w, '0'))
+  const year = (y: number) => (sec.dbnum ? [...String(y)].map((d) => numerals(Number(d), sec.lcid)).join('') : String(y))
   let out = ''
-  // decide month vs minute for 'm'/'mm'
-  const isMinute = (idx: number) => {
-    for (let j = idx - 1; j >= 0; j--) {
-      const t = toks[j]
-      if (t.k === 'date') return t.v[0] === 'h'
-      if (t.k === 'elapsed') return t.v === 'h'
-    }
-    for (let j = idx + 1; j < toks.length; j++) {
-      const t = toks[j]
-      if (t.k === 'date') return t.v[0] === 's'
-      if (t.k === 'elapsed') return t.v === 's'
-    }
-    return false
-  }
   toks.forEach((t, idx) => {
     out += mark(t)
     if (t.k === 'lit') return (out += t.v)
-    if (t.k === 'general') return (out += formatGeneral(v))
+    if (t.k === 'general') return (out += formatGeneral(v, Infinity, decimal))
     if (t.k === 'elapsed') {
       const secs = t.v === 'h' ? 3600 : t.v === 'm' ? 60 : 1
       out += pad(Math.floor(totalTicks / (secs * unit)), t.n)
@@ -719,34 +982,41 @@ function formatDate(v: number, sec: Section, date1904: boolean): string {
       return
     }
     const tv = t.v
-    switch (tv === 'aaaa' ? tv : tv[0] === 'a' ? 'A' : tv[0]) {
+    switch (tv === 'aaaa' || tv === 'aaa' ? tv : tv[0] === 'a' ? 'A' : tv[0]) {
       case 'aaaa':
-        out += WEEKDAYS_JA[dow]
+        out += names.days[dow]
+        break
+      case 'aaa':
+        out += names.daysShort[dow]
         break
       case 'g':
-        out += eraOf(Y, M, D)[0]
+        out += eraOf(Y, M, D)[0][Math.min(tv.length, 3) - 1]
         break
-      case 'e':
-        // after `g` the year of its era, by itself the year
-        out += toks[idx - 1]?.k === 'date' && (toks[idx - 1] as { v: string }).v === 'g' ? Y - eraOf(Y, M, D)[1] + 1 : Y
+      case 'e': {
+        // the year of its era where the section names one (by itself `e` is the year)
+        const era = toks.some((x) => x.k === 'date' && x.v[0] === 'g')
+        const n = era ? Y - eraOf(Y, M, D)[1] + 1 : Y
+        out += tv.length > 1 ? pad(n) : era ? numeral(n) : year(n)
         break
+      }
       case 'b':
         // the Buddhist year, its last two digits
         out += pad((Y + 543) % 100)
         break
       case 'y':
-        out += tv.length <= 2 ? pad(Y % 100) : String(Y)
+        out += tv.length > 2 ? year(Y) : sec.dbnum ? year(Y).slice(-2) : pad(Y % 100)
         break
       case 'm':
-        if (tv.length <= 2 && isMinute(idx)) out += tv.length === 2 ? pad(Mi) : String(Mi)
-        else if (tv.length === 1) out += M + 1
+        if (tv.length <= 2 && isMinute(toks, idx)) out += tv.length === 2 ? pad(Mi) : numeral(Mi)
+        else if (tv.length === 1) out += numeral(M + 1)
         else if (tv.length === 2) out += pad(M + 1)
         else if (tv.length === 3) out += names.monthsShort[M]
-        else if (tv.length === 5) out += [...names.months[M]][0]
+        // (the narrow name of a month is its first letter; where months are numbered, `12月`, that is all of it)
+        else if (tv.length === 5) out += /^\d/.test(names.months[M]) ? names.months[M] : [...names.months[M]][0]
         else out += names.months[M]
         break
       case 'd':
-        if (tv.length === 1) out += D
+        if (tv.length === 1) out += numeral(D)
         else if (tv.length === 2) out += pad(D)
         else if (tv.length === 3) out += names.daysShort[dow]
         else out += names.days[dow]
@@ -754,14 +1024,14 @@ function formatDate(v: number, sec: Section, date1904: boolean): string {
       case 'h': {
         let h = H
         if (hasAmPm) h = h % 12 || 12
-        out += tv.length >= 2 ? pad(h) : String(h)
+        out += tv.length >= 2 ? pad(h) : numeral(h)
         break
       }
       case 's':
-        out += tv.length >= 2 ? pad(S) : String(S)
+        out += tv.length >= 2 ? pad(S) : numeral(S)
         break
       case '.':
-        out += '.' + pad(Math.floor(frac / Math.pow(10, fracDigits - (tv.length - 1))), tv.length - 1)
+        out += decimal + pad(Math.floor(frac / Math.pow(10, fracDigits - (tv.length - 1))), tv.length - 1)
         break
       case 'A':
         {
@@ -782,7 +1052,7 @@ export interface Formatted {
   color?: string
   /** where in `text` the format fills the width of the cell (`*`), and with which character */
   fill?: Fill
-  /** a date outside the serials Excel has (TEXT() gives #VALUE!; a cell shows ########) */
+  /** a date outside the serials Excel has, or below 0 where days are counted from 1900 (TEXT() gives #VALUE!; a cell shows ########) */
   invalid?: boolean
 }
 
@@ -790,17 +1060,30 @@ export interface Formatted {
  * A number as a cell with the format `fmt` shows it. `forText`: as TEXT() has it, which does not put a minus sign
  * on what shows as zero (-0.004 as 0.00), and tells a date out of range.
  */
-export function formatValue(v: number, fmt: string | undefined, date1904 = false, forText = false): Formatted {
-  const f = formatted(v, fmt, date1904, forText)
+export function formatValue(v: number, fmt: string | undefined, date1904 = false, forText = false, signs = POINT): Formatted {
+  const f = formatted(v, fmt, date1904, forText, signs)
   const at = f.text.indexOf(FILL)
   if (at < 0) return f
   // (Excel fills at the first one of a section)
   return { ...f, text: withoutFills(f.text), fill: [at, String.fromCodePoint(f.text.codePointAt(at + 1)!)] }
 }
 
+/**
+ * Whether section `sec` of a format with conditions is for negative numbers alone: by its own condition, or as what is
+ * left after `[>=0]`. It writes the sign itself then, as the second section of a plain format does. (Not what is left
+ * after two conditions, nor after `[>0]`: Excel puts the minus there.) A number shown by `@` is shown as it is.
+ */
+function negativeAlone(sec: Section, [first, second]: Section[]): boolean {
+  if (sec.toks.some((t) => t.k === 'text')) return false
+  const { cond } = sec
+  if (cond) return cond.op === '<' ? cond.v <= 0 : (cond.op === '<=' || cond.op === '=') && cond.v < 0
+  return sec === second && first.cond?.op === '>=' && first.cond.v === 0
+}
+
 /** `formatValue`, the fills still in the text */
-function formatted(v: number, fmt: string | undefined, date1904: boolean, forText: boolean): Formatted {
-  if (!fmt || /^\s*general\s*$/i.test(fmt)) return { text: formatGeneral(v) }
+function formatted(v: number, fmt: string | undefined, date1904: boolean, forText: boolean, signs: ShownSigns): Formatted {
+  const plain = (x: number) => formatGeneral(x, Infinity, signs.decimal)
+  if (!fmt || /^\s*general\s*$/i.test(fmt)) return { text: plain(v) }
   const secs = compile(fmt)
   let sec = secs[0]
   let val = v
@@ -813,8 +1096,10 @@ function formatted(v: number, fmt: string | undefined, date1904: boolean, forTex
     }
     sec = secs.find(test) ?? secs.find((s) => !s.cond) ?? secs[0]
     if (secs.length > 1 && !sec.toks.length) return { text: '' }
+    // (one whose condition does not hold is taken where nothing else is: it is not for this number)
+    if (v < 0 && (!sec.cond || test(sec)) && negativeAlone(sec, secs)) val = -v
   } else {
-    const idx = pickSection(v, secs.length, (i) => !secs[i].toks.length)
+    const idx = pickSection(v, forNumbers(secs), (i) => !secs[i].toks.length)
     if (idx === null) return { text: '' }
     sec = secs[idx]
     if (idx === 1) val = -v
@@ -826,25 +1111,32 @@ function formatted(v: number, fmt: string | undefined, date1904: boolean, forTex
   const finite = Number.isFinite(scaled)
   if (!finite && sec.toks.some((t) => t.k === 'slash' || t.k === 'exp')) return { text: String(scaled), color: sec.color }
   if (sec.isDate) {
-    if (!finite || v < 0 || v > 2958465) return { text: '#'.repeat(8), invalid: true }
-    return { text: formatDate(v, sec, date1904), color: sec.color }
+    // (where days are counted from 1904 a time may be negative, and a date: that of the number without its sign, with a
+    // minus before it unless the section is the one for negative numbers)
+    if (!finite || v > 2958465 || (date1904 ? v <= -2957004 : v < 0)) return { text: '#'.repeat(8), invalid: true }
+    const shown = formatDate(Math.abs(v), sec, date1904, signs.decimal)
+    return { text: (val < 0 && (!forText || /[1-9]/.test(shown)) ? '-' : '') + shown, color: sec.color }
   }
   const neg = val < 0
-  const signed = (text: string): Formatted => ({ text: neg && (!forText || /[1-9]/.test(withoutFills(text))) ? '-' + text : text, color: sec.color })
+  // no minus before what shows as zero: in TEXT(), and in a cell where no condition took the number (-0.25 is 0 in
+  // `[>100]0.0;[<-100]0.0;0`)
+  const bareZero = forText || (hasCond && !sec.cond)
+  const signed = (text: string): Formatted => ({ text: neg && (!bareZero || /[1-9]/.test(withoutFills(text))) ? '-' + text : text, color: sec.color })
   if (sec.toks.some((t) => t.k === 'general')) {
     // the number stands where the word does; the sign goes before the whole, as with digit placeholders
-    const n = formatGeneral(Math.abs(val) * Math.pow(100, sec.toks.filter((t) => t.k === 'pct').length))
+    const x = Math.abs(val) * Math.pow(100, sec.toks.filter((t) => t.k === 'pct').length)
+    const n = (sec.dbnum && numerals(Number(formatGeneral(x)), sec.lcid)) || plain(x)
     return signed(sec.toks.map((t) => mark(t) + (t.k === 'lit' ? t.v : t.k === 'general' || t.k === 'text' ? n : t.k === 'pct' ? '%' : t.k === 'dot' ? '.' : t.k === 'comma' ? ',' : t.k === 'slash' ? '/' : '')).join(''))
   }
   if (!sec.hasDigits) {
-    // pure literal / text section ("-" for zero etc.)
+    // pure literal / text section ("-" for zero, "" to hide it, etc.)
     // (a section of nothing but `@`s shows a number once: `@@`)
     const once = sec.toks.every((t) => t.k === 'text' || (t.k === 'lit' && !t.v))
-    const lit = sec.toks.map((t, i) => mark(t) + (t.k === 'lit' ? t.v : t.k === 'pct' ? '%' : t.k === 'text' && !(once && i) ? formatGeneral(val) : '')).join('')
-    if (sec.toks.some((t) => t.k === 'text') || lit) return { text: lit, color: sec.color }
-    return { text: formatGeneral(v), color: sec.color }
+    const lit = sec.toks.map((t, i) => mark(t) + (t.k === 'lit' ? t.v : t.k === 'pct' ? '%' : t.k === 'text' && !(once && i) ? plain(val) : '')).join('')
+    if (sec.quoted || sec.toks.some((t) => t.k === 'text') || lit) return { text: lit, color: sec.color }
+    return { text: plain(v), color: sec.color }
   }
-  return signed(formatNumber(val, sec))
+  return signed(formatNumber(val, sec, signs))
 }
 
 /**

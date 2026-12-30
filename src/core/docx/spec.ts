@@ -1,4 +1,4 @@
-import type { Block, CellSpec, Inline, Paragraph, ParaSpec, SpecRun, Table, TableSpec, TrackMark } from './types'
+import type { Block, CellSpec, Inline, ParaDirty, Paragraph, ParaSpec, SpecRun, Table, TableCell, TableRow, TableSpec, TrackMark } from './types'
 
 /**
  * A page number field with more than its name: the name and its switches (`PAGE \* roman`, `NUMPAGES \# "00"`), or
@@ -7,23 +7,48 @@ import type { Block, CellSpec, Inline, Paragraph, ParaSpec, SpecRun, Table, Tabl
  */
 export const PAGE_FIELD = /^(PAGE|NUMPAGES|SECTIONPAGES)((?:\s+\\\*\s+[A-Za-z]+|\s+\\#\s+"[^"\\]{0,64}")*)$/i
 
+/**
+ * What a header / footer field is told apart by in the dialog's text, `{…}`: its instruction (`MERGEFIELD City`,
+ * `DATE \@ "d MMM"`, `= 2 + 3`) without the switches about its look; its name where the instruction cannot stand between
+ * braces. An instruction that begins with no name of a field (`Total_2`, a bookmark; none at all) is that of a `FIELD`.
+ */
+export function fieldLabel(instr: string): string {
+  const said = instr.replace(/\\\*\s*(MERGEFORMAT|CHARFORMAT)\b/gi, '').replace(/\s+/g, ' ').trim()
+  const own = /^(?:=|[A-Za-z]{1,20}(?=[ \\"]|$))/.exec(said)?.[0]
+  const name = own?.toUpperCase() ?? 'FIELD'
+  const label = `${name} ${said.slice(own?.length ?? 0).trimStart()}`.trimEnd()
+  return /[{}]/.test(label) || label.length > 80 ? name : label
+}
+
+/** the tokens of the fields of a part, one for each in their order: those that are alike are numbered (`DATE #2`) */
+export function fieldTokens(labels: string[]): string[] {
+  const seen = new Map<string, number>()
+  return labels.map((label) => {
+    const n = (seen.get(label) ?? 0) + 1
+    seen.set(label, n)
+    return n > 1 ? `{${label} #${n}}` : `{${label}}`
+  })
+}
+
 export function inlineSpec(x: Inline): SpecRun {
-  if (x.t === 'text') return { text: x.text, src: x.src, set: x.d && Object.keys(x.d).length ? x.d : undefined, lk: x.lk, cm: x.cm?.length ? x.cm : undefined, ...(x.tc ? { tc: x.tc } : {}), ...(x.mk ? { mk: x.mk } : {}) }
-  // what every kind of object carries: the link it is in and the tracked change it is part of
-  const wear = { ...(x.lk ? { lk: x.lk } : {}), ...(x.tc ? { tc: x.tc } : {}) }
+  if (x.t === 'text') return { ...(x.in ? { in: x.in } : {}), text: x.text, src: x.src, set: x.d && Object.keys(x.d).length ? x.d : undefined, lk: x.lk, cm: x.cm?.length ? x.cm : undefined, ...(x.tc ? { tc: x.tc } : {}), ...(x.mk ? { mk: x.mk } : {}) }
+  // what every kind of object carries: the link it is in, the tracked change it is part of and the comment ranges over it
+  const wear = { ...(x.lk ? { lk: x.lk } : {}), ...(x.tc ? { tc: x.tc } : {}), ...(x.cm?.length ? { cm: x.cm } : {}), ...(x.in ? { in: x.in } : {}) }
+  // (a field, a note's mark, a symbol, an equation: formatted as text is)
+  const set = (x.t === 'field' || x.t === 'ref') && x.d && Object.keys(x.d).length ? { set: x.d } : {}
   switch (x.t) {
     case 'field':
-      return { obj: 'field', kind: x.kind, ...(x.instr ? { instr: x.instr } : {}), ...(x.src ? { src: x.src } : {}), ...(x.other ? { other: x.other } : {}), ...(x.result !== undefined ? { result: x.result } : {}), ...wear }
+      return { ...set, obj: 'field', kind: x.kind, ...(x.instr ? { instr: x.instr } : {}), ...(x.src ? { src: x.src } : {}), ...(x.other ? { other: x.other } : {}), ...(x.result !== undefined ? { result: x.result } : {}), ...wear }
     case 'img':
-      if (x.away !== undefined) return { obj: 'away', at: x.away, ...(x.alt ? { alt: x.alt } : {}), ...(x.href ? { linked: true } : {}), ...(x.mk ? { mk: x.mk } : {}), cm: x.cm?.length ? x.cm : undefined, ...wear }
-      if (x.src) return { obj: 'copy', src: x.src, size: x.resized ? [x.w, x.h] : undefined, alt: x.altSet ? (x.alt ?? '') : undefined, rid: x.repl ? x.rid : undefined, cm: x.cm?.length ? x.cm : undefined, ...wear }
-      return x.rid ? { obj: 'image', rid: x.rid, w: x.w, h: x.h, alt: x.alt, cm: x.cm?.length ? x.cm : undefined, ...wear } : { text: '' }
+      if (x.away !== undefined) return { obj: 'away', at: x.away, ...(x.alt ? { alt: x.alt } : {}), ...(x.href ? { linked: true } : {}), ...(x.mk ? { mk: x.mk } : {}), ...wear }
+      if (x.src) return { obj: 'copy', src: x.src, size: x.resized ? [x.w, x.h] : undefined, alt: x.altSet ? (x.alt ?? '') : undefined, rid: x.repl ? x.rid : undefined, ...wear }
+      return x.rid ? { obj: 'image', rid: x.rid, w: x.w, h: x.h, alt: x.alt, ...wear } : { text: '' }
     default:
-      if (x.src) return { obj: 'copy', src: x.src, ...wear }
+      if (x.src) return { obj: x.t === 'ref' && x.form ? 'form' : 'copy', src: x.src, ...set, ...wear }
       // a pasted formula: made from its TeX
-      if (x.t === 'ref' && x.math) return { obj: 'math', math: x.math, ...wear }
+      if (x.t === 'ref' && x.math) return { obj: 'math', math: x.math, ...set, ...wear }
       // a pasted symbol character (its source run is another document's): written as a w:sym again, with its font
-      return x.t === 'ref' && x.sym ? { obj: 'sym', sym: x.sym, ...wear } : { text: '' }
+      return x.t === 'ref' && x.sym ? { obj: 'sym', sym: x.sym, ...set, ...wear } : { text: '' }
   }
 }
 
@@ -36,9 +61,32 @@ export const TRACK_SLOT = 'tc:'
 /** the id of the mark a change element with `w:id` `id` gives: a mark written and read back is the same mark */
 export const markId = (id: string | undefined): string | undefined => (id?.startsWith(TRACK_SLOT) ? /^tc:\d+:([^]*)$/.exec(id)?.[1] : id)
 
+/** the fill over the cells of a row, or a column, that was put in or deleted */
+export const CHANGED_FILL = { ins: 'rgba(26, 115, 232, 0.12)', del: 'rgba(217, 48, 37, 0.13)' }
+
 /** whether what has the tracked mark `tc` goes when changes are accepted (deleted text) or rejected (inserted text) */
 // (a deletion of someone's insertion goes either way: accepted, the deletion takes it out; rejected, so does the insertion)
 export const goesWith = (tc: TrackMark, accept: boolean): boolean => (accept ? tc.k === 'del' : tc.k === 'ins' || !!tc.ins)
+
+/** the deletion that takes cell `c`, which starts in row `ri`: its own, or that of its row (a merged cell goes with the last of its rows) */
+export function goneWith(rows: { tc?: TrackMark | null }[], ri: number, c: { tc?: TrackMark | null; rowSpan: number }): TrackMark | undefined {
+  if (c.tc?.k === 'del') return c.tc
+  if (rows[ri].tc?.k !== 'del') return undefined
+  return rows.slice(ri, ri + Math.max(1, c.rowSpan)).every((r) => r.tc?.k === 'del') ? rows[ri].tc! : undefined
+}
+
+/** what cell `c`, which starts in row `ri` of `rows`, holds as it is shown: a table in a cell that is deleted is not edited, and is deleted with it */
+export function shownIn(rows: TableRow[], ri: number, c: TableCell): Block[] {
+  const tc = goneWith(rows, ri, c)
+  if (!tc || !c.blocks.some((b) => b.t === 'tbl')) return c.blocks
+  const gone = (b: Block): Block =>
+    b.t === 'p'
+      ? { ...b, runs: b.runs.map((x) => (x.tc?.k === 'del' ? x : { ...x, tc })) }
+      : b.t === 'tbl'
+        ? { ...b, rows: b.rows.map((x) => ({ ...x, tc, cells: x.cells.map((y) => ({ ...y, blocks: y.blocks.map(gone) })) })) }
+        : b
+  return c.blocks.map((b) => (b.t === 'tbl' ? gone(b) : b))
+}
 
 /**
  * The section break the paragraph that ends at `blocks[i]` is written with (`ParaSpec.keepSect`): the one shown after it,
@@ -69,6 +117,7 @@ export function paraSpec(parts: Paragraph[]): ParaSpec {
     pristine: !parts.some((p) => p.edited) && (p0.from === undefined || p0.from === p0.pid),
     parts: parts.map((p) => p.runs.map(inlineSpec)),
     ...(parts.some((p, i) => i && p.br) ? { breaks: parts.slice(1).map((p) => p.br ?? null) } : {}),
+    ...(parts[parts.length - 1].end ? { end: parts[parts.length - 1].end } : {}),
   }
 }
 
@@ -123,14 +172,18 @@ export function tableSpec(t: Table): TableSpec {
       src: r.src,
       ...(r.made ? { made: true } : {}),
       ...(r.before !== undefined ? { before: r.before } : {}),
+      ...(r.tc !== undefined ? { tc: r.tc } : {}),
+      ...(r.hidden === false ? { hidden: false as const } : {}),
       cells: r.cells.map((c) => ({
         src: c.src,
         colSpan: c.colSpan,
         rowSpan: c.rowSpan,
         shd: c.set?.shd ? (c.shd ?? 'none') : undefined,
-        borders: c.set?.borders ? c.borders : undefined,
+        // (the lines the cell says itself: those the table gives it go by where it stands)
+        borders: c.set?.borders ? (t.look ? c.own?.borders : c.borders) : undefined,
         vAlign: c.set?.vAlign ? (c.vAlign ?? 'top') : undefined,
         ...(c.made ? { made: true } : {}),
+        ...(c.tc !== undefined ? { tc: c.tc } : {}),
         ...cellContent(c.blocks),
       })),
     })),
@@ -146,3 +199,10 @@ export const isBlockId = (x: unknown): x is number => Number.isSafeInteger(x) &&
  */
 export const fileTable = (item: number): number => -1 - item
 export const tableOf = (id: number): number => -1 - id
+
+/** `pd` with this mark: how a paragraph's mark looks goes with its text (an Enter, all of it deleted), and is no look someone gave it */
+export const markedAs = (pd: ParaDirty | undefined, mark: ParaDirty['mark']): ParaDirty | undefined => {
+  if (pd?.mark === mark) return pd
+  const { mark: _, ...rest } = pd ?? {}
+  return mark ? { ...rest, mark } : Object.keys(rest).length ? rest : undefined
+}

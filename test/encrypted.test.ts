@@ -61,7 +61,7 @@ describe('files of other programs', () => {
     ]) {
       const file = fixture(name)
       const before = file.slice()
-      expect(createHash('sha256').update((await decryptPackage(file, PASSWORD))!).digest('hex'), name).toBe(sha256)
+      expect(createHash('sha256').update((await decryptPackage(file, PASSWORD))!.data).digest('hex'), name).toBe(sha256)
       // the file given is as it was: it is opened again with another password
       expect(file).toEqual(before)
       expect(await failure(decryptPackage(file, undefined)), name).toEqual(REQUIRED)
@@ -82,7 +82,7 @@ describe('files of other programs', () => {
 })
 
 describe('files encrypted by the test encryptor', () => {
-  const opens = async (file: Uint8Array, password: string, pkg: Uint8Array) => expect(Buffer.compare(Buffer.from((await decryptPackage(file, password))!), Buffer.from(pkg))).toBe(0)
+  const opens = async (file: Uint8Array, password: string, pkg: Uint8Array) => expect(Buffer.compare(Buffer.from((await decryptPackage(file, password))!.data), Buffer.from(pkg))).toBe(0)
 
   test('agile: every hash with every key size, salts of other sizes, a password key of another length', async () => {
     const pkg = small(9000)

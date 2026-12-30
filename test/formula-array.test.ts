@@ -385,3 +385,38 @@ describe('as a file writes them', () => {
     }
   }, 20_000)
 })
+
+/** the condition and both values of IF are spread over one shape, as Excel does (#1153) */
+describe('IF of arrays', () => {
+  test('the shape is that of the condition and both values together, a single row or column repeated', () => {
+    // A1:A3 is 3, 1, 2 and B1:B3 is 'c', 'a', 'b'
+    expect(ev('SUM(IF({1,0},A1:A3,0))')).toBe(6)
+    expect(arr('IF({1,0},B1:B3,A1:A3)')).toEqual([['c', 3], ['a', 1], ['b', 2]])
+    expect(ev('VLOOKUP("b",IF({1,0},B1:B3,A1:A3),2,FALSE)')).toBe(2)
+    expect(arr('IF({1;0},{10,20},30)')).toEqual([[10, 20], [30, 30]])
+    // a condition of one row and one of one column against a single value
+    expect(arr('IF(A1:A3>1,"y","n")')).toEqual([['y'], ['n'], ['y']])
+    // without a value for "no": FALSE, spread too
+    expect(arr('IF({1,0},A1:A3)')).toEqual([[3, false], [1, false], [2, false]])
+    // unequal sizes: #N/A past the shorter one, in the condition as in a value
+    expect(arr('IF(A1:A3>0,{1;2},0)')).toEqual([[1], [2], [E('#N/A')]])
+    expect(arr('IF({TRUE;FALSE},A1:A3,0)')).toEqual([[3], [0], [E('#N/A')]])
+    // an error of the condition is that element's
+    expect(arr('IF({1,0}/{1,0},5,6)')).toEqual([[5, E('#DIV/0!')]])
+  })
+
+  test('a single condition computes only the value it takes', () => {
+    expect(ev('LET(f,LAMBDA(f,f(f)),IF(TRUE,1,f(f)))')).toBe(1)
+    expect(arr('IF(FALSE,A1:A3,{7,8})')).toEqual([[7, 8]])
+  })
+
+  test('IFERROR and IFNA spread their two values the same way; IFS and SWITCH did', () => {
+    expect(ev('SUM(IFERROR(A1:A3/0,A1:A3))')).toBe(6)
+    expect(ev('SUM(IFNA(NA(),A1:A3))')).toBe(6)
+    expect(arr('IFERROR({1,#N/A},{10;20})')).toEqual([[1, 10], [1, 20]])
+    expect(arr('IFERROR({1;#DIV/0!},{10;20;30})')).toEqual([[1], [20], [30]])
+    expect(arr('IFNA({1;#DIV/0!},{10;20})')).toEqual([[1], [E('#DIV/0!')]])
+    expect(ev('SUM(IFS({1,0},A1:A3,TRUE,0))')).toBe(6)
+    expect(ev('SUM(SWITCH({1,2},1,A1:A3,0))')).toBe(6)
+  })
+})

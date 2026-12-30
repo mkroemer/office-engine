@@ -1,8 +1,8 @@
 import { el, getAttr, isNode, kidsOf, local, parseRaw, rootEl, serialize, setAttr, type RChild, type RNode } from './raw'
 import { hash128, hash128Bytes, hexOf } from './hash'
 import { normalize, ZipArchive } from './zip'
-import { crc32, rebuildZip, type PartData } from './zipwrite'
-import { decodeXml, kids, parseXml, utf8Declaration, type XEl } from './xml'
+import { crc32, rebuildZip, type PartData, type Dated } from './zipwrite'
+import { decodeXml, kids, parseXml, SLIDE_UNDERSTOOD, utf8Declaration, type XEl } from './xml'
 import { declareNamespaces, plainStream, plainXml } from './xmlform'
 import { dict } from './dict'
 
@@ -103,7 +103,7 @@ function relId(type: string, target: string, external: boolean, k: number): stri
 }
 
 /** whether a relationship id is one made here (`relId`), from what the relationship is */
-const madeId = (id: string) => /^R[0-9a-f]{16}$/.test(id)
+export const madeId = (id: string) => /^R[0-9a-f]{16}$/.test(id)
 
 const cmpKey = (a: string, b: string) => (keyOf(a) < keyOf(b) ? -1 : keyOf(a) > keyOf(b) ? 1 : a < b ? -1 : a > b ? 1 : 0)
 
@@ -199,7 +199,31 @@ export class OpcPackage {
     // (the keys of the parts as the file has them: the same archive)
     f.origKeys = this.origKeys
     f.ownOrder = this.ownOrder
+    f.onUnsigned = this.onUnsigned
     return f
+  }
+
+  /** told by a save that took the digital signatures out */
+  onUnsigned?: () => void
+  private unsigned = false
+
+  /** the parts of the digital signatures of the package */
+  private async signatures(): Promise<string[]> {
+    const origins = [...(await this.rels('').catch(() => new Map() as Rels)).values()].filter((r) => !r.external && r.type.endsWith('/digital-signature/origin') && this.has(r.target)).map((r) => r.target)
+    return [...new Set([...origins, ...this.paths().filter((p) => /^_xmlsignatures\/(?!_rels\/)/i.test(p))])]
+  }
+
+  async signed(): Promise<boolean> {
+    return (await this.signatures()).length > 0
+  }
+
+  /** Takes the digital signatures out of a package that was changed: they were for the parts as they were. `always`: of any */
+  async unsign(always = false): Promise<void> {
+    if (!always && !this.dirty) return
+    const parts = await this.signatures()
+    if (!parts.length) return
+    await this.removeParts(parts)
+    this.unsigned = true
   }
 
   /**
@@ -257,9 +281,9 @@ export class OpcPackage {
   }
 
   /** Decompressed stream of the current version of a part (edited parts included). */
-  async stream(path: string, onRaw?: (consumed: number, total: number) => void): Promise<ReadableStream<Uint8Array>> {
+  async stream(path: string, onRaw?: (consumed: number, total: number) => void, limit?: number): Promise<ReadableStream<Uint8Array>> {
     const ch = this.changes.get(normalize(path))
-    if (!ch) return this.zip.stream(path, onRaw)
+    if (!ch) return this.zip.stream(path, onRaw, limit)
     if (ch.data === null) throw new Error(`Missing part: ${path}`)
     if (typeof ch.data === 'function') return ch.data()
     const bytes = typeof ch.data === 'string' ? new TextEncoder().encode(ch.data) : ch.data
@@ -269,6 +293,15 @@ export class OpcPackage {
         c.close()
       },
     })
+  }
+
+  /** the beginning of a part, as `ZipArchive.head` reads it (an edited part is here already: all of it) */
+  async head(path: string, enough: (bytes: Uint8Array) => boolean): Promise<Uint8Array> {
+    const ch = this.changes.get(normalize(path))
+    if (!ch) return this.zip.head(path, enough)
+    if (ch.data === null) throw new Error(`Missing part: ${path}`)
+    if (typeof ch.data === 'function') return new Uint8Array(await new Response(ch.data()).arrayBuffer())
+    return typeof ch.data === 'string' ? new TextEncoder().encode(ch.data) : ch.data
   }
 
   /** `stream` of an XML part that is going to be changed as text: UTF-8, in the form the writers rely on */
@@ -289,12 +322,20 @@ export class OpcPackage {
     if (/\[content_types\]\.xml$/i.test(path)) this.contentTypes = undefined
   }
 
+  /** Takes a change of a part back: it is what the archive has, byte for byte (or no part, where that has none). */
+  restore(path: string): void {
+    this.changes.delete(normalize(path.replace(/^\/+/, '')))
+    this.xmlCache.delete(path)
+    this.relsCache.clear()
+    if (/\[content_types\]\.xml$/i.test(path)) this.contentTypes = undefined
+  }
+
   /**
    * Refuses a main part that is not XML: a tool that wrote something else there leaves a blank document, and the
-   * garbage would be saved back as the document.
+   * garbage would be saved back as the document. Refuses one announced larger than `limit` too, before anything is shown.
    */
-  async assertXml(path: string): Promise<void> {
-    const reader = (await this.stream(path)).getReader()
+  async assertXml(path: string, limit?: number): Promise<void> {
+    const reader = (await this.stream(path, undefined, limit)).getReader()
     const first = await reader.read()
     await reader.cancel().catch(() => {})
     const b = first.value ?? new Uint8Array(0)
@@ -317,12 +358,14 @@ export class OpcPackage {
   }
 
   /** Builds the edited package; unchanged entries are copied without recompression. `type`: of a plain document of its kind. */
-  async save(type: string): Promise<Blob> {
+  async save(type: string, dated?: Dated): Promise<Blob> {
     type = (await this.flavor())?.mime ?? type
+    await this.unsign()
+    if (this.unsigned) this.onUnsigned?.()
     await this.ensureContentTypes()
     const m = new Map<string, PartData | null>()
     for (const { path, data } of this.changes.values()) m.set(path, typeof data === 'string' ? written(path, data) : data)
-    return rebuildZip(this.zip, m, type)
+    return rebuildZip(this.zip, m, type, { dated })
   }
 
   /**
@@ -333,24 +376,57 @@ export class OpcPackage {
    * adding a link, a picture) write the same part.
    */
   async addRel(part: string, type: string, target: string, external = false): Promise<string> {
+    return (await this.addRels(part, type, [target], external)).get(target)!
+  }
+
+  /**
+   * `addRel` for many targets of one type: the relationships part is read and written once. Returns the id of each.
+   * `own`: one the part has is taken only when its id is made from what it is, never one of the file: copies of which
+   * one was opened from a save that dropped an unused relationship of the file then give a link the same id.
+   */
+  async addRels(part: string, type: string, targets: Iterable<string>, external = false, own = false): Promise<Map<string, string>> {
+    const out = new Map<string, string>()
     const rp = relsPathFor(part)
-    const nodes = this.has(rp)
-      ? parseRaw(await this.text(rp))
-      : parseRaw('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>')
-    const root = rootEl(nodes)!
-    const to = external ? target : relativeTarget(dirOf(part), target)
-    const rels = kidsOf(root, 'Relationship')
-    const same = rels.find((r) => getAttr(r, 'Type') === type && getAttr(r, 'Target') === to && (getAttr(r, 'TargetMode') === 'External') === external)
-    if (same) return getAttr(same, 'Id')!
-    const ids = new Set(rels.map((r) => getAttr(r, 'Id')))
-    let id = relId(type, to, external, 0)
-    // (another relationship with this id: never met, 64 bits; the next id made from it)
-    for (let k = 1; ids.has(id); k++) id = relId(type, to, external, k)
-    root.c.push(el('Relationship', external ? { Id: id, Type: type, Target: to, TargetMode: 'External' } : { Id: id, Type: type, Target: to }))
-    root.self = false
-    settleOrder(root, 'Relationship', (r) => getAttr(r, 'Id') ?? '', await this.originalKeys(rp, 'Relationship', 'Id'), 'after', this.ownOrder ? 'made' : undefined)
-    this.setPart(rp, serialize(nodes))
-    return id
+    let nodes: RChild[] | undefined
+    let root: RNode | undefined
+    let rels: RNode[] = []
+    const ids = new Set<string | undefined>()
+    const have = new Map<string, string>()
+    let added = false
+    for (const target of targets) {
+      if (!nodes) {
+        nodes = this.has(rp)
+          ? parseRaw(await this.text(rp))
+          : parseRaw('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>')
+        root = rootEl(nodes)!
+        rels = kidsOf(root, 'Relationship')
+        for (const r of rels) {
+          ids.add(getAttr(r, 'Id'))
+          if (getAttr(r, 'Type') !== type || (getAttr(r, 'TargetMode') === 'External') !== external) continue
+          const to = getAttr(r, 'Target') ?? ''
+          const id = getAttr(r, 'Id')!
+          if (!have.has(to) && (!own || madeId(id))) have.set(to, id)
+        }
+      }
+      const to = external ? target : relativeTarget(dirOf(part), target)
+      let id = have.get(to)
+      if (id === undefined) {
+        id = relId(type, to, external, 0)
+        // (another relationship with this id: never met, 64 bits; the next id made from it)
+        for (let k = 1; ids.has(id); k++) id = relId(type, to, external, k)
+        root!.c.push(el('Relationship', external ? { Id: id, Type: type, Target: to, TargetMode: 'External' } : { Id: id, Type: type, Target: to }))
+        ids.add(id)
+        have.set(to, id)
+        added = true
+      }
+      out.set(target, id)
+    }
+    if (added) {
+      root!.self = false
+      settleOrder(root!, 'Relationship', (r) => getAttr(r, 'Id') ?? '', await this.originalKeys(rp, 'Relationship', 'Id'), 'after', this.ownOrder ? 'made' : undefined)
+      this.setPart(rp, serialize(nodes!))
+    }
+    return out
   }
 
   /**
@@ -690,9 +766,14 @@ export class OpcPackage {
     return p
   }
 
+  /** A part parsed anew for a reader that understands `understood` of what `mc:AlternateContent` offers. */
+  async xmlFor(path: string, understood: ReadonlySet<string>, undrawn?: (held: XEl[]) => boolean): Promise<XEl | undefined> {
+    return this.has(path) ? parseXml(await this.text(path), SKIP_EXT, understood, false, undrawn) : undefined
+  }
+
   /** A slide, or a part like one (a layout, a master, notes), parsed anew: see `TreeBuilderOptions.items`. */
   async slideXml(path: string): Promise<XEl | undefined> {
-    return this.has(path) ? parseXml(await this.text(path), SKIP_EXT, undefined, true) : undefined
+    return this.has(path) ? parseXml(await this.text(path), SKIP_EXT, SLIDE_UNDERSTOOD, true) : undefined
   }
 
   rels(part: string): Promise<Rels> {
@@ -755,6 +836,7 @@ export class OpcPackage {
     if (!path) path = candidates.find(([p]) => this.zip.has(p))?.[0]
     if (!path || !this.has(path)) throw new Error('The file is a ZIP archive but not an Office document: it has no Word, Excel or PowerPoint main part (a damaged file, or another kind of archive)')
     const ct = (await this.contentType(path)) ?? ''
+    if (/ms-excel\.sheet\.binary/i.test(ct) || /(?:^|\/)xl\/workbook\.bin$/i.test(path)) throw new Error('This is an Excel binary workbook (.xlsb), which cannot be opened here: open it in Excel and save it as .xlsx')
     let kind: DocKind | undefined
     if (ct.includes('wordprocessingml')) kind = 'docx'
     else if (ct.includes('spreadsheetml')) kind = 'xlsx'

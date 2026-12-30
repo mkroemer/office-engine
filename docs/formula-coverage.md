@@ -13,7 +13,7 @@ The lists are taken as published: a function a help center has not listed is cou
 | In both       |       468 |      466 |       2 |     100% |
 | In either     |       568 |      543 |      25 |      96% |
 
-The engine computes **543** of them (and `ANCHORARRAY` `SINGLE`, which neither list names); **25** are missing, all of them out of reach (see below). A formula that uses a missing one is not computed: it keeps the value the file holds, which no longer follows the cells it reads, and shows `#NAME?` when typed in the editor.
+The engine computes **543** of them (and `ANCHORARRAY` `SINGLE`, which neither list names); **25** are missing, all of them out of reach (see below). A formula that calls a function the engine does not have is not computed: a function not known here may be a macro's or an add-in's, so its cell keeps the value it holds, and a formula typed with it shows `#NAME?`.
 
 ## By category
 
@@ -94,10 +94,10 @@ Functions the engine computes, and what it does not do as their application does
 | `TO_DATE` `TO_DOLLARS` `TO_PERCENT` `TO_PURE_NUMBER`                                 | give the number as it is: how a cell shows it is the cell's format                                                                                                                            |
 | `CELL`                                                                               | `address`, `col`, `row`, `contents`, `type`, `format`, `color`, `parentheses`, `prefix`, `protect`, `width`; `filename` is empty                                                              |
 | `GETPIVOTDATA`                                                                       | reads the values a pivot table of the file shows (the engine does not compute pivot tables)                                                                                                   |
-| `SUBTOTAL` `AGGREGATE`                                                               | a row hidden inside the range of a filter (the sheet's or a table's) counts as filtered out; hiding rows does not by itself compute the formulas again                                                                     |
+| `SUBTOTAL` `AGGREGATE`                                                               | a row hidden inside the range of a filter (the sheet's or a table's) counts as filtered out                                                                     |
 | `BESSELI` `BESSELJ` `BESSELK` `BESSELY`                                              | computed to full precision: the examples of the help center show the fewer digits of older versions of Excel                                                                                  |
 | `DB` `DDB` `VDB` `CUMIPMT` `CUMPRINC` `AMORDEGRC` `HYPGEOM.DIST` `BESSELK` `BESSELY` | walk through periods, terms or orders one by one: `#NUM!` past 1,000,000 periods or terms (a cumulative `HYPGEOM.DIST`), and past an order of 4,000,000, where Excel goes on                  |
-| every formula                                                                        | up to 256 expressions inside one another and 4,096 operators (Excel: 64 functions inside one another, 8,192 characters); a longer one is not computed and shows the value the file has for it |
+| every formula                                                                        | up to 256 expressions inside one another and 4,096 operators (Excel: 64 functions inside one another, 8,192 characters); a longer one is not computed and shows the value the file has for it. A formula typed over a limit of Excel is refused (8,192 characters, 64 functions inside one another, 255 arguments in a call, 255 characters of a text in it) |
 
 The engine opens the formats of Excel, and Google Sheets saves a function Excel does not have as `IFERROR(__xludf.DUMMYFUNCTION("…"), value)`: such a file opens with its values. The functions of Google Sheets count for formulas typed in the editor.
 

@@ -40,13 +40,143 @@ describe('csv', () => {
     expect(detectSeparator('a;b;c\n1;2;3')).toBe(';')
     expect(detectSeparator('a\tb\n1\t2')).toBe('\t')
     expect(detectSeparator('a,b\n1,2')).toBe(',')
+    expect(detectSeparator('name|qty\npen|3\nbook|5')).toBe('|')
     // the separators inside quoted fields are text
     expect(detectSeparator('"Doe, Jane";"x, y";z\n1;2;3')).toBe(';')
     expect(detectSeparator('"a;b;c",d\n1,2')).toBe(',')
+    expect(detectSeparator('id\t"a, b, c"\n1\t"x, y, z"\n2\t"p, q, r"')).toBe('\t')
     expect(parseCsv('a\tb\n1\t2')).toEqual([
       ['a', 'b'],
       ['1', '2'],
     ])
+  })
+
+  test('title lines, multiline quoted headers, pipe separator, and Excel sep= header', () => {
+    const titled = 'Báo cáo bán hàng\nTên;Giá;SL\nBút;1,5;10'
+    expect(detectSeparator(titled)).toBe(';')
+    expect(parseCsv(titled)).toEqual([['Báo cáo bán hàng'], ['Tên', 'Giá', 'SL'], ['Bút', '1,5', '10']])
+
+    const titledComma = 'Sales report, Q1\nItem;Price;Qty\nPen;1,5;10\nBook;2,5;5'
+    expect(detectSeparator(titledComma)).toBe(';')
+
+    const multiline = '"Họ và tên\n(đầy đủ)";Tuổi;Lương\nAn;30;1,5'
+    expect(detectSeparator(multiline)).toBe(';')
+    expect(parseCsv(multiline)).toEqual([
+      ['Họ và tên\n(đầy đủ)', 'Tuổi', 'Lương'],
+      ['An', '30', '1,5'],
+    ])
+
+    const sepSemi = 'sep=;\na;b;c\n1;2;3'
+    expect(detectSeparator(sepSemi)).toBe(';')
+    expect(parseCsv(sepSemi)).toEqual([
+      ['a', 'b', 'c'],
+      ['1', '2', '3'],
+    ])
+    expect(parseCsv(sepSemi, detectSeparator(sepSemi))).toEqual([
+      ['a', 'b', 'c'],
+      ['1', '2', '3'],
+    ])
+
+    const sepPipe = 'sep=|\nname|qty\npen|3'
+    expect(detectSeparator(sepPipe)).toBe('|')
+    expect(parseCsv(sepPipe)).toEqual([
+      ['name', 'qty'],
+      ['pen', '3'],
+    ])
+
+    // BOM before sep=, CRLF, case-insensitive SEP=, and explicit override with a different separator
+    expect(parseCsv('\uFEFFSEP=;\r\na;b\r\n1;2')).toEqual([
+      ['a', 'b'],
+      ['1', '2'],
+    ])
+    expect(parseCsv('sep=;\na\tb\n1\t2', '\t')).toEqual([['sep=;'], ['a', 'b'], ['1', '2']])
+
+    // 2-column semicolon table after a title line
+    expect(detectSeparator('Báo cáo bán hàng\nTên;Giá\nBút;1,5\nSách;2,5')).toBe(';')
+  })
+
+  test('multiline quoted cells and one-column files keep their separator', () => {
+    const quotedSemi = 'id,description\n1,"Steps:\nopen; then\nclick; then\nsave; then\nclose; done"\n2,ok\n'
+    expect(detectSeparator(quotedSemi)).toBe(',')
+    expect(parseCsv(quotedSemi)).toEqual([
+      ['id', 'description'],
+      ['1', 'Steps:\nopen; then\nclick; then\nsave; then\nclose; done'],
+      ['2', 'ok'],
+    ])
+
+    // even without spaces after semicolons or across more than 40 quoted lines (with or without a title line)
+    const quotedTight = 'id,description\n1,"Steps:\na;b\nc;d\ne;f\ng;h"\n2,ok\n'
+    expect(detectSeparator(quotedTight)).toBe(',')
+    const longQuoted = 'Report\nid,description\n1,"Steps:\n' + 'a;b\n'.repeat(50) + 'end"\n2,ok\n'
+    expect(detectSeparator(longQuoted)).toBe(',')
+    const semiWithQuotedComma = 'id;description\n1;"Steps:\nopen, then\nclick, then\nsave, then\nclose, done"\n2;ok\n'
+    expect(detectSeparator(semiWithQuotedComma)).toBe(';')
+
+    // one-column files whose values contain spaced pipes or semicolons stay one column
+    const titles = 'title\nHome | Acme\nAbout | Acme\nBlog | Acme\n'
+    expect(detectSeparator(titles)).toBe(',')
+    expect(parseCsv(titles)).toEqual([['title'], ['Home | Acme'], ['About | Acme'], ['Blog | Acme']])
+
+    const cmds = 'cmd\nls; pwd\ncd x; ls\n'
+    expect(detectSeparator(cmds)).toBe(',')
+    expect(parseCsv(cmds)).toEqual([['cmd'], ['ls; pwd'], ['cd x; ls']])
+
+    expect(detectSeparator('title\nHome | Docs | Acme\nAbout | Team | Acme\nBlog | News | Acme\n')).toBe(',')
+    // tabs that indent lines are not between fields; a first column with nothing in some rows is one
+    expect(detectSeparator('steps:\n\trun tests\n\tbuild\n')).toBe(',')
+    expect(detectSeparator('Costs of the year\nRoom\tRent\n\tWater\nHall\tRent\n')).toBe('\t')
+    expect(detectSeparator('cmd\ncd x; ls; pwd\ncd y; ls; pwd\n')).toBe(',')
+    expect(detectSeparator('Home | Acme\nAbout | Acme\nBlog | Acme\n')).toBe(',')
+    expect(detectSeparator('note\na\nb\nc;d\ne\nf\ng\n')).toBe(',')
+    expect(detectSeparator('note\nhello;world\n')).toBe(',')
+  })
+
+  test('the first row says the separator unless the rows clearly say another', () => {
+    // one column, and commas that `;` in a column would outnumber: kept as the first row says
+    for (const text of [
+      'tags\nred;green\nblue;yellow\n',
+      'email\na@x.com;b@x.com\nc@x.com;d@x.com\n',
+      'code\nA|1\nB|2\n',
+      'A|1\nB|2\nC|3\n',
+      'rgb\n255;0;0\n0;255;0\n0;0;255\n',
+      'path\na;b;c\nd;e;f\ng;h;i\n',
+      'id,roles;groups\n1,admin;dev\n2,ops;qa\n',
+      '1,a;b\n2,c;d\n',
+      'id, roles\n1,a;b;c\n2,d;e;f\n',
+      'Sales, by region\nA,B,C\n1,2,3\n',
+      'a|b\n--|--\n',
+    ])
+      expect([text, detectSeparator(text)]).toEqual([text, ','])
+    // and these say another
+    for (const [text, sep] of [
+      ['Name;Price, EUR;Qty, pcs\nPen;1,5;10\n', ';'],
+      ['Name;Price, EUR\nPen;1,5\nBook;2,25\n', ';'],
+      ['id,roles;groups;teams\n1,a\n2,b\n3,c\n4,d\n', ','],
+      ['Sales report, Q1\nItem;Price;Qty\nPen;1,5;10\nBook;2,5;5\n', ';'],
+      ['Stock list\nItem\tQty\nPen\t3\n', '\t'],
+      ['Stock list\n\nitem|color\npen|red\nbook|blue\n', '|'],
+      ['\n\na;b\n1;2\n', ';'],
+    ])
+      expect([text, detectSeparator(text)]).toEqual([text, sep])
+  })
+
+  test('a head that is cut off: its last row does not count', () => {
+    const text = 'Stock list\nItem;Qty\nPen;3\nBook;'
+    expect(detectSeparator(text, true)).toBe(';')
+    expect(detectSeparator('Stock list\nItem;Qty\nPen', true)).toBe(',')
+    // (longer than the sample: what is past it says nothing)
+    expect(detectSeparator('a,b\n' + '1,2\n'.repeat(20_000) + 'x;y;z\n'.repeat(100))).toBe(',')
+    // a long field of digits and spaces is told at once
+    const long = `T\nn;v\nx;1${' '.repeat(60_000)}y\n`
+    const t = performance.now()
+    detectSeparator(long)
+    expect(performance.now() - t).toBeLessThan(1000)
+  })
+
+  test('`sep=` is a line of its own and no cell', () => {
+    expect(parseCsv('sep=;\n')).toEqual([])
+    // in quotes, with a letter, or with more behind it, it is what a cell holds
+    for (const text of ['"sep=;"\n', 'sep=a\n', 'sep=;;\n']) expect(parseCsv(text, ',')).toEqual([[text.trim().replace(/"/g, '')]])
   })
 
   test('workbook keeps numbers, booleans and codes', async () => {
@@ -81,7 +211,9 @@ describe('csv', () => {
     const row = block.rows.find((x: any) => x.r === 1).cells
     expect(row[0][1]).toBe('12.5')
     expect(row[0][3]).toBe(1)
-    expect(row[1][3]).toBe(0) // thousands separators stay text
+    // a point between groups of three is a thousands separator (#232)
+    expect(row[1][1]).toBe('1,234.5')
+    expect(row[1][3]).toBe(1)
   })
 })
 

@@ -7,7 +7,7 @@ import type { Seg } from '../draw/types'
 import type { XEl } from '../xml'
 import { PRESETS } from './presets'
 
-type Adj = Record<string, number> | undefined
+export type Adj = Record<string, number> | undefined
 
 /** how one path of a shape is painted: not filled, or in the shape's fill made lighter or darker */
 export type PathFill = 'none' | 'lighten' | 'lightenLess' | 'darken' | 'darkenLess'
@@ -338,9 +338,23 @@ export const LINE_GEOMS = new Set([
 export const presetNames = (): string[] => [...new Set([...Object.keys(PRESETS), 'upArrow'])]
 
 /**
+ * How far in from the box's left, top, right and bottom a shape's text rectangle is (px), for a preset's name or a
+ * definition of its own. Undefined where it is the whole box, or the definition gives no rectangle with room in it.
+ */
+export function textMargins(geom: string | GeomDef, w: number, h: number, adj?: Adj): [number, number, number, number] | undefined {
+  const def = typeof geom === 'string' ? presetDef(geom) : geom
+  if (!def?.rect) return undefined
+  const value = guideValues(def, w, h, adj)
+  const [l, t, r, b] = def.rect.map((v) => value(v) / EMU_PER_PX)
+  // (numbers of the file: what is not a number, or has no width or height, is the whole box; what lies outside it, its edge)
+  if (!(r > l && b > t)) return undefined
+  const out = [l, t, w - r, h - b].map((v) => f(Math.max(0, v))) as [number, number, number, number]
+  return out[0] + out[2] < w && out[1] + out[3] < h && out.some((v) => v > 0.05) ? out : undefined
+}
+
+/**
  * A preset's text rectangle (the whole box where the standard says none) and its connection sites, box-local px,
  * each site with the angle (degrees clockwise) a connector leaves it at; null for a name the standard does not have.
- * (Only the size of a shape that grows to its text goes by it yet, see fitToText: text is laid out in the whole box.)
  */
 export function presetFrame(geom: string, w: number, h: number, adj?: Adj) {
   const def = presetDef(geom)

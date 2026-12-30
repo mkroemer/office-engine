@@ -2,9 +2,11 @@
  * Where a cell's text goes beyond its own cell, for the grid (`XlsxView`) and the printed pages (`draw.ts`) alike:
  * a line of text wider than its cell runs over the empty cells beside it, to the side its alignment leaves it on, as
  * far as the next cell that holds a value or a formula, or a merged cell; "center across selection" centres it over its cell and
- * the empty ones after it that are set the same way. The gridlines it runs over are not drawn. Each of the two views
- * measures the text its own way.
+ * the empty ones after it that are set the same way. A "Fill" text is repeated over its cell, and over the empty ones
+ * after it that are set to Fill too. The gridlines a text runs over are not drawn. Each of the views measures the text
+ * its own way.
  */
+import { RTL } from '../bidi'
 import { MAX_COL } from './limits'
 import type { CellCss, CellOut, Merge } from './types'
 
@@ -60,6 +62,21 @@ export function textRoom(c: number, stops: number[], merged: Span[]): { left: nu
 }
 
 /**
+ * Whether a cell reads right to left: as its format says (`readingOrder`), else, for a text, when its first character
+ * that is not white space is a right-to-left one (ECMA-376 Part 1, §18.8.1). The grid and the PDF both go by it.
+ */
+export function readsRtl(css: CellCss | undefined, kind: number, text: string): boolean {
+  if (css?.direction) return css.direction === 'rtl'
+  if (kind !== 0) return false
+  const first = text.search(/\S/)
+  return first >= 0 && RTL.test(String.fromCodePoint(text.codePointAt(first)!))
+}
+
+/** the side a cell's text is at: its format's, else numbers right, logical values and errors centred, a text where it begins */
+export const cellAlign = (css: CellCss | undefined, kind: number, text: string): string =>
+  (css?.textAlign as string | undefined) ?? (kind === 1 ? 'right' : kind === 2 ? 'center' : readsRtl(css, kind, text) ? 'right' : 'left')
+
+/**
  * Where a line of text `text` px wide starts, from the left of a box `w` px wide: a text stays anchored to the side of
  * its alignment when it does not fit (a right-aligned one shows its end). Centred across a selection, `w` is all of it.
  */
@@ -71,16 +88,32 @@ export const mayRunOver = (css: CellCss | undefined, kind: number): boolean => k
 /** whether a cell's text is centred across the selection */
 export const centersAcross = (css: CellCss | undefined, kind: number): boolean => !!css?.centerAcross && mayRunOver(css, kind)
 
+/** whether a cell's text is repeated to fill the room it has ("Fill") */
+export const fills = (css: CellCss | undefined): boolean => !!css?.fillText && !css.textRotate && css.whiteSpace !== 'pre-wrap' && !css.shrinkToFit
+
+/** how often a text is repeated at most: a narrow letter in a very wide cell */
+const MAX_REPEAT = 1000
+
+/** how often a "Fill" text `text` px wide is written in `room` px: whole copies only, and once at least */
+export const fillTimes = (text: number, room: number): number => (text > 0 ? Math.max(1, Math.min(MAX_REPEAT, Math.floor((room + 0.5) / text))) : 1)
+
+/**
+ * Vertical Justify and Distributed: the px from the top of one line to the top of the next that puts the first of
+ * `lines` lines of `line` px at the top of `room` px and the last at its bottom; undefined: one line, or no room to spread
+ */
+export const spreadPitch = (room: number, line: number, lines: number): number | undefined => (lines > 1 && room > lines * line ? (room - line) / (lines - 1) : undefined)
+
 /** how many columns a "center across selection" is followed over (a whole row may be formatted so) */
 const MAX_ACROSS = 1024
 
 /**
- * The last column a text centred across the selection from column `c` is centred over: those after it, up to `last`
- * (the column before the next cell that holds something, or before a merged cell), that are centred across too.
+ * The last column a text centred across the selection from column `c` is centred over (`set`: `fillText`, the last one
+ * a "Fill" text is repeated over): those after it, up to `last` (the column before the next cell that holds something,
+ * or before a merged cell), that are set the same way.
  */
-export function acrossEnd(c: number, last: number, style: (c: number) => CellCss | undefined): number {
+export function acrossEnd(c: number, last: number, style: (c: number) => CellCss | undefined, set: 'centerAcross' | 'fillText' = 'centerAcross'): number {
   let end = c
-  while (end < last && end - c < MAX_ACROSS && style(end + 1)?.centerAcross) end++
+  while (end < last && end - c < MAX_ACROSS && style(end + 1)?.[set]) end++
   return end
 }
 

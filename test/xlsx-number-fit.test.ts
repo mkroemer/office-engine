@@ -77,7 +77,7 @@ describe('a number in a cell', () => {
     const formats = ['0', '#,##0 "pc"', '#,##0']
     // (without a font to measure a character is 7.04 px wide)
     const cells = [[0, '12345678', 0, 1], [1, '1,234 pc', 1, 1], [2, '1,234,567', 2, 1], [3, '123456789', 0, 1]]
-    const client = { call: async (method: string) => (method === 'xlsx.block' ? { sheet: 0, r0: 0, r1: 1, rows: [{ r: 0, cells }], complete: true } : method === 'xlsx.drawings' ? [] : engine.call(method as any, [])) } as unknown as DocumentClient
+    const client = { call: async (method: string) => (method === 'xlsx.block' ? { sheet: 0, r0: 0, r1: 1, rows: [{ r: 0, cells }], complete: true } : method === 'xlsx.drawings' || method === 'xlsx.hrefs' ? [] : method === 'xlsx.sparklines' ? { styles: [], list: [] } : engine.call(method as any, [])) } as unknown as DocumentClient
     const colAxis = new Axis(62)
     colAxis.set(2, 30)
     const out = await sheetPrintable(client, () => 0, { rows: 1, cols: 4, rowAxis: new Axis(20), colAxis, merges: [], colStyles: [], gridLines: false, done: true }, { sheets: [], styles: css, formats, baseFont: {} } as unknown as WorkbookMeta, en)

@@ -35,7 +35,7 @@ import type { ServerWebSocket } from 'bun'
 import { decode, encode } from '../src/collab/codec'
 import { compact, downloadCopy } from '../src/collab/compact'
 import { CollabHub, type HubConnection, type RoomLog } from '../src/collab/hub'
-import { checkClientMsg, OPS_REV, type Batch, type ClientMsg, type Snapshot } from '../src/collab/protocol'
+import { checkClientMsg, OPS_REV, type Batch, type ClientMsg, type HubMsg, type Snapshot } from '../src/collab/protocol'
 import { MemoryBlobStore, olderBatches, RoomStore, type RoomHead } from '../src/collab/store'
 import { DocumentClient } from '../src/core/worker/client'
 import { crc32, undated } from '../src/core/zipwrite'
@@ -302,8 +302,27 @@ const CORS = {
   'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges, X-File-Name, X-Collab-Seq, X-Collab-Base, ETag',
 }
 
-type WsData = { conn?: HubConnection }
+type WsData = { conn?: HubConnection; waiting: HubMsg[] }
 const sockets = new Set<ServerWebSocket<WsData>>()
+
+/** bytes on their way to one client before the next message waits for them */
+const BACKLOG = 4 << 20
+
+/**
+ * Sends what the line of `ws` has room for; the rest waits here for `drain`. A socket drops what it is given past its
+ * own limit (16 MB), and a client that misses a batch is out of the session.
+ */
+function flush(ws: ServerWebSocket<WsData>) {
+  const { waiting } = ws.data
+  let n = 0
+  while (n < waiting.length && ws.readyState === WebSocket.OPEN && ws.getBufferedAmount() < BACKLOG) ws.send(encode(waiting[n++]))
+  waiting.splice(0, n)
+}
+
+function post(ws: ServerWebSocket<WsData>, msg: HubMsg) {
+  ws.data.waiting.push(msg)
+  flush(ws)
+}
 
 Bun.serve<WsData>({
   port: PORT,
@@ -311,7 +330,7 @@ Bun.serve<WsData>({
     if (stopping) return new Response('The server is stopping', { status: 503, headers: { 'Access-Control-Allow-Origin': '*' } })
     const url = new URL(req.url)
     if (url.pathname === '/collab') {
-      if (server.upgrade(req, { data: {} })) return
+      if (server.upgrade(req, { data: { waiting: [] } })) return
       return new Response('WebSocket expected', { status: 426 })
     }
     if (req.method === 'OPTIONS') return new Response(null, { headers: CORS })
@@ -400,7 +419,7 @@ Bun.serve<WsData>({
     open(ws) {
       if (stopping) return ws.close(1012, 'The server is stopping')
       sockets.add(ws)
-      ws.data.conn = hub.connect((msg) => ws.send(encode(msg)))
+      ws.data.conn = hub.connect((msg) => post(ws, msg))
     },
     message(ws, data) {
       if (typeof data !== 'string' || stopping) return
@@ -410,11 +429,13 @@ Bun.serve<WsData>({
         beforeJoin(msg)
         ws.data.conn?.receive(msg)
       } catch {
-        ws.send(encode({ t: 'error', message: 'Malformed message' }))
+        post(ws, { t: 'error', message: 'Malformed message' })
       }
     },
+    drain: flush,
     close(ws) {
       sockets.delete(ws)
+      ws.data.waiting = []
       ws.data.conn?.close()
     },
   },

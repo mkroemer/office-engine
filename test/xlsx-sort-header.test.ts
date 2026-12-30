@@ -85,6 +85,53 @@ describe('a list of texts', () => {
   })
 })
 
+/** a list of 40,000 rows (more than comes of a file at once) with room for a few pages of it: the note of every row says what its number is */
+async function paged(first = '') {
+  const lines = Array.from({ length: 40_000 }, (_, i) => `${50_000 - i},${i === 30_000 ? 'odd' : i > 2100 && i < 2200 ? i : ''},note ${50_000 - i}${' '.repeat(60)}.`)
+  const client = await DocumentClient.open(new Blob([first + lines.join('\n')]), { worker: false, name: 'list.csv', residentCells: 3000, pageRows: 100 } as never)
+  const read = new Promise<boolean | undefined>((done) => client.on('xlsx:progress', (p) => p.done && done(p.paged)))
+  await client.call('xlsx.load', 0)
+  expect(await read).toBe(true)
+  const shown = async (r: number) => ((await client.call('xlsx.block', 0, r, r + 1)).rows[0]?.cells ?? []).map((c) => String(c[1])).filter(Boolean)
+  const of = async (r0: number, c0: number, r1: number, c1: number) => client.call('xlsx.region', 0, { r0, c0, r1, c1 })
+  return { client, shown, of }
+}
+
+describe('a list read from its file by pages', () => {
+  test('its header is the first row of the file, or one under an empty row; not a row that others are over', async () => {
+    const o = await paged('Prices\n\nNo,Odd,Note\nn/a,,x\n')
+    expect(await o.of(2, 0, 20, 0)).toEqual({ range: { r0: 2, c0: 0, r1: 20, c1: 2 }, header: true })
+    expect(await o.of(3, 0, 20, 0)).toEqual({ range: { r0: 3, c0: 0, r1: 20, c1: 2 }, header: false })
+    o.client.destroy()
+    const p = await paged('No,Odd,Note\n')
+    expect(await p.of(0, 0, 20, 0)).toEqual({ range: { r0: 0, c0: 0, r1: 20, c1: 2 }, header: true })
+    p.client.destroy()
+  })
+  test('a selection of one column is sorted as whole rows, its own ones', async () => {
+    const o = await paged()
+    // (the second column is filled in few rows, the first of those selected has none, which does not make it a header)
+    for (const [c0, c1] of [[0, 0], [1, 1], [2, 2], [0, 1]]) expect(await o.of(2100, c0, 2110, c1)).toEqual({ range: { r0: 2100, c0: 0, r1: 2110, c1: 2 }, header: false })
+    expect((await o.of(0, 0, 1_048_575, 0)).range).toEqual({ r0: 0, c0: 0, r1: 39_999, c1: 2 })
+    const { range } = await o.of(2100, 0, 2110, 0)
+    await o.client.call('xlsx.sheetOp', 0, { op: 'sort', range, col: 0 })
+    // (every other page is read once, so that those not edited leave the memory)
+    for (let r = 0; r < 40_000; r += 100) await o.shown(r)
+    for (let r = 2095; r < 2116; r++) {
+      const cells = await o.shown(r)
+      expect([r, cells.at(-1)!.split(' ')[1]]).toEqual([r, cells[0]])
+    }
+    expect([(await o.shown(2099))[0], (await o.shown(2100))[0], (await o.shown(2110))[0], (await o.shown(2111))[0]]).toEqual(['47901', '47890', '47900', '47889'])
+    o.client.destroy()
+  })
+  test('so is one of a filter that is on some of the columns', async () => {
+    const o = await paged('No,Odd,Note\n')
+    await o.client.call('xlsx.sheetOp', 0, { op: 'filter', range: { r0: 0, c0: 0, r1: 200, c1: 0 } })
+    for (const c of [0, 1, 2]) expect(await o.of(10, c, 20, c)).toEqual({ range: { r0: 0, c0: 0, r1: 200, c1: 2 }, header: true })
+    expect(await o.of(300, 0, 310, 0)).toEqual({ range: { r0: 300, c0: 0, r1: 310, c1: 2 }, header: false })
+    o.client.destroy()
+  })
+})
+
 test('what a text is', () => {
   for (const t of ['0912', '(024) 3825 1234', '1.234,50 €', '$12', '10:30', '45%', '-5', "'007"]) expect([t, textKind(t)]).toEqual([t, 'digits'])
   for (const t of ['2 May 2026', '02-May-26', 'May 2, 2026', '3. März 2026']) expect([t, textKind(t)]).toEqual([t, 'date'])

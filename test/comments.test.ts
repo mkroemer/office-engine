@@ -9,7 +9,6 @@ import { BlobSource } from '../src/core/source'
 import { rebuildZip } from '../src/core/zipwrite'
 import type { DocumentClient } from '../src/core/worker/client'
 import { CommentsCtl, type PendingComment } from '../src/react/comments/Comments'
-import { untouched } from '../src/react/docx/DocxEditor'
 import { wordDocx } from './comments-builder'
 
 async function openDocx(src: Blob) {
@@ -42,7 +41,7 @@ describe('docx comments', () => {
     const th = threadsOf(list)
     expect(th.map((t) => t.root.id)).toEqual(['1A2B3C01', '1A2B3C03', '1A2B3C04'])
     expect(th[0].replies.map((r) => r.text)).toEqual(['Yes'])
-    expect(th[0].root).toMatchObject({ text: 'Is this right?', author: { name: 'Ann', initials: 'A' }, time: '2026-11-01T10:00:00Z' })
+    expect(th[0].root).toMatchObject({ text: 'Is this right?', author: { name: 'Ann', initials: 'A' }, time: '2026-11-01T10:00:00' })
     expect(th[2].root.done).toBe(true)
     // the reply marks nothing of its own: the thread's range is the root's
     expect(covered(blocks, '1A2B3C01')).toEqual(['brave new'])
@@ -837,25 +836,5 @@ describe('the controller and the places of drafts', () => {
     ctl.canComment = false
     expect(await ctl.post('text', [])).toBe(false)
     expect(written).toEqual([])
-  })
-})
-
-describe('the paragraphs of a comment put away', () => {
-  const was = [{ pid: 1, k: 0, text: 'one' }, { pid: 2, k: 0, text: 'two' }]
-  /** the document: paragraph ids and texts, in order */
-  const doc = (...paras: [number, string][]) => (pid: number) => {
-    const i = paras.findIndex((p) => p[0] === pid)
-    return i < 0 ? undefined : { pa: String(i), text: paras[i][1] }
-  }
-
-  test('untouched only when the same ones, one after the other, read the same', () => {
-    expect(untouched(was, doc([1, 'one'], [2, 'two']))).toBe(true)
-    // (others before and after them changed or added)
-    expect(untouched(was, doc([9, 'new'], [1, 'one'], [2, 'two'], [3, 'x']))).toBe(true)
-    expect(untouched(was, doc([1, 'one']))).toBe(false)
-    expect(untouched(was, doc([2, 'two'], [1, 'one']))).toBe(false)
-    expect(untouched(was, doc([1, 'one'], [9, 'new'], [2, 'two']))).toBe(false)
-    expect(untouched(was, doc([1, 'one '], [2, 'two']))).toBe(false)
-    expect(untouched(was, doc([1, 'one'], [2, 'tw0']))).toBe(false)
   })
 })

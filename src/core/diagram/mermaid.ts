@@ -7,6 +7,7 @@ import { GraphBuilder, type Dir, type GEdge, type GNode, type Graph, type Head, 
 import { renderModel, type Model } from './model'
 import { SequenceBuilder, type MsgHead, type PKind } from './sequence'
 import { color, DiagramError, labelText, replaceBetween, unMarkdown } from './svg'
+import { Undrawn } from './undrawn'
 import { dict } from '../dict'
 
 /**
@@ -46,6 +47,53 @@ const tooLong = (line: number, what: string) => new DiagramError(`Mermaid, line 
 /** a statement the reader cannot make sense of */
 const bad = (kind: string, line: number, what: string, why = 'cannot read') => new DiagramError(`Mermaid ${kind}, line ${line}: ${why} “${what.replace(/\s+/g, ' ').trim().slice(0, 60)}”`)
 
+/** `l` without a `%%` comment at its end: one after white space, outside quotes */
+function uncommented(l: string): string {
+  for (let at = l.indexOf('%%'), from = 0, open = false; at >= 0; at = l.indexOf('%%', at + 1)) {
+    for (; from < at; from++) if (l[from] === '"') open = !open
+    if (!open && at && /\s/.test(l[at - 1])) return l.slice(0, at)
+  }
+  return l
+}
+
+/**
+ * Mermaid reads the keywords of these diagrams in any case: `Loop x` and `End` are `loop x` and `end`. Returns the line
+ * with the one of `words` it begins with written as the readers look for it. A name that only looks like one (`End` of
+ * an ER diagram, `Alt->>B: x`) is left to the caller to tell apart.
+ */
+function keyword(words: string[]): (l: string) => string {
+  const re = new RegExp(`^(?:${words.join('|')})(?![\\w.-])(?=\\s*$|\\s+[^\\s{:<-])`, 'i')
+  return (l) => l.replace(re, (w) => words.find((x) => x.toLowerCase() === w.toLowerCase())!)
+}
+
+/**
+ * The statements of a diagram that is read line by line, each with its line: trimmed, without a comment or a `;` at its
+ * end, and without `accTitle` / `accDescr`, which describe the diagram and are no part of the picture. Every one that
+ * is left is read by its reader, or is on its list of what changes nothing, or is named under the drawing.
+ */
+function statements(body: string[], nums: number[], left: Undrawn): { l: string; line: number }[] {
+  const out: { l: string; line: number }[] = []
+  let inDescr = false
+  const trimmed = body.map((raw) => {
+    const l = uncommented(raw).trim()
+    // (the `;` of `#59;` and `&amp;` is the text's)
+    return l.endsWith(';') && !/[#&]#?\w{1,10};$/.test(l) ? l.slice(0, -1).trim() : l
+  })
+  // (looked for once: no `accDescr {` after it is closed)
+  let close = trimmed.length - 1
+  while (close >= 0 && !trimmed[close].endsWith('}')) close--
+  trimmed.forEach((l, k) => {
+    if (inDescr) inDescr = !l.endsWith('}')
+    // (one that is never closed takes nothing with it: named, and what follows is read)
+    else if (/^accDescr\s*\{/.test(l)) {
+      if (l.endsWith('}')) return
+      if (k < close) inDescr = true
+      else left.unclosed(nums[k], l)
+    } else if (l && !/^(?:accTitle|accDescr)\s*:/.test(l)) out.push({ l, line: nums[k] })
+  })
+  return out
+}
+
 /** joins the lines of a quoted string or a `@{ … }` block that goes on over several lines (the line numbers of the joined ones are kept) */
 function joinOpen(lines: string[], nums: number[], kind: string): { lines: string[]; nums: number[] } {
   const out: string[] = []
@@ -84,25 +132,26 @@ export function parseMermaid(src: string): Model {
   const kw = /^[\w-]+/.exec(head)?.[0] ?? head
   const body = lines.slice(k + 1)
   const bodyNums = nums.slice(k + 1)
+  const left = new Undrawn('Mermaid')
   switch (kw) {
     case 'graph':
     case 'flowchart':
     case 'flowchart-elk':
-      return { t: 'graph', graph: flowchart(head, body, bodyNums, title) }
+      return { t: 'graph', graph: flowchart(head, body, bodyNums, left, title), left }
     case 'sequenceDiagram':
-      return { t: 'sequence', seq: sequence(body, bodyNums, title) }
+      return { t: 'sequence', seq: sequence(body, bodyNums, left, title), left }
     case 'classDiagram':
     case 'classDiagram-v2':
-      return { t: 'graph', graph: classDiagram(body, title) }
+      return { t: 'graph', graph: classDiagram(body, bodyNums, left, title), left }
     case 'stateDiagram':
     case 'stateDiagram-v2':
-      return { t: 'graph', graph: stateDiagram(body, title) }
+      return { t: 'graph', graph: stateDiagram(body, bodyNums, left, title), left }
     case 'erDiagram':
-      return { t: 'graph', graph: erDiagram(body, title) }
+      return { t: 'graph', graph: erDiagram(body, bodyNums, left, title), left }
     case 'pie':
-      return { t: 'pie', pie: pie(head, body, title) }
+      return { t: 'pie', pie: pie(head, body, bodyNums, left, title), left }
     case 'gantt':
-      return { t: 'gantt', gantt: gantt(body, title) }
+      return { t: 'gantt', gantt: gantt(body, bodyNums, left, title), left }
     case 'mindmap':
       return { t: 'tree', root: mindmap(body), title }
     default:
@@ -229,13 +278,15 @@ const ID = new RegExp(`^${ID_PART}+`, 'u')
 /** `click a.js "https://…"`: a node is named; an arrow or a list (`click & b --> c`) after the word, and the word is the id of one */
 const CLICK = new RegExp(String.raw`^(?:click|callback|link)\s+(?!&\s)${ID_PART}`, 'u')
 /** the text of a link and the arrow after it, once begun: `text -->`; what follows is a node */
-const linkText = (begin: string, end: string) => new RegExp(String.raw`^\s*([<ox]?)${begin}("[^"]*"|.+?)\s*(${end})([>ox]?)(?=[\s"]|${ID_PART}|$)`, 'u')
+// (the spaces around the text are taken at once: a text ends in none, and after \s+(?!\s) there is one way to go on,
+// so `A --` and thousands of spaces is given up at once, not after every split of them)
+const linkText = (begin: string, end: string) => new RegExp(String.raw`^\s*([<ox]?)${begin}("[^"]*"|(?:.*?\S)??)(?<!\s(?=\s))\s*(${end})([>ox]?)(?=[\s"]|${ID_PART}|$)`, 'u')
 const LINK_TEXTS = [
   // -- text -->, == text ==>, -. text .->: ended by an arrow of its own kind, so `-- a == b -->` is one link
   // (a quoted text may hold any of them, and |)
-  linkText(String.raw`--\s+`, '-{2,}'),
-  linkText(String.raw`==\s+`, '={2,}'),
-  linkText(String.raw`-\.\s+`, String.raw`\.+-`),
+  linkText(String.raw`--\s+(?!\s)`, '-{2,}'),
+  linkText(String.raw`==\s+(?!\s)`, '={2,}'),
+  linkText(String.raw`-\.\s+(?!\s)`, String.raw`\.+-`),
   // --text-->, ==text==>, -.text.->: ended by an arrow of its kind that is one for certain, as `A--B--C` are two links.
   // (--x and --o begin an arrow, not a text)
   linkText('--(?![->xo])', '-{3,}|--(?=[>xo])'),
@@ -356,7 +407,8 @@ function readEdge(s: string, i: number): [Omit<GEdge, 'from' | 'to'> & { id?: st
   ]
 }
 
-function flowchart(head: string, body0: string[], nums0: number[], title?: string): Graph {
+function flowchart(head: string, body0: string[], nums0: number[], left: Undrawn, title?: string): Graph {
+  left.what = 'Mermaid flowchart'
   const { lines: body, nums } = joinOpen(body0, nums0, 'flowchart')
   const d = /^\w+\s+(\w+)/.exec(head)?.[1]?.toUpperCase()
   const b = new GraphBuilder(DIRS[d ?? 'TB'] ?? 'TB', 'rect')
@@ -367,7 +419,10 @@ function flowchart(head: string, body0: string[], nums0: number[], title?: strin
   // a header written on one line: "graph LR; A --> B"
   const inline = splitTop(head, ';', true).slice(1).map((t) => ({ st: t.trim(), line: (nums0[0] ?? 2) - 1 })).filter((x) => x.st)
   let inDescr = false
-  for (const { st, line } of [...inline, ...statements]) {
+  const all = [...inline, ...statements]
+  let close = all.length - 1
+  while (close >= 0 && !all[close].st.endsWith('}')) close--
+  for (const [at, { st, line }] of all.entries()) {
     let m: RegExpExecArray | null
     // `accDescr { … }` block: free text
     if (inDescr) {
@@ -375,7 +430,8 @@ function flowchart(head: string, body0: string[], nums0: number[], title?: strin
       continue
     }
     if (/^accDescr\s*\{/.test(st)) {
-      inDescr = !st.endsWith('}')
+      if (!st.endsWith('}') && at >= close) left.unclosed(line, st)
+      else inDescr = !st.endsWith('}')
       continue
     }
     // `e1@{ animate: true }`: properties of an edge id, not drawn
@@ -497,25 +553,26 @@ const CSS_COLORS = new Set('aqua black blue brown coral cyan fuchsia gold gray g
 
 const P_KIND: Record<string, PKind> = dict({ participant: 'participant', actor: 'actor', boundary: 'boundary', control: 'control', entity: 'entity', database: 'database', collections: 'collections', queue: 'queue' })
 
-function sequence(body: string[], nums: number[], title?: string) {
+function sequence(body: string[], nums: number[], left: Undrawn, title?: string) {
+  left.what = 'Mermaid sequence diagram'
   const b = new SequenceBuilder()
   b.s.title = title
-  const blocks: ('box' | 'frag')[] = []
-  const arrowRe = new RegExp(`^(.+?)\\s*(${SEQ_ARROWS.map(([a]) => a.replace(/[()|]/g, '\\$&')).join('|')})\\s*([+-]?)\\s*([^:>][^:]*?)\\s*(?::(.*))?$`)
-  let inDescr = false
-  for (const [at, raw] of body.entries()) {
-    const l = raw.trim()
-    if (!l) continue
+  /** the blocks that are open, each with the line that opened it */
+  const blocks: { box: boolean; line: number; l: string }[] = []
+  // the arrow ends the sender's name; what follows it is read by hand (patterns for it take the square of its spaces)
+  const arrowRe = new RegExp(`^(.+?)(${SEQ_ARROWS.map(([a]) => a.replace(/[()|]/g, '\\$&')).join('|')})(.*)$`)
+  // (a keyword is one only as a word of its own: `opt-api->>DB` is a message)
+  const word = (names: string) => new RegExp(`^(${names})(?![\\w.-])\\s*(.*)$`)
+  const BLOCK = word('loop|alt|opt|par|par_over|critical|break|rect')
+  const ELSE = word('else|and|option')
+  const keyed = keyword(['participant', 'actor', 'create', 'destroy', 'autonumber', 'title', 'activate', 'deactivate', 'note', 'box', 'loop', 'alt', 'opt', 'par_over', 'par', 'critical', 'break', 'rect', 'else', 'and', 'option', 'end', 'links', 'link', 'properties', 'details'])
+  for (const { l: written, line } of statements(body, nums, left)) {
     let m: RegExpExecArray | null
-    if (inDescr) {
-      if (l.endsWith('}')) inDescr = false
-      continue
-    }
-    if (/^accDescr\s*\{/.test(l)) {
-      inDescr = !l.endsWith('}')
-      continue
-    }
-    if (/^(accTitle|accDescr|links?|properties|details)\b/.test(l)) continue
+    const l = arrowRe.test(written) ? written : keyed(written)
+    // (`#` begins a comment)
+    if (l.startsWith('#')) continue
+    // links of an actor's menu and the like: nothing a picture shows
+    if (/^(?:links?|properties|details)\s+[^:>]+:/.test(l)) continue
     if ((m = /^(?:create\s+)?(participant|actor)\s+(.+?)(?:@\{(.*)\})?(?:\s+as\s+(.+))?$/.exec(l))) {
       const id = m[2].trim()
       const typ = m[3] ? /"type"\s*:\s*"(\w+)"/.exec(m[3])?.[1] : undefined
@@ -526,11 +583,12 @@ function sequence(body: string[], nums: number[], title?: string) {
       b.push({ t: 'destroy', who: m[1].trim() })
       continue
     }
-    if (/^autonumber\b/.test(l)) {
-      b.s.autonumber = !/\boff\b/.test(l)
+    if ((m = /^autonumber(?:\s+(off)|(?:\s+(\d+(?:\.\d+)?))?(?:\s+(\d+(?:\.\d+)?))?)$/.exec(l))) {
+      if (m[1]) b.autonumber('stop')
+      else b.autonumber('start', { start: m[2], step: m[3] ? Number(m[3]) : undefined })
       continue
     }
-    if ((m = /^title\s*:?\s*(.+)$/.exec(l))) {
+    if ((m = /^title(?![\w.-])\s*:?\s*(.+)$/.exec(l))) {
       b.s.title = mText(m[1])
       continue
     }
@@ -543,46 +601,59 @@ function sequence(body: string[], nums: number[], title?: string) {
       b.push({ t: 'note', pos, who: m[2].split(',').map((x) => x.trim()), text: mText(m[3]) })
       continue
     }
-    if ((m = /^box\b\s*(.*)$/.exec(l))) {
-      blocks.push('box')
+    if ((m = word('box').exec(l))) {
+      blocks.push({ box: true, line, l: written })
       // `box Aqua Title`, `box rgb(1,2,3) Title`, `box transparent Title`, `box Title`
-      const c = /^(rgba?\([^)]*\)|#[0-9a-fA-F]{3,8}|[A-Za-z]+)(?:\s+(.*)|$)/.exec(m[1].trim())
+      const c = /^(rgba?\([^)]*\)|#[0-9a-fA-F]{3,8}|[A-Za-z]+)(?:\s+(.*)|$)/.exec(m[2].trim())
       const fill = c && (/^(?:rgb|#)/i.test(c[1]) || CSS_COLORS.has(c[1].toLowerCase())) ? color(c[1]) : undefined
-      b.beginBox(mText(fill !== undefined && c ? c[2] ?? '' : m[1]), fill)
+      b.beginBox(mText(fill !== undefined && c ? c[2] ?? '' : m[2]), fill)
       continue
     }
-    if ((m = /^(loop|alt|opt|par|par_over|critical|break|rect)\b\s*(.*)$/.exec(l))) {
-      blocks.push('frag')
+    if ((m = BLOCK.exec(l))) {
+      blocks.push({ box: false, line, l: written })
       const kind = m[1] === 'par_over' ? 'par' : m[1]
       b.push({ t: 'block', kind, label: kind === 'rect' ? '' : mText(m[2]), fill: kind === 'rect' ? color(m[2]) : undefined })
       continue
     }
-    if ((m = /^(else|and|option)\b\s*(.*)$/.exec(l))) {
-      b.push({ t: 'else', label: mText(m[2]) })
+    if ((m = ELSE.exec(l))) {
+      // (outside a block there is nothing for it to part)
+      if (!blocks.some((x) => !x.box)) left.add(line, written)
+      else b.push({ t: 'else', label: mText(m[2]) })
       continue
     }
     if (l === 'end') {
-      if (blocks.pop() === 'frag') b.push({ t: 'end' })
-      else b.endBox()
+      const open = blocks.pop()
+      // (one `end` too many: mermaid refuses the text, here it closes nothing and is named)
+      if (!open) left.add(line, written)
+      else if (open.box) b.endBox()
+      else b.push({ t: 'end' })
       continue
     }
     if ((m = arrowRe.exec(l))) {
       const arrow = SEQ_ARROWS.find(([a]) => a === m![2])!
-      b.push({
-        t: 'msg',
-        from: m[1].trim(),
-        to: m[4].trim(),
-        text: mText(m[5] ?? ''),
-        dashed: arrow[1],
-        head: arrow[2],
-        both: arrow[3],
-        activate: m[3] === '+',
-        deactivate: m[3] === '-',
-      })
-      continue
+      let rest = m[3].trim()
+      const sign = rest[0] === '+' || rest[0] === '-' ? rest[0] : ''
+      if (sign) rest = rest.slice(1).trim()
+      const colon = rest.indexOf(':')
+      const to = (colon < 0 ? rest : rest.slice(0, colon)).trim()
+      if (to && to[0] !== '>') {
+        b.push({
+          t: 'msg',
+          from: m[1].trim(),
+          to,
+          text: mText(colon < 0 ? '' : rest.slice(colon + 1).replace(/^\s*(?:no)?wrap:/, '')),
+          dashed: arrow[1],
+          head: arrow[2],
+          both: arrow[3],
+          activate: sign === '+',
+          deactivate: sign === '-',
+        })
+        continue
+      }
     }
-    throw bad('sequence diagram', nums[at], l)
+    left.add(line, written)
   }
+  for (const x of blocks) left.unclosed(x.line, x.l)
   return b.s
 }
 
@@ -595,17 +666,49 @@ interface ClassInfo {
   methods: string[]
 }
 
-const generic = (s: string) => s.replace(/~([^~]*)~/g, '<$1>')
+/** `List~int~` → `List<int>`, `Map~String, List~int~~` → `Map<String, List<int>>`; a `~` with no pair stays */
+function generic(s: string): string {
+  const at: number[] = []
+  for (let i = s.indexOf('~'); i >= 0; i = s.indexOf('~', i + 1)) at.push(i)
+  if (at.length < 2) return s
+  const open: number[] = []
+  const out = [...s]
+  // (positions of characters, not of code units)
+  const index = (i: number) => (/[\ud800-\udfff]/.test(s) ? [...s.slice(0, i)].length : i)
+  at.forEach((i, k) => {
+    // opens: nothing is open, or a name follows and enough marks are left to close all
+    const opens = /[\p{L}\p{N}_>\]]/u.test(s[i - 1] ?? '') && /[\p{L}\p{N}_\[\x60]/u.test(s[i + 1] ?? '') && (!open.length || at.length - k - 1 >= open.length + 1)
+    if (opens) open.push(i)
+    else if (open.length) {
+      out[index(open.pop()!)] = '<'
+      out[index(i)] = '>'
+    }
+  })
+  return out.join('')
+}
 
 const MARK: Record<string, Head> = dict({ '<|': 'triangle', '|>': 'triangle', '*': 'diamond', o: 'odiamond', '<': 'open', '>': 'open', '()': 'ocircle' })
 
-function classDiagram(body: string[], title?: string) {
+/** a class as a relation or a member names it: `Duck`, `List~int~`, `` `My Class` `` */
+const bare = (name: string) => name.replace(/^`([^`]*)`/, '$1')
+const classId = (name: string) => bare(name.replace(/:::[\w-]+$/, '')).replace(/~.*~$/, '')
+
+// (in these, what may be left out takes the white space after it: a run of spaces is shared out one way only)
+const CLASS_LINE = /^class\s+(`[^`]*`|[^\s\[\]{}~:<`"]+)(~[^{\[]*~)?\s*(?:\["([^"]*)"\]\s*)?(?::::[\w-]+\s*)?(?:<<([^<>]*)>>\s*)?(\{.*)?$/u
+const RELATION = /^(`[^`]*`(?:~[^\s~`"]*~)?|[^\s"`]+?)\s*(?:"([^"]*)"\s*)?(<\||\*|o|<|\(\))?(--|\.\.)(\|>|\*|o|>|\(\))?\s*(?:"([^"]*)"\s*)?(`[^`]*`(?:~[^\s~`"]*~)?(?::::[\w-]+)?|[^\s":`]+(?::::[\w-]+)?)\s*(?::\s*(.*))?$/
+const MEMBER_OF = /^(`[^`]*`|[^\s:`"]+)\s*:\s*(.+)$/
+
+function classDiagram(body: string[], nums: number[], left: Undrawn, title?: string) {
+  left.what = 'Mermaid class diagram'
   const b = new GraphBuilder('TB', 'rect')
   const info = new Map<string, ClassInfo>()
   const ns: string[] = []
+  /** the lines that opened the namespaces, and the body, that are not closed yet */
+  const opened: { line: number; l: string }[] = []
+  let bodyAt = { line: 0, l: '' }
   const cls = (name: string) => {
-    const id = name.replace(/~.*~$/, '')
-    if (!info.has(id)) info.set(id, { attrs: [], methods: [], label: name !== id ? generic(name) : undefined })
+    const id = classId(name)
+    if (!info.has(id)) info.set(id, { attrs: [], methods: [], label: /~.*~/.test(name) ? generic(bare(name.replace(/:::[\w-]+$/, ''))) : undefined })
     b.node(id, {}, ns[ns.length - 1])
     return info.get(id)!
   }
@@ -619,10 +722,7 @@ function classDiagram(body: string[], title?: string) {
   }
   let inBody: ClassInfo | null = null
   let notes = 0
-  const relRe = /^([^\s"]+?)\s*(?:"([^"]*)"\s*)?(<\||\*|o|<|\(\))?(--|\.\.)(\|>|\*|o|>|\(\))?\s*(?:"([^"]*)"\s*)?([^\s":]+)\s*(?::\s*(.*))?$/
-  for (const raw of body) {
-    const l = raw.trim()
-    if (!l) continue
+  for (const { l, line } of statements(body, nums, left)) {
     if (inBody) {
       if (l === '}') inBody = null
       else member(inBody, l)
@@ -633,53 +733,69 @@ function classDiagram(body: string[], title?: string) {
       b.g.dir = DIRS[m[1].toUpperCase()] ?? 'TB'
       continue
     }
-    if ((m = /^namespace\s+([\w.]+)\s*\{$/.exec(l))) {
-      b.cluster(m[1], m[1], ns[ns.length - 1])
-      ns.push(m[1])
+    if ((m = /^namespace\s+([^\s\[{]+)\s*(?:\["([^"]*)"\]\s*)?(?::::[\w-]+\s*)?\{\s*(\})?$/.exec(l))) {
+      b.cluster(m[1], m[2] ?? m[1], ns[ns.length - 1])
+      if (!m[3]) {
+        ns.push(m[1])
+        opened.push({ line, l })
+      }
       continue
     }
     if (l === '}' && ns.length) {
       ns.pop()
+      opened.pop()
       continue
     }
-    if ((m = /^class\s+([\w$~,<>.-]+?)(?:\["([^"]*)"\])?(?::::[\w-]+)?\s*(\{)?\s*(\})?$/.exec(l))) {
-      const c = cls(m[1])
-      if (m[2]) c.label = m[2]
-      if (m[3] && !m[4]) inBody = c
+    if ((m = CLASS_LINE.exec(l))) {
+      const c = cls(m[1] + (m[2] ?? ''))
+      if (m[3]) c.label = m[3]
+      if (m[4]) c.stereo = m[4]
+      if (m[5]) {
+        // `{ +quack() }` on the line, or a body the lines after it fill
+        const whole = m[5].endsWith('}')
+        member(c, m[5].slice(1, whole ? -1 : undefined))
+        if (!whole) {
+          inBody = c
+          bodyAt = { line, l }
+        }
+      }
       continue
     }
-    if ((m = /^<<(.+)>>\s+(\S+)$/.exec(l))) {
+    if ((m = /^<<([^<>]+)>>\s*(`[^`]*`|\S+)$/.exec(l))) {
       cls(m[2]).stereo = m[1]
       continue
     }
-    if ((m = /^note\s+(?:for\s+(\S+)\s+)?"(.*)"$/.exec(l))) {
+    if ((m = /^note\s+(?:for\s+(`[^`]*`|\S+)\s+)?"(.*)"$/s.exec(l))) {
       const id = `__note${notes++}`
       b.node(id, { label: mText(m[2]), shape: 'note', style: { fill: '#fff6c8', stroke: '#c9a227' } })
-      if (m[1]) b.edge({ from: id, to: m[1].replace(/~.*~$/, ''), line: 'dashed', head: 'none' })
+      if (m[1]) b.edge({ from: id, to: classId(m[1]), line: 'dashed', head: 'none' })
       continue
     }
-    if (/^(classDef|cssClass|click|callback|link|style)\b/.test(l)) continue
-    if ((m = relRe.exec(l))) {
-      const [, a, la, ma, line, mb, lb, z, label] = m
+    // styles and links of classes: not drawn (a class of such a name is followed by its arrow or its `:`)
+    if (/^(?:classDef|cssClass|click|callback|link|style)\s+(?![-.<*|:(]|o[-.])/.test(l)) continue
+    if ((m = RELATION.exec(l))) {
+      const [, a, la, ma, kind, mb, lb, z, label] = m
       cls(a)
       cls(z)
       b.edge({
-        from: a.replace(/~.*~$/, ''),
-        to: z.replace(/~.*~$/, ''),
+        from: classId(a),
+        to: classId(z),
         tail: ma ? MARK[ma] : 'none',
         head: mb ? MARK[mb] : 'none',
-        line: line === '..' ? 'dashed' : 'solid',
+        line: kind === '..' ? 'dashed' : 'solid',
         label: label ? mText(label) : undefined,
         tailLabel: la || undefined,
         headLabel: lb || undefined,
       })
       continue
     }
-    if ((m = /^([\w$~.-]+)\s*:\s*(.+)$/.exec(l))) {
+    if ((m = MEMBER_OF.exec(l))) {
       member(cls(m[1]), m[2])
       continue
     }
+    left.add(line, l)
   }
+  for (const x of inBody ? [...opened, bodyAt] : opened) left.unclosed(x.line, x.l)
   for (const n of b.g.nodes) {
     const c = info.get(n.id)
     if (!c) continue
@@ -696,21 +812,30 @@ function classDiagram(body: string[], title?: string) {
 
 // ---------------------------------------------------------------- state diagram
 
-function stateDiagram(body: string[], title?: string) {
+function stateDiagram(body: string[], nums: number[], left: Undrawn, title?: string) {
+  left.what = 'Mermaid state diagram'
   const b = new GraphBuilder('TB', 'round')
   const scope: string[] = []
+  /** the lines that opened the composite states in `scope` */
+  const opened: { line: number; l: string }[] = []
+  /** the line that began the note being read */
+  let noteAt = { line: 0, l: '' }
+  let at0 = { line: 0, l: '' }
   const desc = new Map<string, string[]>()
   const defs = new Map<string, NodeStyle>()
   const classes = new Map<string, string[]>()
+  const styles = new Map<string, NodeStyle>()
   let notes = 0
   let noteLines: string[] | null = null
-  let noteFor: { id: string } | null = null
-  const cur = () => scope[scope.length - 1]
+  let noteFor: string | undefined
+  let declared: string | undefined
+  /** what a new state is in */
+  const cur = () => b.inside(scope[scope.length - 1])
   const state = (raw: string, asTarget: boolean): string => {
     let id = raw.trim()
     const cls = /:::([\w-]+)$/.exec(id)
     if (cls) {
-      id = id.slice(0, cls.index)
+      id = id.slice(0, cls.index).trim()
       classes.set(id, [...(classes.get(id) ?? []), cls[1]])
     }
     if (id === '[*]') {
@@ -721,80 +846,162 @@ function stateDiagram(body: string[], title?: string) {
     if (!b.isCluster(id)) b.node(id, {}, cur())
     return id
   }
-  for (const raw of body) {
-    const l = raw.trim()
+  const composite = (id: string, label: string) => {
+    b.cluster(id, label, cur())
+    scope.push(id)
+    opened.push(at0)
+  }
+  const region = () => {
+    const c = scope[scope.length - 1]
+    // (outside a composite state there is nothing to part)
+    if (c !== undefined) b.part(c)
+  }
+  const note = (text: string, of: string | undefined, id = `__note${notes++}`) => {
+    b.node(id, { label: text, shape: 'note', style: { fill: '#fff6c8', stroke: '#c9a227' } }, cur())
+    if (of !== undefined) b.edge({ from: of, to: id, line: 'dashed', head: 'none' })
+  }
+  // (the text of a note keeps what looks like a comment or an end of a statement)
+  // (by their line: searching the statements again for each line took the square of a long text)
+  const keyed = keyword(['state', 'note', 'direction', 'classDef', 'class', 'style', 'hide', 'scale', 'click'])
+  const read = new Map(statements(body, nums, left).map((x) => [x.line, x.l.includes('-->') ? x.l : keyed(x.l)]))
+  for (let k = 0; k < body.length; k++) {
     if (noteLines) {
-      if (/^end\s*note$/i.test(l)) {
-        const id = `__note${notes++}`
-        b.node(id, { label: noteLines.join('\n'), shape: 'note', style: { fill: '#fff6c8', stroke: '#c9a227' } }, cur())
-        if (noteFor) b.edge({ from: noteFor.id, to: id, line: 'dashed', head: 'none' })
+      const t = body[k].trim()
+      if (/^end\s*note$/i.test(t)) {
+        note(noteLines.join('\n'), noteFor)
         noteLines = null
-      } else noteLines.push(l)
+      } else noteLines.push(t)
       continue
     }
-    if (!l || l === '--') continue
+    const line = nums[k]
+    const l = read.get(line)
+    if (l === undefined) continue
+    at0 = { line, l }
     let m: RegExpExecArray | null
+    // (`#` begins a comment)
+    if (l.startsWith('#')) continue
+    if (l === '--') {
+      region()
+      continue
+    }
+    if (l === '{' && declared !== undefined) {
+      composite(declared, declared)
+      declared = undefined
+      continue
+    }
+    declared = undefined
     if ((m = /^direction\s+(\w+)$/.exec(l))) {
+      // (the direction of one composite state is not drawn)
       if (!scope.length) b.g.dir = DIRS[m[1].toUpperCase()] ?? 'TB'
       continue
     }
-    if ((m = /^state\s+(?:"([^"]+)"\s+as\s+)?([\w.-]+)\s*(<<(fork|join|choice)>>)?\s*(\{)?$/.exec(l))) {
-      const id = m[2]
-      if (m[5]) {
-        b.cluster(id, m[1] ? mText(m[1]) : id, cur())
-        scope.push(id)
+    // what only tunes mermaid's own drawing
+    if (/^hide empty description$|^scale\s+\d+\s+width$|^click\s/i.test(l)) continue
+    if ((m = /^state\s+(?:"([^"]*)"\s+as\s+)?([^\s{}"<:\[]+)\s*(?:(?:<<|\[\[)(fork|join|choice)(?:>>|\]\])\s*)?(?::::([\w-]+)\s*)?(?:(\{)\s*)?(\})?$/.exec(l))) {
+      const [, label, id, kind, cls, open, shut] = m
+      if (cls) classes.set(id, [...(classes.get(id) ?? []), cls])
+      if (open) {
+        composite(id, label ? mText(label) : id)
+        if (shut) {
+          scope.pop()
+          opened.pop()
+        }
         continue
       }
-      const kind = m[4]
-      b.node(id, kind === 'fork' || kind === 'join' ? { shape: 'bar', label: '' } : kind === 'choice' ? { shape: 'diamond', label: '' } : m[1] ? { label: mText(m[1]) } : {}, cur())
+      if (!b.isCluster(id)) b.node(id, kind === 'fork' || kind === 'join' ? { shape: 'bar', label: '' } : kind === 'choice' ? { shape: 'diamond', label: '' } : label ? { label: mText(label) } : {}, cur())
+      declared = id
       continue
     }
-    if ((m = /^state\s+"([^"]+)"\s+as\s+([\w.-]+)\s*\{$/.exec(l))) {
-      b.cluster(m[2], mText(m[1]), cur())
-      scope.push(m[2])
+    // `state A : text`, as `A : text`
+    if ((m = /^state\s+([^\s{}"<:\[]+)\s*:(?!:)\s*(.+)$/.exec(l))) {
+      const id = state(m[1], false)
+      desc.set(id, [...(desc.get(id) ?? []), mText(m[2])])
+      continue
+    }
+    // `state "Long name" { … }`: the name is the id too
+    if ((m = /^state\s+"([^"]+)"\s*(\{)?$/.exec(l))) {
+      if (m[2]) composite(m[1], mText(m[1]))
+      else state(m[1], false)
       continue
     }
     if (l === '}') {
-      scope.pop()
+      // (one too many: named, as it closes nothing)
+      if (scope.pop() === undefined) left.add(line, l)
+      opened.pop()
       continue
     }
-    if ((m = /^note\s+(left of|right of|over)\s+([\w.-]+)\s*(?::\s*(.*))?$/i.exec(l))) {
-      const target = m[2]
-      if (m[3] !== undefined) {
-        const id = `__note${notes++}`
-        b.node(id, { label: mText(m[3]), shape: 'note', style: { fill: '#fff6c8', stroke: '#c9a227' } }, cur())
-        b.edge({ from: target, to: id, line: 'dashed', head: 'none' })
-      } else {
+    if ((m = /^note\s+(left of|right of|over)\s+([^\s:]+)\s*(?::\s*(.*))?$/i.exec(l))) {
+      const of = state(m[2], false)
+      if (m[3] !== undefined) note(mText(m[3]), of)
+      else {
         noteLines = []
-        noteFor = { id: target }
+        noteFor = of
+        noteAt = { line, l }
       }
       continue
     }
-    if ((m = /^classDef\s+([\w-]+)\s+(.+)$/.exec(l))) {
-      defs.set(m[1], cssStyle(m[2]))
+    // a note on its own: `note "text" as N`
+    if ((m = /^note\s+"([^"]*)"\s+as\s+(\S+)$/i.exec(l))) {
+      note(mText(m[1]), undefined, m[2])
       continue
     }
-    if ((m = /^class\s+([\w,\s-]+?)\s+([\w-]+)$/.exec(l))) {
+    if ((m = /^classDef\s+([\w,-]+)\s+(.+)$/.exec(l))) {
+      for (const name of m[1].split(',')) defs.set(name, merge(defs.get(name), cssStyle(m[2])))
+      continue
+    }
+    if ((m = /^style\s+([^\s]+)\s+(.+)$/.exec(l))) {
+      for (const id of m[1].split(',')) styles.set(id, cssStyle(m[2]))
+      continue
+    }
+    const arrow = l.indexOf('-->')
+    // (a `:` before the arrow, but for `:::`, begins a description that holds it)
+    if (arrow > 0 && !/(?<!:):(?!:)/.test(l.slice(0, arrow))) {
+      const rest = l.slice(arrow + 3)
+      const colon = /(?<!:):(?!:)/.exec(rest)
+      const to = (colon ? rest.slice(0, colon.index) : rest).trim()
+      if (to) {
+        const a = state(l.slice(0, arrow), false)
+        const z = state(to, true)
+        const label = colon ? rest.slice(colon.index + 1).trim() : ''
+        b.edge({ from: a, to: z, head: 'arrow', label: label ? mText(label) : undefined })
+        continue
+      }
+    }
+    if ((m = /^([^\s:]+(?::::[\w-]+)?)\s*:(?!:)\s*(.+)$/.exec(l))) {
+      const id = state(m[1], false)
+      desc.set(id, [...(desc.get(id) ?? []), mText(m[2])])
+      continue
+    }
+    if ((m = /^class\s+([^\s,]+(?:\s*,\s*[^\s,]+)*)\s+([\w-]+)$/.exec(l))) {
       for (const id of m[1].split(',')) classes.set(id.trim(), [...(classes.get(id.trim()) ?? []), m[2]])
       continue
     }
-    if ((m = /^(.+?)\s*-->\s*([^:]+?)\s*(?::\s*(.*))?$/.exec(l))) {
-      const a = state(m[1], false)
-      const z = state(m[2], true)
-      b.edge({ from: a, to: z, head: 'arrow', label: m[3] ? mText(m[3]) : undefined })
+    if (/^(?:\[\*\]|[^\s:{}"<>\[\]]+)(?::::[\w-]+)?$/.test(l)) {
+      state(l, false)
       continue
     }
-    if ((m = /^([\w.-]+)\s*:\s*(.+)$/.exec(l))) {
-      state(m[1], false)
-      desc.set(m[1], [...(desc.get(m[1]) ?? []), mText(m[2])])
-      continue
-    }
-    if ((m = /^([\w.-]+)$/.exec(l))) state(m[1], false)
+    left.add(line, l)
+  }
+  // (the lines of a note that no `end note` closes are in no drawing)
+  for (const x of noteLines ? [...opened, noteAt] : opened) left.unclosed(x.line, x.l)
+  // a composite state with nothing in it is a state (the innermost first; an empty region of one stays a region)
+  for (const c of [...b.g.clusters].reverse()) if (!c.id.includes('\u0000')) b.dissolve(c.id, 'round')
+  const styled = (id: string, old: NodeStyle | undefined) => {
+    let out = old
+    for (const c of classes.get(id) ?? []) out = merge(out, defs.get(c) ?? {})
+    const own = styles.get(id)
+    return own ? merge(out, own) : out
   }
   for (const n of b.g.nodes) {
     const d = desc.get(n.id)
     if (d && n.shape === 'round') n.sections = [{ rows: [[n.label]], bold: true, center: true }, { rows: d.map((x) => [x]) }]
-    for (const c of classes.get(n.id) ?? []) n.style = merge(n.style, defs.get(c) ?? {})
+    n.style = styled(n.id, n.style)
+  }
+  for (const c of b.g.clusters) {
+    // (a composite state described: the description is its title)
+    const d = desc.get(c.id)
+    if (d) c.label = d.join('\n')
+    c.style = styled(c.id, c.style)
   }
   b.g.title = title
   return b.g
@@ -808,62 +1015,112 @@ const CARD_WORDS: Record<string, Head> = dict({
   'zero or more': 'zero-many', 'zero or many': 'zero-many', 'many(0)': 'zero-many', '0+': 'zero-many', 'only one': 'one', '1': 'one',
 })
 
-function erDiagram(body: string[], title?: string) {
+/**
+ * An entity where a relation or a block names it: `"Order Item"`, `LINE-ITEM`, `p[Person]`, `PERSON:::big`. A bare
+ * name holds no `--` or `..`, which are the relation's (`A||--o{B` needs no space).
+ */
+const ENTITY = String.raw`(?:"[^"]*"|(?:[\p{L}\p{M}\p{N}_*]|-(?!-)|\.(?![.\-]))+)(?:\[[^\]]*\])?(?::::[\w,-]+)?`
+
+function erDiagram(body: string[], nums: number[], left: Undrawn, title?: string) {
+  left.what = 'Mermaid ER diagram'
+  /** the lines that opened the subgraphs, and the entity, that are not closed yet */
+  const opened: { line: number; l: string }[] = []
+  let entityAt = { line: 0, l: '' }
   const b = new GraphBuilder('TB', 'rect')
   const attrs = new Map<string, string[][]>()
   const labels = new Map<string, string>()
+  const groups: string[] = []
   let inEntity: string | null = null
   const entity = (raw: string) => {
-    const m = /^([\w-]+)(?:\[\s*"?([^"\]]*)"?\s*\])?$/.exec(raw.trim().replace(/^"(.*)"$/, '$1'))
-    const id = m ? m[1] : raw.trim().replace(/^"(.*)"$/, '$1')
-    if (m?.[2]) labels.set(id, m[2])
-    b.node(id)
+    let t = raw.trim().replace(/:::[\w,-]+$/, '')
+    const alias = /\[\s*"?([^"\]]*)"?\s*\]$/.exec(t)
+    if (alias) t = t.slice(0, alias.index).trim()
+    const id = t.replace(/^"(.*)"$/, '$1')
+    // (a subgraph, which relations may name)
+    if (b.isCluster(id)) return id
+    if (alias?.[1]) labels.set(id, alias[1])
+    b.node(id, {}, groups[groups.length - 1])
     if (!attrs.has(id)) attrs.set(id, [])
     return id
   }
   const words = Object.keys(CARD_WORDS)
+    .concat('many', 'one')
     .sort((x, y) => y.length - x.length)
     .map((w) => w.replace(/[()+]/g, '\\$&'))
     .join('|')
-  const symRe = /^(\S+)\s+(\|o|\|\||\}o|\}\|)(--|\.\.)(o\||\|\||o\{|\|\{)\s+(\S+)\s*:\s*(.*)$/
-  const wordRe = new RegExp(`^(\\S+)\\s+(${words})\\s+(to|optionally to)\\s+(${words})\\s+(\\S+)\\s*:\\s*(.*)$`, 'i')
-  for (const raw of body) {
-    const l = raw.trim()
-    if (!l) continue
-    if (inEntity) {
-      if (l === '}') {
-        inEntity = null
-        continue
-      }
-      // (the spaces after a key are read with the comma or with what follows, never either way: `PK  PK  PK … x`
-      // was tried in every split of its spaces)
-      const m = /^(\S+)\s+(\S+)((?:\s+(?:PK|FK|UK)(?:\s*,)?)*)\s*(?:"(.*)")?$/.exec(l)
-      if (m) attrs.get(inEntity)!.push([m[1].replace(/~([^~]*)~/g, '<$1>'), m[2], m[3].replace(/\s+/g, ' ').trim(), m[4] ?? ''])
-      continue
-    }
+  const card = (w: string): Head => CARD_WORDS[w.toLowerCase()] ?? (w.toLowerCase() === 'many' ? 'zero-many' : 'one')
+  const symRe = new RegExp(String.raw`^(${ENTITY})\s*(\|o|o\||\|\||\}o|o\{|\}\||\|\{)(--|\.\.|\.-|-\.)(\|o|o\||\|\||\}o|o\{|\}\||\|\{)\s*(${ENTITY})\s*(?::\s*(.*))?$`, 'u')
+  const wordRe = new RegExp(String.raw`^(${ENTITY})\s+(${words})\s+(to|optionally to)\s+(${words})\s+(${ENTITY})\s*(?::\s*(.*))?$`, 'iu')
+  const alone = new RegExp(`^${ENTITY}$`, 'u')
+  /** an attribute: type, name, keys, comment */
+  const attribute = (l: string): boolean => {
+    // (the spaces after a key are read with the comma or with what follows, never either way: `PK  PK  PK … x`
+    // was tried in every split of its spaces)
+    const m = /^(\S+)\s+(\S+)((?:(?:\s+|(?<=,))(?:PK|FK|UK)(?:\s*,)?)*)\s*(?:"(.*)")?$/.exec(l)
+    if (m) attrs.get(inEntity!)!.push([generic(m[1]), m[2], m[3].replace(/\s*,\s*/g, ', ').replace(/\s+/g, ' ').trim(), m[4] ?? ''])
+    return !!m
+  }
+  const keyed = keyword(['direction', 'subgraph', 'end'])
+  for (const { l: written, line } of statements(body, nums, left)) {
     let m: RegExpExecArray | null
-    if ((m = /^direction\s+(\w+)$/.exec(l))) {
-      b.g.dir = DIRS[m[1].toUpperCase()] ?? 'TB'
+    // (`End` is an entity where no subgraph is open)
+    const l = inEntity !== null || (!groups.length && /^end$/i.test(written)) ? written : keyed(written)
+    if (inEntity !== null) {
+      if (l === '}') inEntity = null
+      else if (!attribute(l)) left.add(line, l)
       continue
     }
-    if ((m = /^(.+?)\s*\{$/.exec(l))) {
-      inEntity = entity(m[1])
+    if ((m = /^direction\s+(\w+)$/.exec(l))) {
+      // (the direction of one subgraph is not drawn)
+      if (!groups.length) b.g.dir = DIRS[m[1].toUpperCase()] ?? 'TB'
+      continue
+    }
+    // colors and classes of entities: not drawn
+    if (/^(?:style|classDef|class)\s+[\w,-]+\s+[^\s|{}]/.test(l) && !wordRe.test(l)) continue
+    if (/^click\s/.test(l)) continue
+    if ((m = /^subgraph\s+(?:"([^"]*)"|([^\s\[]+))\s*(?:\[\s*"?([^"\]]*)"?\s*\])?$/.exec(l))) {
+      const id = m[1] ?? m[2]
+      b.cluster(id, mText(m[3] ?? id), groups[groups.length - 1])
+      groups.push(id)
+      opened.push({ line, l })
+      continue
+    }
+    if (l === 'end' && groups.length) {
+      groups.pop()
+      opened.pop()
       continue
     }
     if ((m = symRe.exec(l))) {
       const a = entity(m[1])
       const z = entity(m[5])
-      b.edge({ from: a, to: z, tail: CARD[m[2]], head: CARD[m[4]], line: m[3] === '..' ? 'dashed' : 'solid', label: mText(m[6]) || undefined })
+      b.edge({ from: a, to: z, tail: CARD[m[2]], head: CARD[m[4]], line: m[3] === '--' ? 'solid' : 'dashed', label: (m[6] && mText(m[6])) || undefined })
       continue
     }
     if ((m = wordRe.exec(l))) {
       const a = entity(m[1])
       const z = entity(m[5])
-      b.edge({ from: a, to: z, tail: CARD_WORDS[m[2].toLowerCase()], head: CARD_WORDS[m[4].toLowerCase()], line: m[3].toLowerCase() === 'to' ? 'solid' : 'dashed', label: mText(m[6]) || undefined })
+      b.edge({ from: a, to: z, tail: card(m[2]), head: card(m[4]), line: m[3].toLowerCase() === 'to' ? 'solid' : 'dashed', label: (m[6] && mText(m[6])) || undefined })
       continue
     }
-    if ((m = /^([\w-]+(?:\[[^\]]*\])?)$/.exec(l))) entity(m[1])
+    // `CAR {`, its attributes on lines of their own, or all on this one
+    const open = l.indexOf('{')
+    if (open > 0 && alone.test(l.slice(0, open).trim())) {
+      inEntity = entity(l.slice(0, open))
+      entityAt = { line, l }
+      const rest = l.slice(open + 1).trim()
+      const whole = rest.endsWith('}')
+      const one = (whole ? rest.slice(0, -1) : rest).trim()
+      if (one && !attribute(one)) left.add(line, l)
+      if (whole) inEntity = null
+      continue
+    }
+    if (alone.test(l)) {
+      entity(l)
+      continue
+    }
+    left.add(line, l)
   }
+  for (const x of inEntity !== null ? [...opened, entityAt] : opened) left.unclosed(x.line, x.l)
   for (const n of b.g.nodes) {
     const rows = attrs.get(n.id) ?? []
     const shown = rows.map((r) => r.filter((c, k) => k < 2 || c))
@@ -876,15 +1133,17 @@ function erDiagram(body: string[], title?: string) {
 
 // ---------------------------------------------------------------- pie
 
-function pie(head: string, body: string[], title?: string) {
-  const showData = /\bshowData\b/.test(head)
+function pie(head: string, body: string[], nums: number[], left: Undrawn, title?: string) {
+  left.what = 'Mermaid pie chart'
+  let showData = /\bshowData\b/.test(head)
   let t = /\btitle\s+(.+)$/.exec(head)?.[1] ?? title
   const slices: { label: string; value: number }[] = []
-  for (const raw of body) {
-    const l = raw.trim()
+  for (const { l, line } of statements(body, nums, left)) {
     let m: RegExpExecArray | null
     if ((m = /^title\s+(.+)$/.exec(l))) t = m[1]
-    else if ((m = /^"([^"]*)"\s*:\s*([-\d.eE+]+)$/.exec(l))) slices.push({ label: mText(m[1]), value: Number(m[2]) })
+    else if (l === 'showData') showData = true
+    else if ((m = /^(["'])((?:(?!\1).)*)\1\s*:\s*([-\d.eE+]+)$/.exec(l))) slices.push({ label: mText(m[2]), value: Number(m[3]) })
+    else left.add(line, l)
   }
   return { title: t ? mText(t) : undefined, showData, slices }
 }
@@ -915,7 +1174,13 @@ export function parseDate(s: string, fmt: string): number | undefined {
   return Date.UTC(year, (v.M ?? 1) - 1, v.D ?? 1, v.H ?? 0, v.m ?? 0, v.s ?? 0, v.S ?? 0)
 }
 
-function gantt(body: string[], title?: string) {
+/** the days of the week as `excludes` names them, from Sunday (as `getUTCDay` counts) */
+const WEEKDAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday']
+/** the days all the tasks of a chart may step over, one by one, for `excludes` */
+const MAX_EXCLUDED = 500_000
+
+function gantt(body: string[], nums: number[], left: Undrawn, title?: string) {
+  left.what = 'Mermaid Gantt chart'
   let fmt = 'YYYY-MM-DD'
   let t = title
   const sections: { name: string; tasks: GanttTask[] }[] = []
@@ -925,21 +1190,63 @@ function gantt(body: string[], title?: string) {
     const d = new Date()
     return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate())
   })()
-  for (const raw of body) {
-    const l = raw.trim()
-    if (!l) continue
+  // `excludes` / `includes`: days of the week, `weekends`, dates
+  const excluded = new Set<string>()
+  const included = new Set<string>()
+  let weekend = 6
+  let inclusive = false
+  const off = (at: number) => {
+    const day = new Date(at).getUTCDay()
+    const date = Math.floor(at / 864e5)
+    if (included.has(`d${date}`)) return false
+    return excluded.has(WEEKDAYS[day]) || excluded.has(`d${date}`) || (excluded.has('weekends') && (day === weekend % 7 || day === (weekend + 1) % 7))
+  }
+  let stepped = 0
+  /**
+   * Where a duration from `start` to `end` ends when the days left out do not count, as mermaid reckons it: each such
+   * day in it adds a day. `shown` is where its bar stops, before the days left out that follow it.
+   */
+  const skip = (start: number, end: number): { end: number; shown: number } => {
+    let shown = end
+    let out = false
+    for (let at = start + 864e5; at <= end; at += 864e5) {
+      if (++stepped > MAX_EXCLUDED) throw new DiagramError('The Gantt chart is too large to draw (too many excluded days)')
+      if (!out) shown = end
+      out = off(at)
+      if (out) end += 864e5
+    }
+    // (the bar stays where it was when days left out moved the end over to the next day that counts)
+    return { end, shown }
+  }
+  const days = (list: string, into: Set<string>) => {
+    for (const w of list.toLowerCase().split(/[\s,]+/)) {
+      const date = /^\d/.test(w) ? parseDate(w, fmt.toLowerCase() === 'yyyy-mm-dd' ? 'YYYY-MM-DD' : fmt) : undefined
+      if (date !== undefined) into.add(`d${Math.floor(date / 864e5)}`)
+      else if (w) into.add(w)
+    }
+  }
+  const keyed = keyword(['dateFormat', 'title', 'excludes', 'includes', 'weekend', 'inclusiveEndDates', 'section'])
+  for (const { l: written, line } of statements(body, nums, left)) {
     let m: RegExpExecArray | null
+    // (with a colon, a line written in another case stays the task it was drawn as)
+    const l = written.includes(':') ? written : keyed(written)
     if ((m = /^dateFormat\s+(.+)$/.exec(l))) fmt = m[1].trim()
     else if ((m = /^title\s+(.+)$/.exec(l))) t = m[1]
-    else if (/^(axisFormat|tickInterval|excludes|includes|todayMarker|weekday|inclusiveEndDates|topAxis|displayMode)\b/.test(l)) continue
+    else if ((m = /^(excludes|includes)\s+(.+)$/.exec(l))) days(m[2], m[1] === 'excludes' ? excluded : included)
+    else if ((m = /^weekend\s+(friday|saturday)$/.exec(l))) weekend = m[1] === 'friday' ? 5 : 6
+    else if (l === 'inclusiveEndDates') inclusive = true
+    // how mermaid draws its axis and its today line, and what answers a click: keywords to mermaid before the text of
+    // a task is looked for, whatever they hold (`todayMarker stroke-width:5px,…` is no task)
+    else if (/^(?:(?:axisFormat|tickInterval|todayMarker|displayMode)(?:\s|$)|weekday\s+\w+day$|topAxis$|click\s+\S+\s+(?:href|call)\s)/i.test(l)) continue
     else if ((m = /^section\s+(.*)$/.exec(l))) sections.push({ name: mText(m[1]), tasks: [] })
-    else if ((m = /^(.+?)\s*:\s*(.+)$/.exec(l))) {
+    else if ((m = /^([^:]+?)\s*:\s*(.+)$/.exec(l))) {
       const name = mText(m[1])
       const parts = m[2].split(',').map((x) => x.trim()).filter(Boolean)
       const task: GanttTask = { name, start: 0, end: 0 }
-      while (parts.length && /^(done|active|crit|milestone)$/.test(parts[0])) {
-        const tag = parts.shift() as 'done' | 'active' | 'crit' | 'milestone'
-        task[tag] = true
+      while (parts.length && /^(done|active|crit|milestone|vert)$/.test(parts[0])) {
+        const tag = parts.shift() as 'done' | 'active' | 'crit' | 'milestone' | 'vert'
+        // (a `vert` marker is drawn as a milestone)
+        task[tag === 'vert' ? 'milestone' : tag] = true
       }
       let id: string | undefined
       if (parts.length >= 3) id = parts.shift()
@@ -966,16 +1273,21 @@ function gantt(body: string[], title?: string) {
       const until = endRaw && /^until\s+(.+)$/.exec(endRaw)
       if (dur) task.end = task.start + Number(dur[1]) * UNIT[dur[2]]
       else if (until) task.end = byId.get(until[1].trim())?.start ?? task.start
-      else if (endRaw) task.end = parseDate(endRaw, fmt) ?? task.start + 864e5
-      else task.end = task.start + 864e5
+      else if (endRaw) {
+        const date = parseDate(endRaw, fmt)
+        task.end = date === undefined ? task.start + 864e5 : inclusive ? date + 864e5 : date
+      } else task.end = task.start + 864e5
       if (task.milestone) task.end = task.start
+      // (a task that ends on a date written YYYY-MM-DD ends there; mermaid counts the days of any other)
+      else if (!/^\d{4}-\d{2}-\d{2}$/.test(endRaw ?? '') && excluded.size && Math.abs(task.end) <= 8.64e15) Object.assign(task, skip(task.start, task.end))
       if (id) byId.set(id, task)
       if (!sections.length) sections.push({ name: '', tasks: [] })
       sections[sections.length - 1].tasks.push(task)
       last = task
-    }
+    } else left.add(line, written)
   }
-  return { title: t ? mText(t) : undefined, sections }
+  // (times of day only: the axis names no date)
+  return { title: t ? mText(t) : undefined, sections, timesOnly: !/[YMD]/.test(fmt) }
 }
 
 // ---------------------------------------------------------------- mindmap

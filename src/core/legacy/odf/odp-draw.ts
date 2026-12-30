@@ -2,6 +2,7 @@
  * Drawings of a page for the ODP → PPTX conversion: text frames and placeholders, custom shapes and the basic
  * shapes, lines, pictures, groups, tables and embedded objects → PresentationML shape tree elements.
  */
+import { svgBlipExt } from '../../ooxml'
 import { escAttr } from '../../raw'
 import { child, children, isEl, textContent, toHex, toPt, type ONode } from './common'
 import { customGeom, ellipseGeom, frameBox, linePoints, polyGeom, rectGeom, regularGeom, svgPathBounds, svgPathGeom, RECT, type Box, type Geom } from './odp-geom'
@@ -283,7 +284,7 @@ export class Drawer {
       const f = (v: number, of: number) => Math.round(Math.max(-1, Math.min(0.99, v / of)) * 100000)
       if (t || r || b || l) crop = `<a:srcRect l="${f(l, main.w)}" t="${f(t, main.h)}" r="${f(r, main.w)}" b="${f(b, main.h)}"/>`
     }
-    const svgExt = svg && main !== svg ? `<a:extLst><a:ext uri="{96DAC541-7B7A-43D3-8B79-37D633B846F1}"><asvg:svgBlip xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main" r:embed="${svg.rid}"/></a:ext></a:extLst>` : ''
+    const svgExt = svg && main !== svg ? svgBlipExt(svg.rid) : ''
     const alpha = fraction(props.g['draw:image-opacity'] ?? props.g['draw:opacity'])
     let amt = alpha !== undefined && alpha < 1 ? `<a:alphaModFix amt="${Math.round(alpha * 100000)}"/>` : ''
     // color modes and adjustments

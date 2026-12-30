@@ -5,6 +5,7 @@
  */
 import { BufferSource } from '../source'
 import { ZipArchive } from '../zip'
+import { LimitError, tooLarge, ZIP_LIMITS } from '../limits'
 import { Msg } from './proto'
 import { unsnappy } from './snappy'
 
@@ -16,8 +17,11 @@ export interface IwaObject {
 /** TSP.PackageMetadata: maps data ids to the files in Data/ */
 const PACKAGE_METADATA = 11006
 
+/** what the archives of a package may still come to: all of them are held at once */
+const budget = () => ({ left: ZIP_LIMITS.whole })
+
 /** Decompressed contents of an .iwa file. */
-export function iwaBytes(src: Uint8Array): Uint8Array {
+export function iwaBytes(src: Uint8Array, name = 'The file', room = budget()): Uint8Array {
   const parts: Uint8Array[] = []
   let size = 0
   for (let p = 0; p < src.length; ) {
@@ -26,6 +30,8 @@ export function iwaBytes(src: Uint8Array): Uint8Array {
     const block = unsnappy(src.subarray(p + 4, p + 4 + len))
     parts.push(block)
     size += block.length
+    // (Snappy packs 21 to 1 inside the ZIP's own packing: the limit of a part holds for what it comes to)
+    if ((room.left -= block.length) < 0) throw tooLarge(size > ZIP_LIMITS.whole ? name : 'The file', ZIP_LIMITS.whole)
     p += 4 + len
   }
   if (parts.length === 1) return parts[0]
@@ -36,8 +42,8 @@ export function iwaBytes(src: Uint8Array): Uint8Array {
 }
 
 /** Objects of an .iwa file, by identifier. */
-export function readIwa(src: Uint8Array, into = new Map<number, IwaObject>()): Map<number, IwaObject> {
-  const buf = iwaBytes(src)
+export function readIwa(src: Uint8Array, into = new Map<number, IwaObject>(), name?: string, room = budget()): Map<number, IwaObject> {
+  const buf = iwaBytes(src, name, room)
   let p = 0
   while (p < buf.length) {
     let len = 0
@@ -48,6 +54,8 @@ export function readIwa(src: Uint8Array, into = new Map<number, IwaObject>()): M
       len += (b & 0x7f) * 2 ** shift
       if (b < 0x80) break
     }
+    // (no header, no object: zeros by the million are passed over)
+    if (!len) continue
     const info = new Msg(buf.subarray(p, p + len))
     p += len
     const id = info.u(1)
@@ -102,13 +110,14 @@ export class IworkPackage {
       prefix = 'index/'
     }
     const objects = new Map<number, IwaObject>()
+    const room = budget()
     for (const e of index.list()) {
       if (!/\.iwa$/i.test(e.name) || !e.name.toLowerCase().startsWith(prefix)) continue
       try {
-        readIwa(await index.bytes(e.name), objects)
+        readIwa(await index.bytes(e.name), objects, e.name, room)
       } catch (err) {
         // side archives (collaboration history is LZFSE-compressed) are not needed to show the document
-        if (/(^|\/)document\.iwa$/i.test(e.name)) throw err
+        if (err instanceof LimitError || /(^|\/)document\.iwa$/i.test(e.name)) throw err
       }
     }
     if (!objects.size) throw new Error('No iWork archives in this file')

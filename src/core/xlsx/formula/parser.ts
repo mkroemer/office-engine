@@ -1,8 +1,8 @@
 /** Recursive-descent parser with Excel precedence: `:` > unary +/- > % > ^ > * / > + - > & > comparisons. */
 import { FormulaSyntaxError, tokenize, type Token } from './lexer'
-import type { RefAddr } from './refs'
+import { normalizeRef, type RefAddr } from './refs'
 import type { ErrorCode, Value } from './types'
-import { FormulaError } from './types'
+import { FormulaError, MAX_COL, MAX_ROW } from './types'
 import type { Val } from './values'
 
 export type BinOp = '+' | '-' | '*' | '/' | '^' | '&' | '=' | '<>' | '<' | '>' | '<=' | '>='
@@ -42,6 +42,8 @@ const REF_FUNCTIONS = new Set(['OFFSET', 'INDEX', 'INDIRECT', 'ANCHORARRAY', INT
  */
 const MAX_NEST = 256
 const MAX_OPS = 4096
+/** what is said of a formula with more than `MAX_NEST` */
+export const TOO_DEEP = 'nested too deep'
 
 /** an operator a file writes as a function (`@x`: SINGLE(x), `x#`: ANCHORARRAY(x)), and what it applies to: [from, to) of the text */
 export interface WrittenOut {
@@ -92,7 +94,7 @@ class Parser {
   }
 
   expr(): Ast {
-    if (++this.nest > MAX_NEST) this.fail('nested too deep')
+    if (++this.nest > MAX_NEST) this.fail(TOO_DEEP)
     let l = this.concat()
     for (let op = this.cmpOp(); op; op = this.cmpOp()) {
       this.i++
@@ -321,4 +323,51 @@ export function parseFormula(text: string, written?: WrittenOut[]): Ast {
   const ast = p.expr()
   if (p.i < toks.length) throw new FormulaSyntaxError('unexpected token', toks[p.i].s)
   return ast
+}
+
+/**
+ * `ast`, written for cell A1 (a defined name), as the cell `dr` rows down and `dc` columns right reads it: the relative
+ * parts of its references move along, and go round the edge of the sheet, as in Excel. `ast` itself when none moves.
+ */
+export function movedBy(ast: Ast, dr: number, dc: number): Ast {
+  const all = (list: Ast[]) => {
+    const out = list.map((a) => movedBy(a, dr, dc))
+    return out.some((a, i) => a !== list[i]) ? out : list
+  }
+  switch (ast.type) {
+    case 'ref': {
+      const a = ast.ref
+      // (a whole column has no rows of its own to move, a whole row no columns)
+      const row = (r: number, fixed: boolean) => (fixed || a.kind === 'cols' ? r : (r + dr) % (MAX_ROW + 1))
+      const col = (c: number, fixed: boolean) => (fixed || a.kind === 'rows' ? c : (c + dc) % (MAX_COL + 1))
+      const b = { ...a, r0: row(a.r0, a.ar0), c0: col(a.c0, a.ac0), r1: row(a.r1, a.ar1), c1: col(a.c1, a.ac1) }
+      return b.r0 === a.r0 && b.c0 === a.c0 && b.r1 === a.r1 && b.c1 === a.c1 ? ast : { type: 'ref', ref: normalizeRef(b) }
+    }
+    case 'unary':
+    case 'percent': {
+      const arg = movedBy(ast.arg, dr, dc)
+      return arg === ast.arg ? ast : { ...ast, arg }
+    }
+    case 'binary':
+    case 'range': {
+      const left = movedBy(ast.left, dr, dc)
+      const right = movedBy(ast.right, dr, dc)
+      return left === ast.left && right === ast.right ? ast : { ...ast, left, right }
+    }
+    case 'union': {
+      const items = all(ast.items)
+      return items === ast.items ? ast : { ...ast, items }
+    }
+    case 'call': {
+      const args = all(ast.args)
+      return args === ast.args ? ast : { ...ast, args }
+    }
+    case 'invoke': {
+      const fn = movedBy(ast.fn, dr, dc)
+      const args = all(ast.args)
+      return fn === ast.fn && args === ast.args ? ast : { ...ast, fn, args }
+    }
+    default:
+      return ast
+  }
 }

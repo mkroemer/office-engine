@@ -281,14 +281,174 @@ describe('xls: charts', () => {
     expect(xml).toMatch(/<c:valAx><c:axId val="4"\/>.*<c:axPos val="r"\/>.*<c:crosses val="max"\/>/)
   })
 
-  test('other kinds of charts are left out, the ones next to them are not', async () => {
-    const other = (...kinds: Bytes[]) => chart([series(EAST), axes(0, catAxis(), valAxis(), ...kinds.map((k) => group(k)))])
-    const lines = rec(0x1018, u16(0))
-    const three = cat(bar(), rec(0x103a, new Array(14).fill(0)))
-    const x = await parts(book([placed(other(lines), AT, 1), placed(other(bar(), lines), AT, 2), placed(other(three), AT, 3), placed(simple(), AT, 4)]))
-    expect(x.names.filter((n) => n.startsWith('xl/charts/'))).toEqual(['xl/charts/chart1.xml'])
-    const none = await parts(book([placed(other(lines), AT)]))
-    expect(none.names.some((n) => /drawing|chart/.test(n))).toBe(false)
+  const LINE = rec(0x1018, u16(0))
+  const pieRec = (start = 0, hole = 0) => rec(0x1019, u16(start), u16(hole), u16(0))
+  const three = (rot = 20, tilt = 15, flags = 0) => rec(0x103a, u16(rot), u16(tilt), u16(30), u16(100), u16(100), u16(150), u16(flags))
+  const xAxis = nest(rec(0x101d, u16(0), new Array(16).fill(0)), rec(0x101f, ...[0, 0, 0, 0, 0].map(f64), u16(0x1f)))
+  const plain = (...groups: Bytes[]) => chart([series(EAST), axes(0, catAxis(), valAxis(), ...groups)])
+  const scattered = (flags: number, ...more: Bytes[]) =>
+    chart([series({ ...EAST, cat: WEST.val }), axes(0, xAxis, valAxis(), group(rec(0x101b, u16(100), u16(1), u16(flags)))), ...more])
+  /** the chart as the viewer reads it */
+  const read = async (body: Bytes) => {
+    const [d] = await drawings(book([placed(body, AT)]))
+    expect(d.model).toBeTruthy()
+    return d.model!
+  }
+
+  test('lines, areas, radars, pies and doughnuts', async () => {
+    const kinds: [Bytes, string][] = [[LINE, 'line'], [rec(0x101a, u16(0)), 'area'], [rec(0x103e, u16(0), u16(0)), 'radar'], [pieRec(), 'pie'], [pieRec(90, 40), 'doughnut']]
+    for (const [kind, type] of kinds) {
+      const m = await read(plain(group(kind)))
+      expect(m.groups.map((g) => g.type)).toEqual([type as 'line'])
+      expect(m.groups[0].series[0].values).toEqual([20, 30, 40])
+      expect(m.groups[0].series[0].cats).toEqual(['Jan', 'Feb', 'Mar'])
+    }
+    const ring = (await read(plain(group(pieRec(90, 40))))).groups[0]
+    expect([ring.holeSize, ring.firstSliceAng]).toEqual([40, 90])
+    expect((await read(plain(group(rec(0x1040, u16(0), u16(0)))))).groups[0].radarStyle).toBe('filled')
+    expect((await read(plain(group(rec(0x1018, u16(3)))))).groups[0].grouping).toBe('percentStacked')
+    expect((await read(plain(group(rec(0x101a, u16(1)))))).groups[0].grouping).toBe('stacked')
+  })
+
+  test('a line series: its line, markers and smoothing; drop lines, high-low lines and up-down bars', async () => {
+    const marker = rec(0x1009, rgb('FF0000'), u8(0), rgb('00FF00'), u8(0), u16(8), u16(0), u16(0), u16(0), u32(140))
+    const smooth = rec(0x105d, u16(1))
+    const crt = (id: number) => cat(rec(0x101c, u16(id)), line('112233'))
+    const drop = nest(rec(0x103d, u16(150)), line('000000'), area('FFFFFF'))
+    const body = chart([
+      series({ ...EAST, formats: [dataFormat(0xffff, 0, line('0000FF'), marker, smooth)] }),
+      series(WEST),
+      axes(0, catAxis(), valAxis(), group(LINE, crt(0), crt(1), drop, drop)),
+    ])
+    const xml = await chartOf(body)
+    expect(xml).toContain('<c:marker><c:symbol val="circle"/><c:size val="7"/><c:spPr><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill><a:ln><a:solidFill><a:srgbClr val="FF0000"/>')
+    expect(xml).toContain('<c:smooth val="1"/>')
+    expect(xml).toMatch(/<\/c:ser><c:dropLines>.*<\/c:dropLines><c:hiLowLines>.*<\/c:hiLowLines><c:upDownBars>/)
+    const g = (await read(body)).groups[0]
+    expect(g.series[0].line?.color.toLowerCase()).toBe('#0000ff')
+    expect(g.series[0].marker?.symbol).toBe('circle')
+    // the second series' automatic line: the palette's chart lines
+    expect(g.series[1].line).toBeTruthy()
+    expect(g.upDown).toBeTruthy()
+  })
+
+  test('scatter and bubble charts have their x values and two value axes', async () => {
+    const m = await read(scattered(0))
+    expect(m.groups[0].type).toBe('scatter')
+    expect(m.groups[0].series[0].xs).toEqual([3, 4, 5])
+    expect(m.groups[0].series[0].values).toEqual([20, 30, 40])
+    expect(m.axes.map((a) => [a.kind, a.pos])).toEqual([['val', 'b'], ['val', 'l']])
+    // a series line of style "none": markers alone
+    const dots = chart([series({ ...EAST, formats: [dataFormat(0xffff, 0, line('000000', 5))] }), axes(0, xAxis, valAxis(), group(rec(0x101b, u16(100), u16(1), u16(0))))])
+    expect((await read(dots)).groups[0].series[0].line).toBeNull()
+    const sizes = nest(rec(0x1003, u16(1), u16(1), u16(3), u16(3), u16(1), u16(3)), brai(1, abs(1, 3, 1)), brai(2, abs(1, 3, 2)), brai(3, abs(1, 3, 2)), rec(0x1045, u16(0)))
+    const bubbles = (await read(chart([sizes, axes(0, xAxis, valAxis(), group(rec(0x101b, u16(100), u16(1), u16(1))))]))).groups[0]
+    expect(bubbles.type).toBe('bubble')
+    expect(bubbles.series[0].sizes).toEqual([3, 4, 5])
+  })
+
+  test('pie of pie and bar of pie', async () => {
+    const pop = (pst: number, auto: number, how: number, n = 2) => rec(0x1061, u8(pst), u8(auto), u16(how), u16(n), u16(10), u16(60), u16(80), f64(25), u16(0))
+    const of = async (kind: Bytes, ...more: Bytes[]) => (await read(plain(group(kind, ...more)))).groups[0].ofPie!
+    expect(await of(pop(2, 0, 0))).toMatchObject({ bar: true, split: 'pos', at: 2, size: 60, lines: null })
+    expect(await of(pop(1, 1, 0))).toMatchObject({ bar: false, split: 'auto' })
+    expect(await of(pop(1, 0, 1))).toMatchObject({ split: 'val', at: 25 })
+    expect(await of(pop(1, 0, 2), cat(rec(0x101c, u16(2)), line('000000')))).toMatchObject({ split: 'percent', at: 10, lines: { color: expect.anything() } })
+    const named = await read(plain(group(pop(1, 0, 3), rec(0x1067, u16(3), u8(0b101)))))
+    expect([0, 1, 2].map((k) => !!named.groups[0].series[0].points[k]?.second)).toEqual([true, false, true])
+  })
+
+  test('3D charts keep their view', async () => {
+    for (const [kind, flags, grouping] of [[bar(), 2, 'clustered'], [bar(), 0, 'standard'], [LINE, 0, 'standard'], [rec(0x101a, u16(0)), 0, 'standard'], [pieRec(), 0, undefined]] as const) {
+      const m = await read(plain(group(kind, three(20, 25, flags))))
+      expect(m.view3d).toMatchObject({ rotX: 25, rotY: 20 })
+      expect(m.groups[0].three).toBe(true)
+      if (grouping) expect(m.groups[0].grouping).toBe(grouping)
+    }
+  })
+
+  test('combinations: columns with a line on a second axis', async () => {
+    const m = await read(chart([series(EAST), series({ ...WEST, group: 1 }), axes(0, catAxis(), valAxis(), group(bar())), axes(1, catAxis(), valAxis(), group(LINE))]))
+    expect(m.groups.map((g) => g.type)).toEqual(['bar', 'line'])
+    expect(m.axes).toHaveLength(4)
+  })
+
+  test('data labels, of a series and of one point', async () => {
+    const attached = (flags: number) => rec(0x100c, u16(flags))
+    const own = nest(rec(0x1025, new Array(24).fill(0), u16(0x40), new Array(6).fill(0)), brai(0), rec(0x1027, u16(4), u16(0), u16(1)))
+    const body = chart([series({ ...EAST, formats: [dataFormat(0xffff, 0, attached(2 | 0x10))] }), axes(0, catAxis(), valAxis(), group(pieRec())), own])
+    const s = (await read(body)).groups[0].series[0]
+    expect(s.labels).toMatchObject({ percent: true, category: true, value: false })
+    expect(s.labels?.points?.[1]).toBeNull()
+    expect(await chartOf(plain(group(bar())))).not.toContain('<c:dLbls>')
+  })
+
+  test('a chart that cannot be written keeps its place as a box, the ones next to it are not touched', async () => {
+    const surface = plain(group(rec(0x103f, u16(1))))
+    const x = await drawings(book([placed(surface, AT, 1), placed(chart([axes(0, catAxis(), valAxis(), group(bar()))]), AT, 2), placed(simple(), AT, 3)]))
+    expect(x.map((d) => [d.kind, !!d.model])).toEqual([['chart', false], ['chart', false], ['chart', true]])
+  })
+
+  test('a chart sheet opens as a sheet with its chart, at its size', async () => {
+    const points = (v: number) => u32(v * 65536)
+    const body = cat(nest(rec(0x1002, u32(0), u32(0), points(600), points(300)), series(EAST), axes(0, catAxis(), valAxis(), group(LINE))))
+    const bytes = xlsFile({ extra: LINKS, sheets: [{ name: 'Data 1', records: CELLS }, { name: 'Plot', type: 2, records: [body] }] })
+    const engine = new Engine(() => {})
+    await engine.open(new Blob([bytes]), { name: 'book.xls' })
+    const [d] = (await engine.call('xlsx.drawings', [1])) as SheetDrawing[]
+    expect(d.model!.groups[0].series[0].values).toEqual([20, 30, 40])
+    expect(d.size).toEqual({ w: 800, h: 400 })
+  })
+
+  test('charts inside a group of shapes are at their parts of the group', async () => {
+    // [MS-ODRAW]: a container's length counts the records of the shapes that follow in later pieces
+    const art = (type: number, body: number[], ver = 0, len = body.length) => cat(u16(ver), u16(type), u32(len), body)
+    const coords = (...r: number[]) => r.flatMap(u32)
+    const obj = (kind: number, id: number) => rec(0x005d, u16(0x15), u16(18), u16(kind), u16(id), new Array(14).fill(0), u32(0))
+    const head = art(0xf004, cat(art(0xf009, coords(0, 0, 1000, 1000), 1), art(0xf010, cat(u16(0), ...[1, 0, 2, 0, 5, 0, 12, 0].map(u16)))), 0xf)
+    const child = (...r: number[]) => art(0xf004, art(0xf00f, coords(...r)), 0xf)
+    const first = child(0, 0, 500, 1000)
+    const second = child(500, 500, 1000, 1000)
+    const group = art(0xf003, [...head], 0xf, head.length + first.length + second.length)
+    const records = [
+      rec(0x00ec, group), obj(0, 1),
+      rec(0x00ec, first), obj(5, 2), simple(),
+      rec(0x00ec, second), obj(5, 3), simple(),
+      // and one after the group, on its own
+      placed(simple(), AT, 4),
+    ]
+    const d = await drawings(book(records))
+    expect(d.map((x) => [x.from!.c, x.from!.r, x.to!.c, x.to!.r])).toEqual([
+      [1, 2, 3, 12],
+      [3, 7, 5, 12],
+      [3, 1, 8, 12],
+    ])
+  })
+
+  test('a date axis: bounds and the crossing counted in months or years are the dates', async () => {
+    const ext = (min: number, max: number, base: number, cross: number) => rec(0x1062, ...[min, max, 1, base, 1, 0, base, cross, 0x10 | 0x80 | 8].map(u16))
+    const of = async (axis: Bytes, date1904 = false) => {
+      const bytes = xlsFile({ extra: LINKS, date1904, sheets: [{ name: 'Data 1', records: [...CELLS, placed(chart([series(EAST), axes(0, catAxis(1, axis), valAxis(), group(bar()))]), AT)] }] })
+      const xml = await (await parts(bytes)).text('xl/charts/chart1.xml')
+      return ['max', 'min', 'crossesAt'].map((t) => Number(new RegExp(`<c:${t} val="([^"]*)"`).exec(xml)?.[1]))
+    }
+    const month = (year: number, m: number, base = 1900) => (year - base) * 12 + m
+    // 1 January 2024 is serial 45292, 1 March 45352
+    expect(await of(ext(month(2024, 0), month(2024, 2), 1, month(2024, 1)))).toEqual([45352, 45292, 45323])
+    expect(await of(ext(124, 125, 2, 124))).toEqual([45658, 45292, 45292])
+    expect(await of(ext(month(2024, 0, 1904), month(2024, 2, 1904), 1, month(2024, 1, 1904)), true)).toEqual([45352 - 1462, 45292 - 1462, 45323 - 1462])
+    // days, and the days Excel 2007 writes under a month unit
+    for (const base of [0, 1]) expect(await of(ext(45292, 45352, base, 45323))).toEqual([45352, 45292, 45323])
+  })
+
+  test('an object embedded in a chart sheet does not end the chart', async () => {
+    const inner = cat(BOF(0x0020), nest(rec(0x1002, new Array(16).fill(0))), EOF())
+    const body = cat(inner, nest(rec(0x1002, new Array(16).fill(0)), series(EAST), axes(0, catAxis(), valAxis(), group(bar()))))
+    const bytes = xlsFile({ extra: LINKS, sheets: [{ name: 'Data 1', records: CELLS }, { name: 'Plot', type: 2, records: [body] }] })
+    const engine = new Engine(() => {})
+    await engine.open(new Blob([bytes]), { name: 'book.xls' })
+    const [d] = (await engine.call('xlsx.drawings', [1])) as SheetDrawing[]
+    expect(d.model?.groups[0].series[0].values).toEqual([20, 30, 40])
   })
 
   test('places: hidden columns and tall rows, how the chart moves, a shape in a CONTINUE record', async () => {

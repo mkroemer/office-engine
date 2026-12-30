@@ -5,6 +5,7 @@
 import { decodeEntities, MAX_XML_DEPTH, tooDeep } from '../../xml'
 import type { ZipArchive } from '../../zip'
 import { dict } from '../../dict'
+import { type CustomValue, type DocProps, isoDate } from '../props'
 
 /** an element: qualified name with the usual ODF prefix (office:, style:, text:, table:, draw:, fo:…), attributes decoded */
 export interface ONode {
@@ -457,5 +458,32 @@ export class OdfPackage {
   setting(name: string): string | undefined {
     for (const it of descendants(this.settings, 'config:config-item')) if (it.attrs['config:name'] === name) return textContent(it)
     return undefined
+  }
+}
+
+/** the document's properties, from its office:meta */
+export function odfProps(metaRoot: ONode | undefined): DocProps | undefined {
+  const meta = child(metaRoot, 'office:meta')
+  if (!meta) return undefined
+  const get = (n: string) => {
+    const el = child(meta, n)
+    return el ? textContent(el).trim() : ''
+  }
+  const custom = children(meta, 'meta:user-defined').map((el): [string, CustomValue] => {
+    const v = textContent(el)
+    const type = el.attrs['meta:value-type']
+    const value = type === 'boolean' ? v === 'true' : type === 'float' && v.trim() && Number.isFinite(Number(v)) ? Number(v) : type === 'date' && isoDate(v) ? { date: isoDate(v) } : v
+    return [el.attrs['meta:name'] ?? '', value]
+  })
+  return {
+    title: get('dc:title'),
+    subject: get('dc:subject'),
+    creator: get('meta:initial-creator') || get('dc:creator'),
+    keywords: children(meta, 'meta:keyword').map((k) => textContent(k).trim()).join(', '),
+    description: get('dc:description'),
+    lastModifiedBy: get('dc:creator'),
+    created: isoDate(get('meta:creation-date')),
+    modified: isoDate(get('dc:date')),
+    custom,
   }
 }

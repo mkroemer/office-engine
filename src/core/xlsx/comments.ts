@@ -9,7 +9,7 @@ import { plainStream } from '../xmlform'
 import { relOfType, relsOfType, relsPathFor, type OpcPackage, type Rels } from '../opc'
 import { escAttr, escText } from '../raw'
 import type { PartData } from '../zipwrite'
-import { kid, kids, textOf, type XEl } from '../xml'
+import { decodeEntities, kid, kids, textOf, type XEl } from '../xml'
 import type { SheetInfo } from './types'
 import { colName, parseRef } from './workbook'
 
@@ -38,6 +38,8 @@ interface XlsxOrig {
   /** the cell it was on in the file (its note shape, in the sheet's VML, is there) */
   ref?: string
   note?: { xml: string; author: string; text: string }
+  /** of a comment copied with its sheet: the note shape of the original, where that had a look of its own */
+  shape?: string
   /** the persons the file named for it (its author, the people it mentions), by who they are (`userKey`) */
   people?: Map<string, string>
 }
@@ -236,6 +238,36 @@ export async function readXlsxComments(pkg: OpcPackage, wbPath: string, wbRels: 
 
 // ---------------------------------------------------------------- writing
 
+/**
+ * The comments of the sheet at `from` again on its copy at `to`: the threads with their replies, authors and what a
+ * note was read from, the look of a note shape with them. A comment's id is made from the copy's path and the id of
+ * the one it copies, so that every copy of a room, and one that reads the saved file, knows it by the same.
+ */
+export async function copyComments(pkg: OpcPackage, store: XlsxComments, from: string, to: string): Promise<void> {
+  const threads = store.threads().filter((t) => t.root.at && 'sheet' in t.root.at && t.root.at.sheet === from)
+  if (!threads.length) return
+  const vml = store.parts.get(from)?.vml
+  const shapes = noteShapes(vml && pkg.has(vml) ? await pkg.text(vml) : undefined)
+  for (const { root, replies } of threads) {
+    const at = root.at as { sheet: string; r: number; c: number }
+    const ref = colName(at.c) + (at.r + 1)
+    const orig = store.orig.get(root.id)
+    const [wr, wc] = orig?.ref ? parseRef(orig.ref) : [at.r, at.c]
+    const own = (orig?.ref && shapes.get(`${wr},${wc}`)) || orig?.shape
+    // (a shape that names a picture of its drawing is left behind with it)
+    const shape = own && !isDefaultShape(own, wr, wc) && !/\s(?:o|r):(?:rel)?id=/.test(own) ? moveShape(own, at.r - wr, at.c - wc, at.r, at.c) : undefined
+    // (a note nobody answered or changed stays one, known by where it is: see `noteId`)
+    const note = !replies.length && !root.done && !root.mentions?.length && orig?.note && orig.note.text === root.text && (orig.note.author || 'Unknown') === root.author.name
+    const id = note ? noteId(to, ref) : guidFrom(`xlsx comment copy\n${to}\n${root.id}`)
+    for (const c of [root, ...replies]) {
+      const made: DocComment = c === root ? { ...c, id, at: { sheet: to, r: at.r, c: at.c } } : { ...c, id: guidFrom(`xlsx comment copy\n${to}\n${c.id}`), parent: id }
+      const was = store.orig.get(c.id)
+      store.orig.set(made.id, { sheet: to, ref, people: was?.people, ...(c === root ? { ...(was?.note ? { note: { ...was.note, xml: was.note.xml.replace(/\s[\w.-]+:uid="[^"]*"/g, '') } } : {}), ...(shape ? { shape } : {}) } : {}) })
+      store.set(made.id, made)
+    }
+  }
+}
+
 const guidRe = /^\{[0-9A-F-]{36}\}$/i
 
 /** the GUID a comment is written with: its own, or one made from it (the same at every save; its replies name it) */
@@ -264,15 +296,34 @@ function legacyBody(root: DocComment, replies: DocComment[]): string {
   return t
 }
 
+/**
+ * The note shapes of a VML drawing, and the drawing without them. It is cut at the ends of its shapes first and each
+ * piece looked through once: one pattern over the whole text would begin again at every tag that is never closed.
+ */
+export function cutNotes(vml: string): { notes: string[]; rest: string } {
+  const END = '</v:shape>'
+  const notes: string[] = []
+  let rest = ''
+  let at = 0
+  for (let end = vml.indexOf(END); end >= 0; end = vml.indexOf(END, at)) {
+    const piece = vml.slice(at, (at = end + END.length))
+    const start = piece.search(/<v:shape\b/)
+    const shape = start < 0 ? '' : piece.slice(start)
+    if (/ObjectType=["']Note["']/.test(shape)) {
+      notes.push(shape)
+      rest += piece.slice(0, start)
+    } else rest += piece
+  }
+  return { notes, rest: rest + vml.slice(at) }
+}
+
 /** the note shapes of a sheet's VML as the file has them, by the cell they are on (`row,column`, from 0) */
 function noteShapes(vml: string | undefined): Map<string, string> {
   const out = new Map<string, string>()
-  if (!vml) return out
-  const re = /<v:shape\b(?:(?!<\/v:shape>)[\s\S])*?ObjectType=["']Note["'][\s\S]*?<\/v:shape>/g
-  for (let m = re.exec(vml); m; m = re.exec(vml)) {
-    const row = /<x:Row>\s*(\d+)\s*<\/x:Row>/.exec(m[0])
-    const col = /<x:Column>\s*(\d+)\s*<\/x:Column>/.exec(m[0])
-    if (row && col) out.set(`${row[1]},${col[1]}`, m[0])
+  for (const shape of vml ? cutNotes(vml).notes : []) {
+    const row = /<x:Row>\s*(\d+)\s*<\/x:Row>/.exec(shape)
+    const col = /<x:Column>\s*(\d+)\s*<\/x:Column>/.exec(shape)
+    if (row && col) out.set(`${row[1]},${col[1]}`, shape)
   }
   return out
 }
@@ -295,6 +346,56 @@ function moveShape(shape: string, dr: number, dc: number, r: number, c: number):
     })
 }
 
+/** a note set to stay visible ("Show/Hide Note"): what is drawn on the sheet for it, where the file has it */
+export interface NoteBox {
+  /** the comment it is of */
+  id: string
+  /** the cell the note was on in the file: a note that moved takes its box along */
+  r: number
+  c: number
+  /** the corners of the box: a cell, and px from its top left */
+  from: { r: number; c: number; dx: number; dy: number }
+  to: { r: number; c: number; dx: number; dy: number }
+  text: string
+  /** the note begins with the name of its author, as Excel writes one */
+  named?: boolean
+  /** the fill of the box, `#rrggbb` */
+  fill?: string
+}
+
+/** the notes of the sheet at `path` that stay visible. A thread, or a note answered or changed (it is saved as one), has no such box */
+export async function noteBoxes(pkg: OpcPackage, store: XlsxComments, path: string): Promise<NoteBox[]> {
+  const out: NoteBox[] = []
+  const vml = store.parts.get(path)?.vml
+  let shapes: Map<string, string> | undefined
+  for (const { root, replies } of store.threads()) {
+    const at = root.at
+    const orig = store.orig.get(root.id)
+    if (!at || !('sheet' in at) || at.sheet !== path || replies.length || !orig?.note || !orig.ref || orig.note.text !== root.text) continue
+    shapes ??= noteShapes(vml && pkg.has(vml) ? await pkg.text(vml) : undefined)
+    const [r, c] = parseRef(orig.ref)
+    const shape = shapes.get(`${r},${c}`) ?? orig.shape
+    const visible = shape && /<x:Visible\s*(?:\/>|>([^<]*)<)/i.exec(shape)
+    if (!shape || !visible || /^(?:f|false|0)$/i.test((visible[1] ?? '').trim())) continue
+    const a = (/<x:Anchor>([^<]*)<\/x:Anchor>/.exec(shape)?.[1] ?? '').split(',').map((x) => Number(x.trim()))
+    if (a.length !== 8 || !a.every((x) => Number.isFinite(x))) continue
+    const fill = /^<v:shape\b[^>]*?\sfillcolor\s*=\s*["'](#[0-9a-f]{3}(?:[0-9a-f]{3})?)\b/i.exec(shape)?.[1].toLowerCase()
+    out.push({
+      id: root.id, r, c,
+      from: { c: a[0], dx: a[1], r: a[2], dy: a[3] },
+      to: { c: a[4], dx: a[5], r: a[6], dy: a[7] },
+      text: root.text,
+      ...(orig.note.author && legacyNamed(orig.note.xml, orig.note.author) ? { named: true } : {}),
+      ...(fill ? { fill: fill.length === 4 ? '#' + [...fill.slice(1)].map((x) => x + x).join('') : fill } : {}),
+    })
+  }
+  return out.sort((a, b) => a.r - b.r || a.c - b.c)
+}
+
+/** whether the text of a note (its XML) begins with `name:` */
+const legacyNamed = (xml: string, name: string) =>
+  [...xml.matchAll(/<(?:[\w.-]+:)?t\b[^>]*>([^<]*)</g)].map((m) => decodeEntities(m[1])).join('').startsWith(name + ':')
+
 function vmlShape(n: number, r: number, c: number): string {
   return (
     `<v:shape id="_x0000_s${n}" type="#_x0000_t202" style="position:absolute;margin-left:59.25pt;margin-top:1.5pt;width:108pt;height:59.25pt;z-index:${n % 1024};visibility:hidden" fillcolor="#ffffe1" o:insetmode="auto">` +
@@ -311,6 +412,41 @@ const isDefaultShape = (shape: string, r: number, c: number) => {
   return !!n && shape === vmlShape(Number(n[1]), r, c)
 }
 
+/** the block of shape numbers a sheet's drawing takes when it is free: that of the number of its part */
+function blockOf(sheet: string): number {
+  return Number(/sheet(\d+)\.xml$/i.exec(sheet)?.[1]) || 1
+}
+
+/** the blocks a drawing says are its own (`<o:idmap data="1,3">`) */
+export function idmap(vml: string | undefined): number[] {
+  const data = vml && /<o:idmap\b[^>]*?\sdata\s*=\s*["']([^"']*)["']/.exec(vml)?.[1]
+  return data ? data.split(',').map(Number).filter((n) => Number.isInteger(n) && n > 0) : []
+}
+
+/** the blocks and shape numbers the drawings of the package have, but for `own` */
+export async function usedBlocks(pkg: OpcPackage, own?: string): Promise<{ blocks: Set<number>; ids: number[] }> {
+  const blocks = new Set<number>()
+  const ids: number[] = []
+  for (const path of pkg.paths()) {
+    if (path === own || !/\.vml$/i.test(path) || !pkg.has(path)) continue
+    const vml = await pkg.text(path)
+    for (const b of idmap(vml)) blocks.add(b)
+    for (const m of vml.matchAll(/_x0000_s(\d+)/g)) {
+      ids.push(Number(m[1]))
+      blocks.add(Math.floor(Number(m[1]) / 1024))
+    }
+  }
+  return { blocks, ids }
+}
+
+/** `wanted` if no drawing has it, else the first block no drawing has and no sheet's number is */
+function freeBlock(used: Set<number>, wanted: number, reserved: Set<number>): number {
+  if (!used.has(wanted)) return wanted
+  let b = 1
+  while (used.has(b) || reserved.has(b)) b++
+  return b
+}
+
 const VML_HEAD = (block: number) =>
   `<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel">` +
   `<o:shapelayout v:ext="edit"><o:idmap v:ext="edit" data="${block}"/></o:shapelayout>` +
@@ -319,7 +455,7 @@ const VML_HEAD = (block: number) =>
 /** VML of a sheet with its note shapes replaced by `shapes` (other drawings in it stay) */
 function vmlWith(old: string | undefined, shapes: string, block: number): string {
   if (!old) return `${VML_HEAD(block)}${shapes}</xml>`
-  const kept = old.replace(/<v:shape\b(?:(?!<\/v:shape>)[\s\S])*?ObjectType=["']Note["'][\s\S]*?<\/v:shape>/g, '')
+  const kept = cutNotes(old).rest
   const end = kept.lastIndexOf('</xml>')
   if (end < 0) return `${VML_HEAD(block)}${shapes}</xml>`
   // a drawing that held notes only, written here: made again as for a sheet that had none (its place among the sheets
@@ -460,9 +596,8 @@ export async function writeXlsxComments(pkg: OpcPackage, wbPath: string, store: 
     if (o) changed.add(o.sheet)
   }
   for (const [sheet, list] of bySheet) if (list.some((t) => [t.root, ...t.replies].some((c) => store.touched.has(c.id)))) changed.add(sheet)
-  let block = 0
+  const reserved = new Set(sheets.map((s) => blockOf(s.path)))
   for (const s of sheets) {
-    block++
     if (!changed.has(s.path)) {
       // (left as the file has it: the persons its comments name stay in the list)
       for (const t of bySheet.get(s.path) ?? []) for (const c of [t.root, ...t.replies]) if (store.orig.get(c.id)?.people) for (const u of [c.author, ...(c.mentions ?? [])]) personOf(c, u)
@@ -480,6 +615,10 @@ export async function writeXlsxComments(pkg: OpcPackage, wbPath: string, store: 
     // note moved since keeps its own box), and new shapes are numbered from there (two replicas, or two saves, write
     // the same drawing)
     const oldVml = parts.vml && pkg.has(parts.vml) ? await pkg.text(parts.vml) : undefined
+    const others = await usedBlocks(pkg, parts.vml)
+    // the drawing keeps the block of numbers it has while no other has it; else it takes that of its sheet's part, or the
+    // first that is free and no sheet's: what the package has and what the sheets are say which, on every copy of a room
+    const block = idmap(oldVml).find((b) => !others.blocks.has(b)) ?? freeBlock(others.blocks, blockOf(s.path), reserved)
     if (!list.length) {
       // the sheet's last comment went; a drawing that also holds other shapes (form controls) stays, without the notes
       const rest = oldVml && vmlWith(oldVml, '', block)
@@ -508,22 +647,29 @@ export async function writeXlsxComments(pkg: OpcPackage, wbPath: string, store: 
     // that moved takes it along), else the default one. A default shape the file has is one that was written here: it
     // is made again like the others, so that the drawing is what the notes are, whatever was saved before.
     const shapes: (string | null)[] = []
+    // (which of them were copied from another sheet: those take a number of this drawing)
+    const copied = new Set<number>()
     for (const [ref, { root }] of cells) {
       const [r, c] = parseRef(ref)
-      const was = store.orig.get(root.id)?.ref
+      const orig = store.orig.get(root.id)
+      const was = orig?.ref
       const [wr, wc] = was ? parseRef(was) : [-1, -1]
-      const kept = was ? had.get(`${wr},${wc}`) : undefined
-      if (kept) had.delete(`${wr},${wc}`)
+      const filed = was ? had.get(`${wr},${wc}`) : undefined
+      if (filed) had.delete(`${wr},${wc}`)
+      const kept = filed ?? orig?.shape
+      if (!filed && kept) copied.add(shapes.length)
       shapes.push(kept && !isDefaultShape(kept, wr, wc) ? moveShape(kept, r - wr, c - wc, r, c) : null)
     }
     // (the numbers of the shapes the drawing keeps: a new shape takes another)
     const rest = oldVml !== undefined ? vmlWith(oldVml, '', block) : ''
-    const used = new Set([...(rest + shapes.join('')).matchAll(/_x0000_s(\d+)/g)].map((m) => Number(m[1])))
+    const used = new Set([...others.ids, ...[...(rest + shapes.filter((_, i) => !copied.has(i)).join('')).matchAll(/_x0000_s(\d+)/g)].map((m) => Number(m[1]))])
     let shape = block * 1024
     const fresh = () => {
-      while (used.has(++shape));
+      // (a drawing with more shapes than a block holds goes on in the next one that is free)
+      while (used.has(++shape) || others.blocks.has(Math.floor(shape / 1024)));
       return shape
     }
+    for (const i of copied) shapes[i] = shapes[i] && shapes[i]!.replace(/\sid="[^"]*"/, ` id="_x0000_s${fresh()}"`)
     let vml = ''
     let at = 0
     for (const [ref, { root, replies }] of cells) {

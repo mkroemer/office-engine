@@ -9,9 +9,9 @@
  * and the parts that nothing in the package then leads to. Nothing is decided by looks: what was never noted
  * (a relationship a file came with and does not use) stays.
  */
-import { dirOf, type OpcPackage, type Rels } from '../opc'
-import { escText, getAttr, isNode, kidOf, kidsOf, local, parseRaw, removeKids, rootEl, serialize, setAttr, type RNode } from '../raw'
-import { parseXml } from '../xml'
+import { dirOf, madeId, type OpcPackage, type Rels } from '../opc'
+import { escText, getAttr, isNode, kidOf, kidsOf, local, parseRaw, removeKids, rootEl, serialize, setAttr, type RNode, takenBranch } from '../raw'
+import { parseXml, SLIDE_UNDERSTOOD } from '../xml'
 
 /**
  * By slide part, what was deleted from it: `#<shape id>`, `@<relationship id> <its target>`, and `vml <spid>` (the
@@ -36,9 +36,31 @@ export function restoreSlideNote(deleted: Deleted, note: string, there: boolean)
   deleted.get(SLIDES)?.[there ? 'add' : 'delete'](note)
 }
 
-/** the prefixes `xml` declares for the relationships' namespace */
+/**
+ * The prefixes of the relationships' namespace in `xml`: those it declares, and `r` (a part written anew may leave it
+ * to be declared when it is saved)
+ */
 export const relPrefixes = (xml: string) =>
-  new Set([...xml.matchAll(/xmlns:([\w.-]+)\s*=\s*["']http:\/\/(?:schemas\.openxmlformats\.org\/officeDocument\/2006|purl\.oclc\.org\/ooxml\/officeDocument)\/relationships["']/g)].map((m) => m[1]))
+  new Set(['r', ...[...xml.matchAll(/xmlns:([\w.-]+)\s*=\s*["']http:\/\/(?:schemas\.openxmlformats\.org\/officeDocument\/2006|purl\.oclc\.org\/ooxml\/officeDocument)\/relationships["']/g)].map((m) => m[1])])
+
+/** the relationship ids the part `xml` names: the attributes of the relationships' namespace (`r:id`, `r:embed`…), and VML's `o:relid` */
+export function namedIn(xml: string): Set<string> {
+  const prefixes = [...relPrefixes(xml)].map((p) => p.replace(/\./g, '\\.')).join('|')
+  return new Set([...xml.matchAll(new RegExp(`\\s(?:(?:${prefixes}):[\\w.-]+|o:relid)\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'g'))].map((m) => m[1] ?? m[2]))
+}
+
+/**
+ * The relationships of links put in here that `slide` does not name: of a link taken off or undone, or put in by an
+ * edit that was rolled back and is nothing now (its shape was deleted by someone else). Which of them a copy of a room
+ * has hangs on what it went through, so they are no part of the slide: not saved, and not compared.
+ */
+export async function idleLinks(pkg: OpcPackage, slide: string): Promise<Set<string>> {
+  // (few slides have one: the slide, which may be large, is read only then)
+  const made = [...(await pkg.rels(slide)).values()].filter((r) => r.external && r.type.endsWith('/hyperlink') && madeId(r.id))
+  if (!made.length) return new Set()
+  const named = namedIn(await pkg.text(slide))
+  return new Set(made.filter((r) => !named.has(r.id)).map((r) => r.id))
+}
 
 /** the relationship ids `n` and what is below it name (attributes in the relationships' namespace) */
 export function relIdsIn(n: RNode, prefixes: Set<string>, out = new Set<string>()): Set<string> {
@@ -63,7 +85,8 @@ export function takeFallbacks(n: RNode, shape: RNode): RNode[] {
     if (x === shape) return true
     let found = false
     for (const c of x.c) if (isNode(c) && local(c.q) !== 'Fallback' && holds(c)) found = true
-    if (found && local(x.q) === 'AlternateContent') {
+    // (not where the Fallback is what is shown here: the Choice is not read, and the edit was made to the Fallback's)
+    if (found && local(x.q) === 'AlternateContent' && local(takenBranch(x, SLIDE_UNDERSTOOD)?.q ?? '') !== 'Fallback') {
       out.push(...kidsOf(x, 'Fallback'))
       removeKids(x, 'Fallback')
     }
@@ -287,6 +310,24 @@ async function cutVmlShapes(pkg: OpcPackage, drawing: string, spids: Set<string>
 }
 
 /**
+ * The diagram drawings that go with the relationships `out` of a part (`rels`: all of them). A diagram's drawing is
+ * named by its data, not by the part that shows it: it goes with the data that named it, unless data that stays names
+ * it too.
+ */
+export async function drawingsOf(pkg: OpcPackage, rels: Rels, out: Set<string>): Promise<string[]> {
+  const named = async (going: boolean) => {
+    const ids = new Set<string>()
+    for (const r of rels.values()) {
+      if (r.external || !r.type.endsWith('/diagramData') || out.has(r.id) !== going || !pkg.has(r.target)) continue
+      for (const m of (await pkg.text(r.target)).matchAll(/\brelId\s*=\s*["']([^"']+)["']/g)) if (rels.get(m[1])?.type.endsWith('/diagramDrawing')) ids.add(m[1])
+    }
+    return ids
+  }
+  const kept = await named(false)
+  return [...(await named(true))].filter((id) => !kept.has(id))
+}
+
+/**
  * Removes from `slide` what points at its deleted shapes, and from its legacy drawing their pictures. Returns the
  * relationships to take away (those of deleted shapes that nothing names any more), and whether an element noted as
  * deleted is in fact not on the slide (undo may have brought every one back).
@@ -307,7 +348,7 @@ async function pruneSlide(pkg: OpcPackage, slide: string, noted: Set<string>, ho
     const now = serialize(nodes)
     if (now !== was) pkg.setPart(slide, now)
   }
-  const named = relIdsIn(root, prefixes)
+  const named = namedIn(serialize(nodes))
   const rels = await pkg.rels(slide)
   const out = new Set<string>()
   for (const id of loose) if (rels.has(id) && !named.has(id)) out.add(id)
@@ -317,18 +358,7 @@ async function pruneSlide(pkg: OpcPackage, slide: string, noted: Set<string>, ho
     const id = k.slice(1, at)
     if (rels.get(id)?.target === k.slice(at + 1) && !named.has(id)) out.add(id)
   }
-  // A diagram's drawing is named by its data, not by the slide: it goes with the data that named it, unless data
-  // that stays names it too.
-  const drawings = async (data: boolean) => {
-    const ids = new Set<string>()
-    for (const r of rels.values()) {
-      if (r.external || !r.type.endsWith('/diagramData') || out.has(r.id) !== data || !pkg.has(r.target)) continue
-      for (const m of (await pkg.text(r.target)).matchAll(/\brelId\s*=\s*["']([^"']+)["']/g)) if (rels.get(m[1])?.type.endsWith('/diagramDrawing')) ids.add(m[1])
-    }
-    return ids
-  }
-  const kept = await drawings(false)
-  for (const id of await drawings(true)) if (!kept.has(id)) out.add(id)
+  for (const id of await drawingsOf(pkg, rels, out)) out.add(id)
   const cut: Cut[] = []
   // The legacy drawing holds the pictures of all the slide's objects: the shape of a deleted one goes from it (unless
   // an object that stays names that shape too, as a duplicate does), and the drawing itself with the last object.

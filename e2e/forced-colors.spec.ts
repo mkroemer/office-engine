@@ -40,7 +40,9 @@ test('a document: pressed and disabled buttons, the focus, menus, colors to pick
   // the size box, then a button, reached by the keyboard
   await page.locator('.de-size-input').focus()
   expect(await line(v, '.de-size-input')).toBe(`solid ${hi}`)
-  await page.keyboard.press('Tab')
+  // (one stop of Tab: the arrows go on in the toolbar, the first one ends the selection of the box's text)
+  await page.keyboard.press('ArrowRight')
+  await page.keyboard.press('ArrowRight')
   expect(await line(v, '.de-tb:focus')).toBe(`dashed ${hi}`)
   await page.locator('.de-tb[title^="Bold"]').focus()
   expect(await line(v, '.de-tb[title^="Bold"]')).toBe(`double ${hi}`)
@@ -51,7 +53,7 @@ test('a document: pressed and disabled buttons, the focus, menus, colors to pick
   await page.keyboard.press('Escape')
   // the swatches and the page have their colors, the bar those of the system
   await page.locator('.de-tb-color .de-tb').first().click()
-  expect(await color(v, '.de-tb-grid button[title="#ff0000" i]', 'backgroundColor')).toBe('rgb(255, 0, 0)')
+  expect(await color(v, '.de-tb-grid button[data-color="#ff0000"]', 'backgroundColor')).toBe('rgb(255, 0, 0)')
   expect(await page.locator('.de-page-inner').getByText('underlined red').first().evaluate((el) => getComputedStyle(el).color)).not.toBe(await system(v, 'CanvasText'))
   expect(v.errors).toEqual([])
 })

@@ -8,7 +8,7 @@
 import { packXlsx, SML_NS_R as NS, smlSharedStringsXml, smlSheetName as sheetName, StyleSheetBuilder, XML_HEAD } from '../ooxml'
 import { escAttr } from '../raw'
 import { colName } from '../xlsx/workbook'
-import { excelFormat, FMT, lowerAmPm, toSerial } from './format'
+import { dateText, excelFormat, FMT, lowerAmPm, toSerial } from './format'
 import type { IworkPackage } from './iwa'
 import type { Msg } from './proto'
 import { fillColor, hexColor, IworkStyles, type CharProps } from './styles'
@@ -17,6 +17,8 @@ import { cleanText } from './text'
 import { dict } from '../dict'
 
 const TABLE_INFO = 6000
+/** what else a sheet holds, by message type: none of it is converted */
+const OBJECTS: Record<number, string> = { 2011: 'text boxes and shapes', 3004: 'text boxes and shapes', 3005: 'pictures', 3007: 'movies', 5021: 'charts' }
 /** cells read per table (the largest Numbers tables: 1,000,000 rows × 1,000 columns) */
 const MAX_CELLS = 5_000_000
 const ALIGN: Record<string, string> = dict({ left: 'left', right: 'right', center: 'center', both: 'justify' })
@@ -203,8 +205,17 @@ export class NumbersConverter {
           value = String(cell!.value)
           numFmt = excelFormat(cell!.format, 'number', this.lower, cell!.value)
         } else if (kind === 'date') {
-          value = String(toSerial(cell!.value!))
           numFmt = excelFormat(cell!.format, 'date', this.lower)
+          const serial = toSerial(cell!.value!)
+          if (serial !== undefined) value = String(serial)
+          else {
+            // before 1900 Excel has no date: the text the date shows, placed like one
+            shown = dateText(cell!.value!, numFmt!)
+            value = String(this.sst(shown))
+            type = 's'
+            numFmt = undefined
+            align ??= 'right'
+          }
         } else if (kind === 'bool' && ftype !== FMT.CHECKBOX) {
           value = cell!.value ? '1' : '0'
           type = 'b'
@@ -251,6 +262,15 @@ export class NumbersConverter {
     )
   }
 
+  /** a sheet of which no table is shown keeps its name and its place, and says what of it is not */
+  private bare(drawables: number[]): string {
+    const unread = drawables.some((d) => this.pkg.type(d) === TABLE_INFO)
+    const kinds = [...new Set(drawables.map((d) => OBJECTS[this.pkg.type(d) ?? 0] ?? 'other objects'))]
+    const why = unread ? 'the table of this sheet could not be read.' : `this sheet has no table, only ${kinds.join(', ')}.`
+    const said = kinds.length ? `<row r="1"><c r="A1" t="s"><v>${this.sst(`Not shown: ${why}`)}</v></c></row>` : ''
+    return `${XML_HEAD}<worksheet ${NS}><sheetData>${said}</sheetData></worksheet>`
+  }
+
   async convert(): Promise<Blob> {
     const { pkg } = this
     const doc = pkg.get(1)
@@ -262,18 +282,21 @@ export class NumbersConverter {
       if (!sheet) continue
       const name = sheet.str(1) || `Sheet ${sheets.length + 1}`
       const tables = sheet.refs(2).filter((d) => pkg.type(d) === TABLE_INFO)
+      const had = sheets.length
       for (const info of tables) {
         const t = readTable(pkg, pkg.get(info)?.ref(2) ?? -1, MAX_CELLS, false)
         if (!t) continue
         const tableName = t.model.str(8)
         sheets.push({ name: sheetName(tables.length > 1 && tableName ? `${name} - ${tableName}` : name, used), xml: this.sheet(t), hidden: !!sheet.bool(25) })
       }
+      if (sheets.length === had) sheets.push({ name: sheetName(name, used), xml: this.bare(sheet.refs(2)), hidden: !!sheet.bool(25) })
     }
     if (!sheets.length) sheets.push({ name: sheetName('Sheet 1', used), xml: `${XML_HEAD}<worksheet ${NS}><sheetData/></worksheet>`, hidden: false })
     // a workbook shows at least one sheet
     if (sheets.every((s) => s.hidden)) sheets[0].hidden = false
 
     return packXlsx({
+      converted: true,
       sheets: sheets.map((s) => ({ name: s.name, data: s.xml, state: s.hidden ? 'hidden' : undefined })),
       stylesXml: this.styles.xml(undefined, NS),
       sharedStringsXml: smlSharedStringsXml(this.strings.keys(), this.strings.size, NS),

@@ -124,6 +124,8 @@ export interface TextOpts {
   underline?: boolean
   color?: string
   mono?: boolean
+  /** a CSS font family list, for text whose file names a font */
+  font?: string
 }
 
 /** thrown where a picture would be larger than its builder was allowed (`Svg`'s `max`) */
@@ -134,7 +136,21 @@ export class PictureTooLarge extends Error {
   }
 }
 
+/** a run of a line with a look of its own (what it leaves out is the line's) */
+export interface Span {
+  text: string
+  color?: string
+  size?: number
+  bold?: boolean
+  font?: string
+}
+
+const span = (r: Span) =>
+  `<tspan${r.color ? ` fill="${esc(r.color)}"` : ''}${r.size ? ` font-size="${n(r.size)}"` : ''}${r.bold !== undefined ? ` font-weight="${r.bold ? 'bold' : 'normal'}"` : ''}${r.font ? ` font-family="${esc(r.font)}"` : ''}>${esc(r.text)}</tspan>`
+
 export class Svg {
+  /** the font of text that names none of its own (a CSS family list); unset: the diagrams' */
+  font?: string
   private out: string[] = []
   private size = 0
 
@@ -182,13 +198,13 @@ export class Svg {
     return this
   }
 
-  /** Lines of text, the block centered vertically on `y`. */
-  text(x: number, y: number, lines: string[] | string, o: TextOpts = {}): this {
+  /** Lines of text, the block centered vertically on `y`; a line may be runs with looks of their own. */
+  text(x: number, y: number, lines: (string | Span[])[] | string, o: TextOpts = {}): this {
     const ls = typeof lines === 'string' ? [lines] : lines
     const size = o.size ?? 14
     const lh = lineHeight(size)
     const top = y - (ls.length * lh) / 2
-    let attrs = ` font-family="${esc(o.mono ? MONO : FONT)}" font-size="${size}" fill="${o.color ?? THEME.ink}"`
+    let attrs = ` font-family="${esc(o.mono ? MONO : (o.font ?? this.font ?? FONT))}" font-size="${size}" fill="${o.color ?? THEME.ink}"`
     if (o.anchor && o.anchor !== 'start') attrs += ` text-anchor="${o.anchor}"`
     if (o.bold) attrs += ' font-weight="bold"'
     if (o.italic) attrs += ' font-style="italic"'
@@ -196,7 +212,8 @@ export class Svg {
     ls.forEach((l, k) => {
       if (!l) return
       // baseline: the middle of the line box plus about a third of the font size
-      this.add(`<text x="${n(x)}" y="${n(top + k * lh + lh / 2 + size * 0.35)}"${attrs}>${esc(l)}</text>`)
+      const body = typeof l === 'string' ? esc(l) : l.map(span).join('')
+      this.add(`<text x="${n(x)}" y="${n(top + k * lh + lh / 2 + size * 0.35)}"${attrs}>${body}</text>`)
     })
     return this
   }

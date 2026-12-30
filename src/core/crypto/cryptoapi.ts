@@ -7,12 +7,10 @@
  */
 import { PASSWORD_MESSAGE, PasswordError } from '../filetype'
 import { md5 } from './md5'
-import { concat, le32, same, utf16 } from './office'
+import { concat, DEFAULT_PASSWORD, le32, same, utf16 } from './office'
 import { Rc4 } from './rc4'
 import { newHash } from './sha'
 
-/** the password Excel encrypts with when the user set none (a protected workbook): tried before one is asked for */
-const DEFAULT_PASSWORD = 'VelvetSweatshop'
 const ALG_RC4 = 0x6801
 const ALG_SHA1 = 0x8004
 

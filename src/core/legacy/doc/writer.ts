@@ -4,10 +4,13 @@
  */
 import { escAttr, escText } from '../../raw'
 import type { Part } from '../../ooxml'
-import { FIELD_NAMES, FLT, formValue, hyperlink, dttm, type FieldInfo, type Frame } from './fields'
+import { FIELD_NAMES, FLT, formField, hyperlink, dttm, type FieldInfo, type Frame } from './fields'
+import { AutoNumbers, CELL_FLOW, ffDataXml, formShown, tblHeadXml, type FormField, type TablePos } from '../word'
+import { overStyles } from '../../docx/toggle'
 import type { DocModel } from './model'
+import { Embeddings } from './embed'
 import { Pictures } from './pictures'
-import { applyChp, applyPap, applyTap, emptyTap, expandHuge, type Chp, type Pap, type Tap } from './props'
+import { applyChp, applyPap, applyTap, eachSprm, emptyTap, expandHuge, type Chp, type Pap, type Tap } from './props'
 import type { Seg } from './text'
 import { brcXml, clean, fontName, pPrXml, rPrXml } from './wml'
 
@@ -33,6 +36,8 @@ interface Story {
   /** separator / end CP → the field's begin */
   role: Map<number, number>
   stack: Frame[]
+  /** the numbers Word counts itself (AUTONUM, SEQ) */
+  numbers: AutoNumbers
 }
 
 interface Fmt {
@@ -127,6 +132,18 @@ class Runs {
   }
 }
 
+const H_ANCHOR = ['text', 'margin', 'page', 'text'] as const
+const V_ANCHOR = ['margin', 'page', 'text', 'text'] as const
+const X_SPEC: Record<number, string> = { 0: 'left', [-4]: 'center', [-8]: 'right', [-12]: 'inside', [-16]: 'outside' }
+const Y_SPEC: Record<number, string> = { 0: 'inline', [-4]: 'top', [-8]: 'center', [-12]: 'bottom', [-16]: 'inside', [-20]: 'outside' }
+
+/** where a table with text around it stands; a place is stored one more than it is, the small values name a side */
+function tablePos(t: Tap): TablePos | undefined {
+  if (!(t.pc & 0xf0) && !t.xAbs && !t.yAbs) return undefined
+  const [left, top, right, bottom] = t.fromText
+  return { hAnchor: H_ANCHOR[(t.pc >> 6) & 3], vAnchor: V_ANCHOR[(t.pc >> 4) & 3], x: X_SPEC[t.xAbs] ?? t.xAbs - 1, y: Y_SPEC[t.yAbs] ?? t.yAbs - 1, left, top, right, bottom, noOverlap: t.noOverlap }
+}
+
 /** Writes stories as WordprocessingML (their pictures and links are relationships of `part`). */
 export class Writer {
   part: Part
@@ -140,12 +157,16 @@ export class Writer {
   private noteRefs = new Map<number, { kind: 'footnote' | 'endnote'; id: number; auto: boolean }>()
   private commentRefs = new Map<number, number>()
   private depth = 0
+  /** the text and its text boxes count on together; a header, a note or a comment counts for itself */
+  private numbers = new AutoNumbers()
+  readonly embeddings: Embeddings
   private contentWidth = 9360
 
   constructor(
     readonly m: DocModel,
     part: Part,
   ) {
+    this.embeddings = new Embeddings(m.cfb)
     this.part = part
     this.pics = new Pictures(this)
     m.footnotes.forEach((n, k) => this.noteRefs.set(n.ref, { kind: 'footnote', id: k + 1, auto: n.auto }))
@@ -197,7 +218,8 @@ export class Writer {
     if (seg.prm.length) applyChp(chp, seg.prm, para, ctx)
     const cs = st.style(chp.istd)
     const charStyle = cs && cs.stk === 2 && cs.sti !== 65 ? cs : undefined
-    const base = charStyle ? { ...para, ...st.charDelta(chp.istd) } : para
+    // (what the DOCX makes of the two styles: a toggle property both set is off, so the run says it is on)
+    const base = charStyle ? overStyles(para, st.charDelta(chp.istd), {}) : para
     const rPr = rPrXml(chp, base, this.m.fonts, charStyle ? `<w:rStyle w:val="${charStyle.id}"/>` : '')
     const rev = chp.rmDel ? `d|${chp.ibstDel || chp.ibst}|${chp.dttmDel || chp.dttm}` : chp.rmIns ? `i|${chp.ibst}|${chp.dttm}` : ''
     if (this.fmtCache.size > 50_000) this.fmtCache.clear()
@@ -211,7 +233,12 @@ export class Writer {
     const at = mark ? end - 1 : Math.max(p0, end - 1)
     const { istd, g, prm } = m.text.papAt(at)
     const gg = expandHuge(g, m.data)
-    const style = m.styles.paraIstd(istd)
+    // (a fast save keeps the new style of a paragraph in its piece's modifier, not in the PAPX)
+    let restyled = -1
+    eachSprm(prm, (op, b, q) => {
+      if (op === 0x4600) restyled = b.u16(q)
+    })
+    const style = m.styles.paraIstd(restyled >= 0 ? restyled : istd)
     let pap: Pap = { ...m.styles.pap(style) }
     pap.tabs = [...pap.tabs]
     applyPap(pap, gg)
@@ -290,7 +317,8 @@ export class Writer {
     if (this.depth > MAX_DEPTH || cp1 <= cp0) return ''
     this.depth++
     try {
-      const st: Story = { kind, cp0, cp1, ...this.fieldsOf(cp0, cp1), stack: [] }
+      const numbers = kind === 'main' || kind === 'txbx' ? this.numbers : new AutoNumbers()
+      const st: Story = { kind, cp0, cp1, ...this.fieldsOf(cp0, cp1), stack: [], numbers }
       const paras = this.paras(cp0, cp1, kind)
       const saved = this.pending
       this.pending = ''
@@ -422,10 +450,13 @@ export class Writer {
     const widths = grid.slice(1).map((x, k) => Math.max(1, x - grid[k]))
     const total = grid[grid.length - 1] - grid[0]
     let tblPr = ''
+    tblPr = tblHeadXml(tablePos(t0), t0.bidi)
     if (t0.widthFts === 3 && t0.width > 0) tblPr += `<w:tblW w:w="${t0.width}" w:type="dxa"/>`
     else if (t0.widthFts === 2 && t0.width > 0) tblPr += `<w:tblW w:w="${t0.width}" w:type="pct"/>`
     else tblPr += `<w:tblW w:w="${total}" w:type="dxa"/>`
-    if (t0.jc) tblPr += `<w:jc w:val="${t0.jc === 1 ? 'center' : 'right'}"/>`
+    // (a right-to-left table counts from the right: there "right" as a side of the page is its start)
+    const jc = t0.bidi ? (t0.jcLogical ?? (t0.jc === 1 ? 1 : 0)) : t0.jc
+    if (jc) tblPr += `<w:jc w:val="${jc === 1 ? 'center' : 'right'}"/>`
     else if (grid[0]) tblPr += `<w:tblInd w:w="${grid[0]}" w:type="dxa"/>`
     const sides = ['top', 'left', 'bottom', 'right', 'insideH', 'insideV']
     const tb = sides.map((s, k) => (t0.brc[k] !== undefined ? brcXml(s, t0.brc[k]!) : '')).join('')
@@ -460,7 +491,8 @@ export class Writer {
           if (tc.shd) tcPr += `<w:shd w:val="clear" w:color="auto" w:fill="${tc.shd}"/>`
           if (tc.pad.some((v) => v !== undefined))
             tcPr += `<w:tcMar>${['top', 'left', 'bottom', 'right'].map((s, k) => (tc.pad[k] !== undefined ? `<w:${s} w:w="${tc.pad[k]}" w:type="dxa"/>` : '')).join('')}</w:tcMar>`
-          if (tc.vertical) tcPr += '<w:textDirection w:val="tbRl"/>'
+          const flow = CELL_FLOW[tc.flow]
+          if (flow) tcPr += `<w:textDirection w:val="${flow}"/>`
           if (tc.va) tcPr += `<w:vAlign w:val="${tc.va === 1 ? 'center' : 'bottom'}"/>`
         }
         x += `<w:tc><w:tcPr>${tcPr}</w:tcPr>${c.xml}</w:tc>`
@@ -532,6 +564,7 @@ export class Writer {
       }
     }
     while (mi < marks.length) runs.raw(this.marks.get(marks[mi++])!)
+    if (p.pap.outLvl < 9) st.numbers.heading(p.pap.outLvl)
 
     // properties: the differences from the style (and the list level)
     // a table in a frame (a floating table) shows in the flow: its cells' paragraphs are not frames
@@ -552,7 +585,13 @@ export class Writer {
     const styleId = p.style ? styles.style(p.style)?.id : undefined
     let markRPr = ''
     if (markFmt) {
-      const inner = markFmt.rPr.slice(7, -8)
+      // a tracked paragraph break: inserted or deleted as the mark says (they come first in the mark's properties)
+      const c = markFmt.chp
+      const rev = (kind: string, ibst: number, date: number) => this.revTag(`${kind}|${ibst}|${date}`).replace(/>$/, '/>')
+      const inner =
+        (c.rmIns ? rev('i', c.ibst, c.dttm) : '') +
+        (c.rmDel ? rev('d', c.ibstDel || c.ibst, c.dttmDel || c.dttm) : '') +
+        markFmt.rPr.slice(7, -8)
       if (inner) markRPr = `<w:rPr>${inner}</w:rPr>`
     }
     const pPr = pPrXml(pap, base, { style: styleId, numPr, markRPr, sectPr })
@@ -615,20 +654,15 @@ export class Writer {
         st.stack.push({ begin: cp, mode: 'link', phase: 'instr', link: open })
         return
       }
-      const fr: Frame = { begin: cp, mode: 'complex', phase: 'instr', instr: info.instr }
+      const fr: Frame = { begin: cp, mode: 'complex', phase: 'instr', instr: info.instr, empty: info.sep >= 0 && info.end === info.sep + 1 }
+      if (/^\s*FORM(CHECKBOX|DROPDOWN)\b/i.test(info.instr)) fr.form = this.formAt(cp, info.sep >= 0 ? info.sep : info.end, p.style)
       st.stack.push(fr)
-      runs.el('<w:fldChar w:fldCharType="begin"/>', f)
+      runs.el(fr.form ? `<w:fldChar w:fldCharType="begin">${ffDataXml(fr.form)}</w:fldChar>` : '<w:fldChar w:fldCharType="begin"/>', f)
       if (!info.nested) {
         // the instruction as read (with its field name in English)
         runs.text(info.instr, f, true)
         fr.skip = true
       }
-      return
-    }
-    // a form field's data
-    if (c === 0x01 && chp.data && chp.pic >= 0) {
-      const top = st.stack[st.stack.length - 1]
-      if (top && top.phase === 'instr') top.form = chp.pic
       return
     }
     if (c === 0x14 || c === 0x15) {
@@ -637,14 +671,17 @@ export class Writer {
       const k = st.stack.findIndex((x) => x.begin === begin)
       if (k < 0) return
       // fields left open inside this one end with it
-      while (st.stack.length > k + 1) this.closeField(st.stack.pop()!, f, runs)
+      while (st.stack.length > k + 1) this.closeField(st.stack.pop()!, f, runs, st, p)
       const top = st.stack[k]
       if (c === 0x14) {
+        // an object is named on the separator (sprmCFOle2, sprmCPicLocation); on the picture that follows, the same
+        // sprm is where its picture stands in the Data stream
+        if (chp.ole2 && chp.pic >= 0) top.object = chp.pic
         if (top.phase === 'result') return
         top.phase = 'result'
         if (top.mode === 'complex') runs.el('<w:fldChar w:fldCharType="separate"/>', f)
         else if (top.mode === 'link') runs.raw(top.link!)
-      } else this.closeField(st.stack.pop()!, f, runs)
+      } else this.closeField(st.stack.pop()!, f, runs, st, p)
       return
     }
     if (this.hidden(st)) return
@@ -685,7 +722,13 @@ export class Writer {
         return
       case 0x01:
         if (chp.spec && !chp.data && chp.pic >= 0) {
-          const xml = this.pics.inlinePicture(chp, f.rPr)
+          let xml = this.pics.inlinePicture(chp, f.rPr, cp, st.kind)
+          // an embedded object's picture: the object goes with it (the field's instruction names its program)
+          const field = st.stack[st.stack.length - 1]
+          if (xml && field?.object !== undefined) {
+            const object = this.embeddings.wrap(field.object, field.instr ?? '', xml, this.part)
+            if (object) xml = `<w:r>${f.rPr}${object}</w:r>`
+          }
           if (xml) runs.run(xml, f)
         }
         return
@@ -713,7 +756,8 @@ export class Writer {
         }
         return
       case 0x28:
-        if (chp.spec && chp.sym >= 0) {
+        // (Insert > Symbol: Word sets sprmCSymbol alone, without sprmCFSpec)
+        if (chp.sym >= 0) {
           const font = escAttr(fontName(this.m.fonts, chp.symFtc))
           runs.el(`<w:sym w:font="${font}" w:char="${chp.sym.toString(16).toUpperCase().padStart(4, '0')}"/>`, f)
         } else runs.text('(', f)
@@ -721,14 +765,31 @@ export class Writer {
     }
   }
 
-  private closeField(fr: Frame, f: Fmt, runs: Runs) {
+  /** the check box or drop-down of the field that begins at `cp`: its data is the 0x01 character of the instruction */
+  private formAt(cp: number, end: number, style: number): FormField | undefined {
+    const text = this.m.text.text
+    // (an instruction is a few words: fields inside one another do not scan it all again and again)
+    for (let c = cp + 1; c < Math.min(end, cp + 512); c++) {
+      if (text.charCodeAt(c) !== 0x01) continue
+      const seg = this.m.text.segs(c, c + 1)[0]
+      const chp = seg && this.fmt(style, seg).chp
+      if (chp?.data && chp.pic >= 0) return formField(this.m.data, chp.pic)
+    }
+    return undefined
+  }
+
+  private closeField(fr: Frame, f: Fmt, runs: Runs, st: Story, p: Para) {
     if (fr.mode === 'complex') {
-      if (fr.phase === 'instr') {
-        // a check box or drop-down has no result: its value is shown
-        const v = fr.form !== undefined && /^\s*FORM(CHECKBOX|DROPDOWN)/i.test(fr.instr ?? '') ? formValue(this.m.data, fr.form) : undefined
-        runs.el('<w:fldChar w:fldCharType="separate"/>', f)
-        if (v) runs.text(v, f)
+      // what a field without a result shows: a form's value, a number Word counts itself
+      let v = fr.form ? formShown(fr.form) : undefined
+      if (!fr.form && !f.rev.startsWith('d') && !st.stack.some((x) => x.phase === 'instr')) {
+        // (one with a result keeps it, and the count goes on from there)
+        const info = st.fields.get(fr.begin)
+        const stored = info && info.sep >= 0 && !fr.empty ? this.m.text.text.slice(info.sep + 1, Math.min(info.end, info.sep + 40)) : undefined
+        v = st.numbers.field(fr.instr ?? '', p.pap.outLvl < 9 ? p.pap.outLvl : undefined, stored)
       }
+      if (fr.phase === 'instr') runs.el('<w:fldChar w:fldCharType="separate"/>', f)
+      if ((fr.phase === 'instr' || fr.empty) && v) runs.text(v, f)
       runs.el('<w:fldChar w:fldCharType="end"/>', f)
     } else if (fr.mode === 'link' && fr.phase === 'result') runs.raw('</w:hyperlink>')
   }

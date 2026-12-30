@@ -2,16 +2,18 @@
  * The RTF interpreter: a stack of group states (destination, character and paragraph properties, `\uc`), control
  * words applied to it, and text flowing into stories (body, headers / footers, notes, text boxes) as WordprocessingML.
  */
+import type { DocProps } from '../props'
 import { Part } from '../../ooxml'
 import { escAttr } from '../../raw'
 import { charsetCp, CP_SYMBOL, isLeadByte, knownCp, namedAlphabet, trailsAscii } from './codepage'
 import { symbolToUnicode } from '../../symbol'
 import { BIN, CLOSE, END, HEX, Lexer, OPEN, SYMBOL, TEXT, WORD } from './lexer'
 import { Numbering, type Level, type ListDef, type Override } from './lists'
-import { Story, type DocSetup, type Field, type Item, type NoteProps, type Sect, type Shape, type State } from './model'
+import { Story, type DocSetup, type Field, type Item, type Sect, type Shape, type State } from './model'
 import { Media, type Image, type Pict } from './pictures'
 import { pPrDiff, rPrDiff, type Border, type Chp, type Font, type Pap, type Pn, type Side, type Tables } from './props'
 import { RtfStyles, type StyleDef } from './styles'
+import { noteProps, SECTION_FLOW, type CommentOut } from '../word'
 import { newCell, newRow, TableLevel, tableXml, type CellDef, type RowDef } from './tables'
 import { D_COLOR, D_FONT, D_PICT, D_SHEET, D_STORY, D_STYLE, D_TEXT, D_UPR, RunBuf, runXml, TextAcc } from './text'
 import { WORDS } from './words'
@@ -26,7 +28,7 @@ export function psFamily(name: string): string {
 }
 
 /** an RTF date-time (DTTM: minutes, hours, day, month, year since 1900 in bit fields) as ISO 8601 */
-function dttm(v: number | undefined): string | undefined {
+export function dttm(v: number | undefined): string | undefined {
   if (!v) return undefined
   const min = v & 0x3f
   const hour = (v >>> 6) & 0x1f
@@ -49,16 +51,6 @@ function propKey(o: object): string {
   return k
 }
 
-/** `w:footnotePr` / `w:endnotePr`, '' when all is Word's default; `refs`: the separator notes, in the settings */
-export function noteProps(tag: 'footnotePr' | 'endnotePr', p: NoteProps, fmt: string, refs = ''): string {
-  const x =
-    (p.fmt && p.fmt !== fmt ? `<w:numFmt w:val="${p.fmt}"/>` : '') +
-    (p.start !== undefined && p.start > 1 ? `<w:numStart w:val="${p.start}"/>` : '') +
-    (p.restart && p.restart !== 'continuous' ? `<w:numRestart w:val="${p.restart}"/>` : '') +
-    refs
-  return x ? `<w:${tag}>${x}</w:${tag}>` : ''
-}
-
 export class RtfReader {
   readonly lx: Lexer
   readonly stack: State[] = []
@@ -71,6 +63,13 @@ export class RtfReader {
   readonly docPart = new Part('word/document.xml')
   readonly notePart = new Part('word/footnotes.xml')
   readonly endPart = new Part('word/endnotes.xml')
+  readonly atnPart = new Part('word/comments.xml')
+  /** the comments, in the order of their references */
+  readonly comments: CommentOut[] = []
+  /** `\atnid`, `\atnauthor`: of the comment that follows */
+  atnBy: { initials?: string; author?: string } = {}
+  /** `\atnref` → the comment's place in the list */
+  readonly atnRefs = new Map<string, number>()
   readonly body: Story
   readonly footnotes: string[] = []
   readonly endnotes: string[] = []
@@ -136,6 +135,8 @@ export class RtfReader {
   fields: Field[] = []
   /** when the file says it was last changed (else printed, else made) */
   date?: { day?: string; time: string }
+  /** what `\info` and `\userprops` say of the document */
+  readonly props: DocProps = {}
   /** bookmarks: name → w:id, and those started but not ended */
   readonly marks = new Map<string, number>()
   readonly openMarks = new Set<number>()
@@ -145,6 +146,9 @@ export class RtfReader {
   lastRun?: { item: Item; text: string; rPr: string; sup: boolean }
   pict?: Pict
   shapes: Shape[] = []
+  /** text watermarks written, and the parts that have their shape type */
+  watermarks = 0
+  readonly typedParts = new Set<object>()
   sn?: string
   sv?: string
   /** the last \shppict gave a picture: its \nonshppict is skipped */
@@ -248,7 +252,7 @@ export class RtfReader {
     }
     const s: State = {
       dest: p.dest, ch: p.ch, chOwn: false, pp: p.pp, ppOwn: false, uc: p.uc, dbch: p.dbch, story: p.story,
-      link: p.link, acc: p.acc, ret: p.ret, pictTo: p.pictTo, shppict: p.shppict, nest: p.nest,
+      link: p.link, acc: p.acc, ret: p.ret, pictTo: p.pictTo, picProps: p.picProps, shppict: p.shppict, nest: p.nest,
     }
     this.stack.push(s)
     this.st = s
@@ -748,6 +752,8 @@ export class RtfReader {
     }
     const xml = `<w:p>${pPr}${this.content(story, items)}</w:p>`
     story.paras++
+    const level = full.outline ?? base.pp.outline
+    if (level !== undefined && level < 9) story.numbers.heading(level)
     // a paragraph without \intbl between the cells of a row and its \row is in the cell that is open
     const row = story.tbl[0]
     if (row?.cells.length && !sectPr) {
@@ -892,6 +898,8 @@ export class RtfReader {
     }
     if (s.vAlign) x += `<w:vAlign w:val="${s.vAlign}"/>`
     if (s.titlePg) x += '<w:titlePg/>'
+    const flow = SECTION_FLOW[s.textFlow ?? 0]
+    if (flow) x += `<w:textDirection w:val="${flow}"/>`
     return x + '</w:sectPr>'
   }
 

@@ -185,8 +185,9 @@ function toStream(d: PartData): ReadableStream<Uint8Array> {
   })
 }
 
-function dosNow(): { time: number; date: number } {
-  const d = new Date()
+function dosTime(d: Date): { time: number; date: number } {
+  // (the format holds 1980 to 2107)
+  if (d.getFullYear() < 1980 || d.getFullYear() > 2107) return { time: 0, date: 33 }
   return {
     time: (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1),
     date: ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate(),
@@ -197,12 +198,22 @@ function dosNow(): { time: number; date: number } {
 const partName = (name: string) => name.replace(/\\/g, '/').replace(/^\/+/, '')
 
 /**
+ * entries dated by what they are rather than by when they were written: the new ones and those copied under `names`
+ * (normalized) `at`, the other copied ones as `like` has them
+ */
+export interface Dated {
+  at: Date
+  names: Set<string>
+  like: ZipArchive
+}
+
+/**
  * Re-packs an archive: unchanged entries are copied as stored (no recompression,
  * zero-copy when the source is a Blob); changed/added entries are deflated.
  * `changes`: path → new data, or null to delete. `folders`: the entries of folders are kept too (Office Open XML
  * packages have none, OpenDocument ones do).
  */
-export async function rebuildZip(zip: ZipArchive | null, changes: Map<string, PartData | null>, type = 'application/zip', opts: { folders?: boolean; undated?: boolean } = {}): Promise<Blob> {
+export async function rebuildZip(zip: ZipArchive | null, changes: Map<string, PartData | null>, type = 'application/zip', opts: { folders?: boolean; undated?: boolean; dated?: Dated } = {}): Promise<Blob> {
   const enc = new TextEncoder()
   const parts: BlobPart[] = []
   const central: Uint8Array[] = []
@@ -281,7 +292,7 @@ export async function rebuildZip(zip: ZipArchive | null, changes: Map<string, Pa
 
   const writeNew = async (name: string, data: PartData) => {
     const d = await deflate(toStream(data), name)
-    const { time, date } = dosNow()
+    const { time, date } = dosTime(opts.dated?.at ?? new Date())
     writeEntry(name, 8, d.crc, d.csize, d.size, time, date, d.chunks as BlobPart[])
   }
 
@@ -304,7 +315,8 @@ export async function rebuildZip(zip: ZipArchive | null, changes: Map<string, Pa
     let raw = await zip!.rawData(e)
     // Bun drops lazily-read file slices when composing Blobs: materialize there (browsers stay zero-copy)
     if (IS_BUN && raw instanceof Blob) raw = new Uint8Array(await raw.arrayBuffer())
-    writeEntry(partName(e.name), e.method, e.crc, e.compSize, e.size, e.time, e.date, [raw as BlobPart])
+    const { time, date } = opts.dated?.names.has(key) ? dosTime(opts.dated.at) : (opts.dated?.like.get(e.name) ?? e)
+    writeEntry(partName(e.name), e.method, e.crc, e.compSize, e.size, time, date, [raw as BlobPart])
   }
   foldersTo(Infinity)
   for (const { name, data } of pending.values()) if (data !== null) await writeNew(name, data)

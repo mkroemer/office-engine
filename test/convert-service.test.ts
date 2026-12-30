@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os'
 import { gzipSync } from 'node:zlib'
 import { BusyError, convert, ConvertError, Converter, createHandler, findFonts, pageRanges, TimeoutError, withGenerics } from '../packages/convert/src/index'
 import { encryptAgile, encryptStandard } from './encrypt'
-import { bareDocx, para } from './docx-builder'
+import { bareDocx, para, table, wordPart } from './docx-builder'
+import { EMU_CM, geom, shape, solid, txbx } from './shapes-fixtures'
 import { testFont } from './font-builder'
 import { book, rows } from './xlsx-builder'
 import { printBook, row } from './xlsx-print-builder'
@@ -59,6 +60,45 @@ describe('convert', () => {
     const doc = new Uint8Array(await (await bareDocx(para('Xin chào'), { rPrDefault: '<w:lang w:val="vi-VN"/>' })).arrayBuffer())
     expect(text((await convert(doc, { name: 'a.docx', to: 'html' })).data)).toStartWith('<!doctype html>\n<html lang="vi-VN">')
     expect(text((await convert(S('sample.md'), { name: 'notes.md', to: 'html' })).data)).toStartWith('<!doctype html>\n<html><head>')
+  })
+
+  test('a web page has the color of a document\'s pages, with text that can be read on it (#763)', async () => {
+    const at = async (color: string) => {
+      const files = { 'word/document.xml': wordPart('document', `<w:background w:color="${color}"/><w:body>${para('Invitation')}</w:body>`) }
+      const doc = new Uint8Array(await (await bareDocx('', { settings: '<w:displayBackgroundShape/>', files })).arrayBuffer())
+      return text((await convert(doc, { name: 'a.docx', to: 'html' })).data)
+    }
+    expect(await at('1F3864')).toContain('html{background:#1f3864}body{color:#ffffff}a{color:inherit}code,pre{color:#222}')
+    expect(await at('FFF2CC')).toContain('html{background:#fff2cc}[style')
+    expect(await at('auto')).not.toContain('html{')
+  })
+
+  test('over the color of the pages, what is filled keeps its fill (#763)', async () => {
+    const shd = (hex: string) => `<w:shd w:val="clear" w:fill="${hex}"/>`
+    const run = (t: string, rPr: string) => `<w:r><w:rPr>${rPr}</w:rPr><w:t>${t}</w:t></w:r>`
+    const item = (t: string, fill = '') => `<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>${fill && shd(fill)}</w:pPr><w:r><w:t>${t}</w:t></w:r></w:p>`
+    const body =
+      `<w:p><w:pPr>${shd('FFFFFF')}</w:pPr>${run('light', '<w:color w:val="1F3864"/>')}</w:p><w:p>${run('a', '')}${run('b', shd('000080'))}${run('c', '<w:highlight w:val="yellow"/>')}</w:p>` +
+      table([['x', '']], { tcPr: (_, c) => (c ? '' : shd('DDEEFF')) }) + item('one') + item('two', 'EEEEEE') +
+      `<w:p>${shape(EMU_CM, EMU_CM, geom('rect') + solid('FFFFFF'), txbx('box'))}</w:p>`
+    const at = async (color: string) => {
+      const files = {
+        'word/document.xml': wordPart('document', `<w:background w:color="${color}"/><w:body>${body}</w:body>`),
+        'word/numbering.xml': wordPart('numbering', '<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>'),
+      }
+      const rels = '<Relationship Id="rIdN" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>'
+      const types = '<Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>'
+      const doc = new Uint8Array(await (await bareDocx('', { settings: '<w:displayBackgroundShape/>', files, rels, types })).arrayBuffer())
+      return text((await convert(doc, { name: 'a.docx', to: 'html' })).data).split('<body>')[1]
+    }
+    const html = await at('1F3864')
+    expect(html).toContain('<p style="background:#ffffff;color:#000000"><span style="color:#1f3864">light</span></p>')
+    expect(html).toContain('<p>a<span style="background:#000080;color:#ffffff">b</span><span style="background:#ffff00;color:#000000"><span style="background:#ffff00">c</span></span></p>')
+    expect(html).toContain('<td style="background:#ddeeff;color:#000000">x</td>')
+    expect(html).toContain('<ol>\n<li>one</li>\n<li><div style="background:#eeeeee;color:#000000">two</div></li></ol>')
+    expect(html).toContain('<div class="box" style="background:#ffffff;color:#000000">\n<p>box</p>\n</div>')
+    // white pages: as before
+    expect((await at('auto')).replace('<span style="background:#ffff00">', '')).not.toContain('background')
   })
 
   test('a workbook as CSV: formulas the file has no value for are computed', async () => {
@@ -286,6 +326,30 @@ describe('office-convert', () => {
     expect(p.stderr.toString()).toContain('is one of the inputs')
     expect(Buffer.compare(readFileSync(`${dir}/src.doc`), S('sample.doc'))).toBe(0)
   })
+
+  test('an extension that cannot be written is refused, with the formats that can; a directory that is not there is made (#406)', () => {
+    writeFileSync(`${dir}/n.txt`, 'hello')
+    for (const args of [['n.txt', '-o', 'result.doc'], ['n.txt', 'result.odt'], ['n.txt', 'result.xyz'], ['n.txt', '-o', 'result.rtf']]) {
+      const r = run(...args)
+      expect(r.code).toBe(2)
+      expect(r.err).toContain('cannot be written. The formats that can: docx, xlsx, pptx, pdf, txt, md, html, csv, tsv')
+      expect(existsSync(`${dir}/${args.at(-1)}`)).toBe(false)
+    }
+    expect(existsSync(`${dir}/n.docx`)).toBe(false)
+    // (--to says the format: the name may be any)
+    expect(run('n.txt', '-t', 'docx', '-o', 'result.bin').code).toBe(0)
+    expect(run('n.txt', '-o', 'made/deeper/').code).toBe(0)
+    expect(existsSync(`${dir}/made/deeper/n.docx`)).toBe(true)
+    expect(run('n.txt', '-o', 'other/place/out.md').code).toBe(0)
+    expect(existsSync(`${dir}/other/place/out.md`)).toBe(true)
+    const file = run('n.txt', '-o', 'n.txt/')
+    expect(file.code).toBe(2)
+    expect(file.err).toContain('n.txt/ is not a directory')
+    const under = run('n.txt', '-o', 'n.txt/r.docx')
+    expect(under.code).toBe(1)
+    expect(under.err).toContain('n.txt is not a folder')
+    expect(existsSync(`${dir}/n.docx`)).toBe(false)
+  }, 60_000)
 
   // (the big file takes the engine 4 to 6 seconds, a test has 5 by default: the time is this test's own)
   test('to stdout, whole', () => {

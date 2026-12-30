@@ -131,6 +131,34 @@ function arrow(v: string | undefined, dflt: Head): Head {
   return ARROWS[k] ?? ARROWS[k.replace(/^o/, '')] ?? dflt
 }
 
+/**
+ * The numbered shades of X11's `rgb.txt`, which is Graphviz's default color scheme: a name and the four colors of
+ * name1 … name4. (The greys, gray0 … gray100, are a formula.)
+ */
+const X11 = `
+antiquewhite ffefdbeedfcccdc0b08b8378 aquamarine 7fffd476eec666cdaa458b74 azure f0ffffe0eeeec1cdcd838b8b bisque ffe4c4eed5b7cdb79e8b7d6b
+blue 0000ff0000ee0000cd00008b brown ff4040ee3b3bcd33338b2323 burlywood ffd39beec591cdaa7d8b7355 cadetblue 98f5ff8ee5ee7ac5cd53868b
+chartreuse 7fff0076ee0066cd00458b00 chocolate ff7f24ee7621cd661d8b4513 coral ff7256ee6a50cd5b458b3e2f cornsilk fff8dceee8cdcdc8b18b8878
+cyan 00ffff00eeee00cdcd008b8b darkgoldenrod ffb90feead0ecd950c8b6508 darkolivegreen caff70bcee68a2cd5a6e8b3d darkorange ff7f00ee7600cd66008b4500
+darkorchid bf3effb23aee9a32cd68228b darkseagreen c1ffc1b4eeb49bcd9b698b69 darkslategray 97ffff8deeee79cdcd528b8b deeppink ff1493ee1289cd10768b0a50
+deepskyblue 00bfff00b2ee009acd00688b dodgerblue 1e90ff1c86ee1874cd104e8b firebrick ff3030ee2c2ccd26268b1a1a gold ffd700eec900cdad008b7500
+goldenrod ffc125eeb422cd9b1d8b6914 green 00ff0000ee0000cd00008b00 honeydew f0fff0e0eee0c1cdc1838b83 hotpink ff6eb4ee6aa7cd60908b3a62
+indianred ff6a6aee6363cd55558b3a3a ivory fffff0eeeee0cdcdc18b8b83 khaki fff68feee685cdc6738b864e lavenderblush fff0f5eee0e5cdc1c58b8386
+lemonchiffon fffacdeee9bfcdc9a58b8970 lightblue bfefffb2dfee9ac0cd68838b lightcyan e0ffffd1eeeeb4cdcd7a8b8b lightgoldenrod ffec8beedc82cdbe708b814c
+lightpink ffaeb9eea2adcd8c958b5f65 lightsalmon ffa07aee9572cd81628b5742 lightskyblue b0e2ffa4d3ee8db6cd607b8b lightsteelblue cae1ffbcd2eea2b5cd6e7b8b
+lightyellow ffffe0eeeed1cdcdb48b8b7a magenta ff00ffee00eecd00cd8b008b maroon ff34b3ee30a7cd29908b1c62 mediumorchid e066ffd15feeb452cd7a378b
+mediumpurple ab82ff9f79ee8968cd5d478b mistyrose ffe4e1eed5d2cdb7b58b7d7b navajowhite ffdeadeecfa1cdb38b8b795e olivedrab c0ff3eb3ee3a9acd32698b22
+orange ffa500ee9a00cd85008b5a00 orangered ff4500ee4000cd37008b2500 orchid ff83faee7ae9cd69c98b4789 palegreen 9aff9a90ee907ccd7c548b54
+paleturquoise bbffffaeeeee96cdcd668b8b palevioletred ff82abee799fcd68898b475d peachpuff ffdab9eecbadcdaf958b7765 pink ffb5c5eea9b8cd919e8b636c
+plum ffbbffeeaeeecd96cd8b668b purple 9b30ff912cee7d26cd551a8b red ff0000ee0000cd00008b0000 rosybrown ffc1c1eeb4b4cd9b9b8b6969
+royalblue 4876ff436eee3a5fcd27408b salmon ff8c69ee8262cd70548b4c39 seagreen 54ff9f4eee9443cd802e8b57 seashell fff5eeeee5decdc5bf8b8682
+sienna ff8247ee7942cd68398b4726 skyblue 87ceff7ec0ee6ca6cd4a708b slateblue 836fff7a67ee6959cd473c8b slategray c6e2ffb9d3ee9fb6cd6c7b8b
+snow fffafaeee9e9cdc9c98b8989 springgreen 00ff7f00ee7600cd66008b45 steelblue 63b8ff5cacee4f94cd36648b tan ffa54fee9a49cd853f8b5a2b
+thistle ffe1ffeed2eecdb5cd8b7b8b tomato ff6347ee5c42cd4f398b3626 turquoise 00f5ff00e5ee00c5cd00868b violetred ff3e96ee3a8ccd32788b2252
+wheat ffe7baeed8aecdba968b7e66 yellow ffff00eeee00cdcd008b8b00
+`
+const SHADES: Record<string, string> = dict(Object.fromEntries([...X11.matchAll(/([a-z]+) ([0-9a-f]{24})/g)].map((m) => [m[1], m[2]])))
+
 /** a Graphviz color: names, #rgb(a), "H S V" or "H,S,V"; the first of a color list */
 function dotColor(v: string | undefined): string | undefined {
   if (!v) return undefined
@@ -145,7 +173,7 @@ function dotColor(v: string | undefined): string | undefined {
     return '#' + [f(5), f(3), f(1)].map((x) => x.toString(16).padStart(2, '0')).join('')
   }
   const name = first.replace(/^\/\w+\//, '').toLowerCase()
-  // X11 grey levels (gray0 … gray100); numbered variants (red3) as their base color
+  // X11 grey levels (gray0 … gray100) and numbered shades (red3); another numbered name as its base color
   const g = /^gr[ae]y(\d{1,3})$/.exec(name)
   if (g) {
     const x = Math.round((Math.min(100, Number(g[1])) * 255) / 100)
@@ -153,6 +181,9 @@ function dotColor(v: string | undefined): string | undefined {
       .padStart(2, '0')
     return `#${x}${x}${x}`
   }
+  const shade = /^([a-z]+)([1-4])$/.exec(name)
+  const all = shade && SHADES[shade[1]]
+  if (all) return '#' + all.slice((Number(shade[2]) - 1) * 6, Number(shade[2]) * 6)
   return color(/^[a-z]+\d+$/.test(name) ? name.replace(/\d+$/, '') : name)
 }
 
@@ -183,25 +214,51 @@ function decodeEntities(v: string, record = false): string {
   })
 }
 
-/** text of a plain label: \n \l \r line breaks, \N the node name */
-function plainLabel(v: string, id: string, graph = ''): string {
-  return decodeEntities(v)
-    .replace(/\\[nlr]/g, '\n')
-    .replace(/\\N/g, () => id)
-    .replace(/\\G/g, () => graph)
-    .replace(/\\(.)/g, '$1')
-    .replace(/\n$/, '')
+/** marks, at the end of a line of a label, the side `\l` or `\r` puts it to (the characters are none a picture holds) */
+const LEFT = '\u0001'
+const RIGHT = '\u0002'
+const MARKS = /[\u0001\u0002]/g
+
+type Align = 'l' | 'c' | 'r'
+
+/** the lines of a label and the side of each; no `align` when all are centered. A break at the end adds no line. */
+function justified(v: string): { text: string; align?: Align[] } {
+  const lines = v.replace(/\n$/, '').split('\n')
+  const align = lines.map((l): Align => (l.endsWith(LEFT) ? 'l' : l.endsWith(RIGHT) ? 'r' : 'c'))
+  return { text: lines.join('\n').replace(MARKS, ''), ...(align.some((a) => a !== 'c') ? { align } : {}) }
 }
+
+/** what `\n`, `\l` and `\r` put into a label: a line break, with its side */
+const lineEnd = (c: string) => (c === 'l' ? LEFT : c === 'r' ? RIGHT : '') + '\n'
+
+/** text of a label: \n \l \r line breaks, \N the node name, \G the graph's; the breaks still marked with their side */
+function escaped(v: string, id: string, graph: string): string {
+  return decodeEntities(v)
+    .replace(MARKS, '')
+    .replace(/\\([\s\S])/g, (_, c: string) => (c === 'n' || c === 'l' || c === 'r' ? lineEnd(c) : c === 'N' ? id : c === 'G' ? graph : c))
+}
+
+/** text of a plain label where its lines are centered whatever ends them (edges, graphs, clusters) */
+const plainLabel = (v: string, id: string, graph = ''): string => justified(escaped(v, id, graph)).text
 
 /** a record label's field tree: a string is a cell, an array a `{ }` group (which runs the other way) */
 type RecField = string | RecField[]
+
+/** without the spaces and tabs at its ends (a pattern for the end takes the square of a long run inside) */
+function trimBlanks(s: string): string {
+  let a = 0
+  let z = s.length
+  while (s[a] === ' ' || s[a] === '\t') a++
+  while (z > a && (s[z - 1] === ' ' || s[z - 1] === '\t')) z--
+  return s.slice(a, z)
+}
 
 /**
  * "<f0> a|{b|<p> c}|": every `|` makes a field even when it is empty, `<port>` is dropped, `{ }` nests, and
  * `\{ \} \| \< \>` and `\ ` escape. Entities are decoded first, as Graphviz does.
  */
 function parseRecord(v: string, id: string): RecField[] {
-  const s = decodeEntities(v, true)
+  const s = decodeEntities(v, true).replace(MARKS, '')
   const SP = '\ue000' // an escaped space survives trimming
   let i = 0
   const level = (): RecField[] => {
@@ -209,7 +266,8 @@ function parseRecord(v: string, id: string): RecField[] {
     let text = ''
     let group: RecField[] | null = null
     const end = () => {
-      out.push(group ?? text.replace(/^[ \t]+|[ \t]+$/g, '').split(SP).join(' '))
+      // (a break at the end of a field adds no line)
+      out.push(group ?? trimBlanks(text).replace(/\n$/, '').split(SP).join(' '))
       text = ''
       group = null
     }
@@ -217,7 +275,7 @@ function parseRecord(v: string, id: string): RecField[] {
       const c = s[i++]
       if (c === '\\' && i < s.length) {
         const e = s[i++]
-        text += e === 'n' || e === 'l' || e === 'r' ? '\n' : e === 'N' ? id : e === ' ' ? SP : e
+        text += e === 'n' || e === 'l' || e === 'r' ? lineEnd(e) : e === 'N' ? id : e === ' ' ? SP : e
       } else if (c === '{') group = level()
       else if (c === '}') break
       else if (c === '|') end()
@@ -234,12 +292,18 @@ function parseRecord(v: string, id: string): RecField[] {
 
 const recLines = (f: RecField): string[] => (typeof f === 'string' ? f.split('\n') : f.flatMap(recLines))
 
+/** rows of cells without their marks, with the side of each cell where one has one */
+function rowsOf(rows: string[][]): Pick<Section, 'rows' | 'align'> {
+  const align = rows.map((r) => r.map((c): Align | undefined => (c.endsWith(LEFT) ? 'l' : c.endsWith(RIGHT) ? 'r' : undefined)))
+  return { rows: rows.map((r) => r.map((c) => c.replace(MARKS, ''))), ...(align.some((r) => r.some(Boolean)) ? { align } : {}) }
+}
+
 /** fields side by side (a row of cells, taller cells spilling over several rows) or stacked (one section each) */
 function recordSections(fields: RecField[], across: boolean): Section[] {
-  if (!across) return fields.flatMap((f) => (typeof f === 'string' ? [{ rows: f.split('\n').map((t) => [t]), center: true }] : recordSections(f, true)))
+  if (!across) return fields.flatMap((f) => (typeof f === 'string' ? [{ ...rowsOf(f.split('\n').map((t) => [t])), center: true }] : recordSections(f, true)))
   const cols = fields.map(recLines)
   const height = Math.max(...cols.map((c) => c.length))
-  return [{ rows: Array.from({ length: height }, (_, r) => cols.map((c) => c[r] ?? '')), grid: true }]
+  return [{ ...rowsOf(Array.from({ length: height }, (_, r) => cols.map((c) => c[r] ?? ''))), grid: true }]
 }
 
 export function parseDot(src: string): Graph[] {
@@ -304,6 +368,19 @@ export function parseDot(src: string): Graph[] {
       scope.members.add(id)
       return id
     }
+    /** is the token after the comma one more node? (a comma also ends a statement: `a, rank=same`, `a, node […]`) */
+    const another = () => {
+      const t = peek(1)
+      return isP(',') && !!t && t.t !== 'p' && !isP('=', 2) && !(t.t === 'id' && /^(subgraph|graph|node|edge)$/i.test(t.v))
+    }
+    const nodeList = (scope: Scope): string[] => {
+      const ids = [nodeRef(scope)]
+      while (another()) {
+        p++
+        ids.push(nodeRef(scope))
+      }
+      return ids
+    }
     const stmts = (scope: Scope) => {
       while (p < toks.length && !isP('}')) {
         if (eat(';') || eat(',')) continue
@@ -324,11 +401,11 @@ export function parseDot(src: string): Graph[] {
           setGraph(scope, { [k]: v ? (v.t === 'html' ? '<' + v.v + '>' : v.v) : '' })
           continue
         }
-        // a chain of node ids / subgraphs joined by edge operators
+        // a chain of node lists (`a, b`) / subgraphs joined by edge operators
         const ends: string[][] = []
         for (;;) {
           if (kw('subgraph') || isP('{')) ends.push([...subgraph(scope)])
-          else if (peek() && peek().t !== 'p') ends.push([nodeRef(scope)])
+          else if (peek() && peek().t !== 'p') ends.push(nodeList(scope))
           else throw ends.length ? err(peek(-1), `a node or subgraph expected after “${peek(-1)?.v}”`) : err(peek(), `unexpected “${peek()?.v ?? 'end of text'}”`)
           if (isP('->') || isP('--')) {
             if (isP('->') !== directed) throw err(peek(), `“${peek().v}” in ${directed ? 'a digraph (use “->”)' : 'an undirected graph (use “--”)'}`)
@@ -435,7 +512,9 @@ function applyNode(n: GNode, a: Record<string, string>, dir: Dir) {
     if (shapeName !== 'record' && shapeName !== 'mrecord' && lab.startsWith('<') && lab.endsWith('>')) n.label = htmlLabel(lab.slice(1, -1))
     else if (shapeName === 'record' || shapeName === 'mrecord') {
       const fields = parseRecord(lab, n.id)
-      n.label = fields.flatMap(recLines).filter(Boolean).join('\n')
+      const whole = justified(fields.flatMap(recLines).filter(Boolean).join('\n'))
+      n.label = whole.text
+      n.align = whole.align
       // TB / BT: the top-level fields sit side by side; LR / RL: they are stacked
       let top = fields
       let across = !(dir === 'LR' || dir === 'RL')
@@ -445,9 +524,16 @@ function applyNode(n: GNode, a: Record<string, string>, dir: Dir) {
         across = !across
       }
       if (top.length > 1) n.sections = recordSections(top, across)
-    } else n.label = plainLabel(lab, n.id)
+      // (more than one field: each cell has its own side)
+      if (top.length > 1) delete n.align
+    } else {
+      const text = justified(escaped(lab, n.id, ''))
+      n.label = text.text
+      n.align = text.align
+    }
   }
   if (n.shape === 'point') n.label = ''
+  if (a.xlabel) n.xlabel = a.xlabel.startsWith('<') && a.xlabel.endsWith('>') ? htmlLabel(a.xlabel.slice(1, -1)) : plainLabel(a.xlabel, n.id)
   const st: NodeStyle = {}
   const style = (a.style ?? '').toLowerCase()
   if (style.includes('filled') || a.fillcolor) st.fill = dotColor(a.fillcolor ?? a.color) ?? '#d3d3d3'
@@ -472,14 +558,18 @@ function applyEdge(e: GEdge, a: Record<string, string>, directed: boolean): GEdg
   const tail = arrow(a.arrowtail, 'arrow')
   e.head = dir === 'forward' || dir === 'both' ? head : 'none'
   e.tail = dir === 'back' || dir === 'both' ? tail : 'none'
-  const lab = a.label ?? a.xlabel
-  if (lab) e.label = lab.startsWith('<') && lab.endsWith('>') ? htmlLabel(lab.slice(1, -1)) : plainLabel(lab, '')
+  // (both are drawn: the label, and the one Graphviz puts outside)
+  const lab = [a.label, a.xlabel].map((v) => (v ? (v.startsWith('<') && v.endsWith('>') ? htmlLabel(v.slice(1, -1)) : plainLabel(v, '')) : '')).filter(Boolean)
+  if (lab.length) e.label = lab.join('\n')
   if (a.headlabel) e.headLabel = plainLabel(a.headlabel, '')
   if (a.taillabel) e.tailLabel = plainLabel(a.taillabel, '')
   e.line = style.includes('invis') ? 'hidden' : style.includes('dashed') ? 'dashed' : style.includes('dotted') ? 'dotted' : style.includes('bold') ? 'thick' : 'solid'
   e.color = dotColor(a.color) ?? '#000000'
   if (a.penwidth) e.sw = Math.min(8, Number(a.penwidth) || 1)
-  if (a.minlen) e.minlen = Math.max(1, Math.min(6, Math.round(Number(a.minlen)) || 1))
+  // (minlen=0: the two may share a rank)
+  if (a.minlen) e.minlen = Math.max(0, Math.min(6, Number.isFinite(Number(a.minlen)) ? Math.round(Number(a.minlen)) : 1))
+  if (/^(false|no|0)$/i.test(a.constraint ?? '')) e.constraint = false
+  if (a.weight !== undefined && Number(a.weight) === 0) e.weight = 0
   return e
 }
 

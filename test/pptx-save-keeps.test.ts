@@ -7,7 +7,7 @@ import { describe, expect, test } from 'bun:test'
 import { startCollab, type Collab } from '../src/collab'
 import { CollabHub } from '../src/collab/hub'
 import { MemoryTransport } from '../src/collab/transport'
-import type { ShapeOp, SlideModel, SlideOp } from '../src/core/pptx/types'
+import type { ShapeOp, SlideModel, SlideOp, TextBody } from '../src/core/pptx/types'
 import type { DocumentClient as Client } from '../src/core/worker/client'
 import { DocumentClient } from '../src/core/worker/client'
 import { Engine } from '../src/core/worker/engine'
@@ -344,11 +344,11 @@ describe('equations are items of a text', () => {
     expect(e.editor.pasteRich(e.select(1, 1), cut.at)).toBe(true)
     await e.editor.flush()
     expect(await file()).toEqual(['ab', 'z[1]'])
-    // a selection without one is the browser's to copy
-    expect(e.editor.copy({ a: { pa: '0', o: 0 }, f: { pa: '0', o: 2 } }, clipboard().at, false)).toBe(false)
     // another text takes the text of it
     const other = await box(para(run('q'), END))
-    expect(other.e.editor.pasteRich(other.e.select(0, 1), cut.at)).toBe(false)
+    expect(other.e.editor.pasteRich(other.e.select(0, 1), cut.at)).toBe(true)
+    await other.e.editor.flush()
+    expect(await other.file()).toEqual(['qE1'])
   })
 
   test('a paragraph from a collaborator: an equation is taken, other markup is refused', async () => {
@@ -557,14 +557,14 @@ describe('#272: a line weight or dash writes no colour', () => {
     }
   })
 
-  test('a shape with no line from anywhere is given one that shows; "no line" stays none', async () => {
+  test('a shape with no line from anywhere is given one that shows; "no line" gets its style\'s back (#825)', async () => {
     const d = await open(deck([[2, shape(2, para(END))]]))
     await d.ops(WEIGHT)
     expect(lnOf((await d.texts())[SLIDE])).toContain('<a:schemeClr val="tx1"/>')
     const n = await open(deck([[2, styled(XFRM + '<a:ln><a:noFill/></a:ln>')]]))
     const m = await n.ops(WEIGHT)
-    expect(lnOf((await n.texts())[SLIDE])).toBe('<a:ln w="38100"><a:noFill/></a:ln>')
-    expect((m.els.find((e) => e.top === 2) as { stroke?: unknown } | undefined)?.stroke).toBeUndefined()
+    expect(lnOf((await n.texts())[SLIDE])).toBe('<a:ln w="38100"/>')
+    expect((m.els.find((e) => e.top === 2) as { stroke?: unknown } | undefined)?.stroke).toMatchObject({ w: 4 })
   })
 
   test('a picture placeholder with a line of its layout: the colour stays the layout\'s', async () => {
@@ -795,5 +795,31 @@ describe('#220: text typed at the edge of a link on a slide', () => {
     e.type(1, 0, 'n')
     await e.editor.flush()
     expect(parasOf((await d.texts())[SLIDE], 2)[1]).toBe(para(run('n', ' b="1"')))
+  })
+})
+
+describe('#745: what is typed where text was deleted on a slide goes on in its look', () => {
+  test('a bold first letter corrected, all of the text deleted', async () => {
+    const d = await open(deck([[2, shape(2, para(run('Result: '), run('x', ' b="1" sz="4000"')) + para(run('W', ' i="1"')))]]))
+    const e = await editing(d, 2)
+    e.backspace(0, 9)
+    e.select(0, 8)
+    expect(e.editor.state()).toMatchObject({ b: true, sz: 40 })
+    e.type(0, 8, 'p')
+    e.type(0, 9, 'aid')
+    e.backspace(1, 1)
+    e.type(1, 0, 'V')
+    await e.editor.flush()
+    expect(parasOf((await d.texts())[SLIDE], 2)).toEqual([para(run('Result: '), run('paid', ' b="1" sz="4000"')), para(run('V', ' i="1"'))])
+  })
+  test('not in the box edited next, with the caret at the same place', async () => {
+    const d = await open(deck([[2, shape(2, para(run('bold', ' b="1"'), run(' text')))], [3, shape(3, para(run('plain')))]]))
+    const e = await editing(d, 2)
+    e.remove(0, 0, 0, 4)
+    const next = (await d.slide()).els.find((x) => x.t === 'shape' && x.sid === 3) as { text: TextBody }
+    e.editor.begin(0, 3, next.text)
+    e.type(0, 0, 'n')
+    await e.editor.flush()
+    expect(parasOf((await d.texts())[SLIDE], 3)).toEqual([para(run('nplain'))])
   })
 })

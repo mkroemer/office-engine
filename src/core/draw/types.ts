@@ -43,6 +43,18 @@ export interface StrokeStyle {
 /** the fonts a PDF has without a file: text no declared file serves is set in these (characters of Windows-1252 only) */
 export type StdFont = 'Helvetica' | 'Helvetica-Bold' | 'Helvetica-Oblique' | 'Helvetica-BoldOblique'
 
+/**
+ * A font of the platform, with no file: text no declared file serves, on pages a browser paints (measured by its
+ * canvas). Plain data: the CSS font-family list, the weight and the style.
+ */
+export interface PlatformFont {
+  css: string
+  weight: 400 | 700
+  italic: boolean
+}
+
+export const isPlatformFont = (f: object | string): f is PlatformFont => typeof f === 'object' && 'css' in f
+
 /** a picture's bytes: JPEG and PNG are drawn; another format is skipped by the backend that cannot draw it */
 export interface ImageData {
   bytes: Uint8Array
@@ -52,7 +64,30 @@ export interface ImageData {
   key?: string
 }
 
-export type DrawItem =
+/**
+ * A node of a page's structure (a paragraph, a list item, a table cell, a picture), for a tagged PDF. The items that
+ * are its content name it (`DrawItem.tag`); what names none is decoration (an artifact).
+ */
+export interface TagNode {
+  /** the PDF's standard structure type: P, H1…H6, L, LI, Lbl, LBody, Table, TR, TH, TD, Figure, Link, Span, Note, Document */
+  role: string
+  /** the node it is in (none: the document) */
+  in?: TagNode
+  /** the nodes in it that are no part of its own text, in reading order (a list's items, a row's cells) */
+  kids?: TagNode[]
+  /** in the middle of its parent's own text (a link, a picture): it takes its place where its content is drawn */
+  inline?: boolean
+  /** a picture's description */
+  alt?: string
+  /** the language of its text, where that is not the document's */
+  lang?: string
+  /** the columns and rows a cell spans */
+  span?: [number, number]
+}
+
+export type DrawItem = Item & { tag?: TagNode }
+
+type Item =
   /** `blend`: the fill gives its hue and saturation to what is under it, which keeps its lightness */
   | { t: 'path'; d: Seg[]; fill?: Paint; rule?: 'nonzero' | 'evenodd'; stroke?: StrokeStyle; blend?: 'color' }
   | {
@@ -62,8 +97,11 @@ export type DrawItem =
       y: number
       /** px */
       size: number
-      /** a font file, or a PDF's own font for text no file serves (then `glyphs` are Windows-1252 codes) */
-      font: Font | StdFont
+      /**
+       * a font file, a PDF's own font for text no file serves (then `glyphs` are Windows-1252 codes), or a font of
+       * the platform (then there is one glyph to a cluster, and `glyphs` is not read)
+       */
+      font: Font | StdFont | PlatformFont
       glyphs: number[]
       /** how far the pen moves after each glyph, px */
       advances: number[]
@@ -77,8 +115,18 @@ export type DrawItem =
       text: string
       clusters: number[]
       fill: Rgba
+      /** text read from right to left: what shapes it itself (a browser) is told so */
+      rtl?: boolean
+      /** the spaces are wider than the font's: a justified line */
+      stretched?: boolean
+      /** a gradient the glyphs are filled with, in place of `fill` (which a painter without gradients takes) */
+      paint?: Exclude<Paint, { t: 'color' }>
+      /** a line along the glyphs' outlines, over their fill */
+      outline?: { color: Rgba; width: number }
       /** a regular file stands in for bold or italic text: the backend thickens or slants it */
       synthetic?: { bold?: boolean; italic?: boolean }
+      /** the same text drawn again under itself (a shadow): copy and search have it once */
+      echo?: boolean
     }
   /** the picture stretched over x, y, w, h */
   | { t: 'image'; image: ImageData; x: number; y: number; w: number; h: number; opacity?: number }

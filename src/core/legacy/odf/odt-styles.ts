@@ -3,9 +3,10 @@
  * styles, the automatic styles of paragraphs and spans direct formatting resolved on top of them.
  */
 import { XML_HEAD } from '../../ooxml'
+import { TOGGLES } from '../../docx/toggle'
 import { escAttr } from '../../raw'
 import { child, children, type OdfPackage, type ONode } from './common'
-import { decodeName, displayName, fontSize, mergePP, paraProps, pPrXml, type PP, rPrXml, type RP, type Tab, textProps, wordStyleName } from './odt-props'
+import { decodeName, displayName, fontSize, jcOf, mergePP, paraProps, pPrXml, type PP, rPrXml, type RP, type Tab, textProps, wordStyleName } from './odt-props'
 
 /** how a paragraph style resolves: the Word style and the direct formatting of its automatic styles */
 export interface ParaInfo {
@@ -36,6 +37,8 @@ export interface RunCtx {
   rp: RP
   rStyle?: string
   rStyleNode?: ONode
+  /** what the paragraph's named style turns on and Word turns off again in a character style that says it too */
+  on?: RP
   sz: number
   /** fo:text-transform in effect, with everything inherited */
   transform?: string
@@ -180,13 +183,17 @@ export class OdtStyles {
       pp = mergePP(pp, paraProps(child(s, 'style:paragraph-properties')))
     }
     const attr = (a: string) => chain.find((s) => s.attrs[a] !== undefined)?.attrs[a]
-    const full = mergePP(paraProps(child(this.st.defaults.get('paragraph'), 'style:paragraph-properties')), ...[...chain].reverse().map((s) => paraProps(child(s, 'style:paragraph-properties'))))
+    const full = this.resolved(chain)
     const namedChain = k < 0 ? [] : chain.slice(k)
+    // (the alignment is said again where the direction is not the named style's: the style's w:jc is the other side there)
+    if (pp.jc !== undefined || !full.bidi !== !this.resolved(namedChain).bidi) pp.jc = jcOf(full.jc, full.bidi)
     const outline = Number(attr('style:default-outline-level'))
+    // (a heading style made up here is bold)
+    const on = named || styleId === 'Normal' ? this.toggles([...namedChain].reverse()) : { b: true, bCs: true }
     info = {
       styleId,
       pp,
-      rc: { rp, sz, transform: this.props('paragraph', name, 'style:text-properties')['fo:text-transform'] },
+      rc: { rp, on, sz, transform: this.props('paragraph', name, 'style:text-properties')['fo:text-transform'] },
       sz,
       master: autos.find((s) => s.attrs['style:master-page-name'] !== undefined)?.attrs['style:master-page-name'] ?? named?.attrs['style:master-page-name'],
       listStyle: attr('style:list-style-name'),
@@ -199,6 +206,11 @@ export class OdtStyles {
     this.usedIds.add(styleId)
     this.paraCache.set(key, info)
     return info
+  }
+
+  /** the paragraph properties a style chain (style first) ends up with, the defaults included */
+  private resolved(chain: ONode[]): PP {
+    return mergePP(paraProps(child(this.st.defaults.get('paragraph'), 'style:paragraph-properties')), ...[...chain].reverse().map((s) => paraProps(child(s, 'style:paragraph-properties'))))
   }
 
   /** whether a style chain (style first) sets an indent before (or without) a style giving a list style */
@@ -250,6 +262,7 @@ export class OdtStyles {
     const autos = k < 0 ? chain : chain.slice(0, k)
     const named = k < 0 ? undefined : chain[k]
     let { rp, rStyle, rStyleNode, sz } = rc
+    const { on } = rc
     if (named) {
       const full = this.charProps(named.attrs['style:name'], sz)
       // an outer span's character style becomes direct formatting (a run has one style)
@@ -265,13 +278,33 @@ export class OdtStyles {
       rp = { ...rp, ...t }
       if (t.sz) sz = t.sz
     }
-    out = { rp, rStyle, rStyleNode, sz, transform: chain.map((s) => child(s, 'style:text-properties')?.attrs['fo:text-transform']).find(Boolean) ?? rc.transform }
+    out = { rp, rStyle, rStyleNode, on, sz, transform: chain.map((s) => child(s, 'style:text-properties')?.attrs['fo:text-transform']).find(Boolean) ?? rc.transform }
     cache.set(key, out)
     return out
   }
 
   rPr(rc: RunCtx): string {
-    return (rc.x ??= rPrXml(rc.rp, rc.rStyle))
+    return (rc.x ??= rPrXml(this.direct(rc), rc.rStyle))
+  }
+
+  /** the toggle properties named styles (the one the others are based on first) turn on, over the document defaults */
+  toggles(styles: (ONode | undefined)[]): RP {
+    const read = (s: ONode | undefined) => textProps(child(s, 'style:text-properties'), 12, this.font)
+    const rp: RP = Object.assign({}, ...styles.map(read))
+    const def = read(this.st.defaults.get('paragraph'))
+    return Object.fromEntries(TOGGLES.filter((k) => rp[k] && !def[k]).map((k) => [k, true]))
+  }
+
+  /**
+   * The direct formatting of a run. An OpenDocument character style sets bold, Word's turns it off where the paragraph's
+   * style is bold too: the run then says itself that it is bold.
+   */
+  direct(rc: RunCtx): RP {
+    const { rp, on, rStyleNode } = rc
+    const both = rStyleNode && on ? (Object.keys(on) as (typeof TOGGLES)[number][]).filter((k) => rp[k] === undefined) : []
+    if (!both.length) return rp
+    const own = this.charProps(rStyleNode!.attrs['style:name'])
+    return { ...rp, ...Object.fromEntries(both.filter((k) => own[k]).map((k) => [k, true])) }
   }
 
   /** a list style by name */
@@ -289,6 +322,7 @@ export class OdtStyles {
     if (!defRp.font) defRp.font = 'Times New Roman'
     const defPp = paraProps(child(def, 'style:paragraph-properties'))
     delete defPp.tabs
+    defPp.jc = jcOf(defPp.jc, defPp.bidi)
     const pPrDef = pPrXml(mergePP({ after: 0, line: { v: 1, rule: 'auto' } }, defPp))
     let x = `<w:docDefaults><w:rPrDefault>${rPrXml(defRp) || '<w:rPr/>'}</w:rPrDefault><w:pPrDefault>${pPrDef || '<w:pPr/>'}</w:pPrDefault></w:docDefaults>`
     let normal = false
@@ -308,6 +342,8 @@ export class OdtStyles {
         const nextId = next && this.styleIds.get(next)
         const pp = paraProps(child(s, 'style:paragraph-properties'))
         const lvl = Number(s.attrs['style:default-outline-level'])
+        const full = this.resolved(chain)
+        if (pp.jc !== undefined || !full.bidi !== !this.resolved(basedOn && !isNormal ? chain.slice(1) : []).bidi) pp.jc = jcOf(full.jc, full.bidi)
         const base = this.tabsRelative ? (mergePP(...[...chain].reverse().map((c) => paraProps(child(c, 'style:paragraph-properties')))).left ?? 0) : 0
         const pPr = pPrXml(pp, { outline: lvl >= 1 && lvl <= 9 ? lvl - 1 : undefined, tabBase: base, inheritedTabs: this.styleTabs(chain.slice(1)), sz: this.chainSize(chain) })
         const quick = used || isNormal || lvl > 0 || id === 'Title' || id === 'Subtitle'

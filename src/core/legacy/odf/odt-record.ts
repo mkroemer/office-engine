@@ -8,6 +8,9 @@
  */
 import type { ONode } from './common'
 
+/** how the bookmarks begin that are made for links to headings, tables, frames and sections: the file has none of them */
+export const TARGET_BOOKMARK = '_odf_target_'
+
 export const OEO_NS = 'xmlns:oeo="urn:p10node:office-engine:odf-source"'
 
 /**
@@ -72,6 +75,8 @@ export class OdtRecord {
   readonly comments: { start: number; end?: number }[] = []
   /** the letters shown in another case than the file has them, one run for those that follow each other in a word */
   readonly cased: Cased[] = []
+  /** the bookmarks links are given that name a heading, a table… which the file does not have */
+  readonly dead = new Set<string>()
   /** the words, as shown, whose style decides on their letters' case (`changeCase`) */
   readonly turned = new Set<string>()
 

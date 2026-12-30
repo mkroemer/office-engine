@@ -2,6 +2,8 @@
  * Pictures of a Word binary document: inline pictures (a PICF header and OfficeArt records in the Data stream) and
  * floating shapes (FSPA anchors in the text, OfficeArt drawings and the BLIP store in the table stream).
  */
+import { P, Props, readFopt, type Prop } from '../art/props'
+import type { ArtShape } from '../art/word'
 import { Bytes } from './bin'
 
 export interface Blip {
@@ -105,21 +107,20 @@ export function records(b: Bytes, start: number, end: number, fn: (type: number,
   }
 }
 
-/** shape properties (FOPT): property id → value; complex values become their data offsets */
-export function fopt(b: Bytes, body: number, len: number, count: number): Map<number, number> {
-  const out = new Map<number, number>()
-  let complex = body + count * 6
-  for (let k = 0; k < count && body + k * 6 + 6 <= body + len; k++) {
-    const id = b.u16(body + k * 6)
-    const v = b.u32(body + k * 6 + 2)
-    const pid = id & 0x3fff
-    if (id & 0x8000) {
-      out.set(pid, complex)
-      out.set(pid | 0x10000, v)
-      complex += v
-    } else out.set(pid, v)
-  }
-  return out
+/** adds a property table record (FOPT, secondary or tertiary) of the body `[body, body + len)` to `into` */
+function addProps(b: Bytes, body: number, len: number, inst: number, into: Map<number, Prop>) {
+  const data = b.sub(body, len)
+  const d = new Bytes(data)
+  const source = { inst, len: data.length, u16: (o: number) => d.u16(o), i16: (o: number) => d.i16(o), u32: (o: number) => d.u32(o), bytes: (o: number, n: number) => d.sub(o, n) }
+  readFopt(source, into, true)
+}
+
+const isPropsRecord = (type: number) => type === 0xf00b || type === 0xf121 || type === 0xf122
+
+/** the shape record (FSP): id, shape type and flips, with the properties read so far */
+function shapeOf(b: Bytes, inst: number, body: number, props: Map<number, Prop>): Shape {
+  const flags = b.u32(body + 4)
+  return { spid: b.u32(body), spt: inst, flipH: !!(flags & 0x40), flipV: !!(flags & 0x80), props: new Props(props), order: 0 }
 }
 
 export interface Picf {
@@ -131,6 +132,8 @@ export interface Picf {
   blip?: Blip
   /** the picture is in the document's BLIP store (1-based index) */
   pib?: number
+  /** the shape that stands in the text: its type and properties */
+  shape?: Shape
 }
 
 /** A picture in the Data stream at `fc` (the target of sprmCPicLocation). */
@@ -163,12 +166,13 @@ export function readPicf(data: Bytes, fc: number): Picf | undefined {
   records(data, p, end, (type, _inst, body, len) => {
     if (type === 0xf004) {
       // the shape's properties: a picture kept in the BLIP store
+      const props = new Map<number, Prop>()
       records(data, body, body + len, (t, inst, b2, l2) => {
-        if (t === 0xf00b) {
-          const pib = fopt(data, b2, l2, inst).get(0x104)
-          if (pib) pic.pib = pib
-        }
+        if (t === 0xf00a) pic.shape = shapeOf(data, inst, b2, props)
+        else if (isPropsRecord(t)) addProps(data, b2, l2, inst, props)
       })
+      const pib = pic.shape?.props.get(P.pib)
+      if (pib) pic.pib = pib
     } else if (type === 0xf007) {
       const blip = fbseBlip(data, body, len)
       if (blip) {
@@ -218,27 +222,16 @@ export function placeable(wmf: Uint8Array, w: number, h: number, box?: { l: numb
 
 // ---------------------------------------------------------------- floating shapes
 
-export interface Shape {
+export interface Shape extends ArtShape {
   spid: number
-  /** shape type (msospt: 75 picture frame, 202 text box, 1 rectangle…) */
-  type: number
-  /** BLIP store index (1-based) of a picture */
-  pib?: number
-  /** text box id (lTxid) */
-  txid?: number
-  fill?: string
-  line?: string
-  lineW?: number
-  /** WordArt: its text and font */
-  text?: string
-  font?: string
+  /** its place in the drawing: the stacking order */
+  order: number
   /** a group's shapes */
   kids?: Shape[]
   /** child anchor (in the group's coordinates) */
   child?: { l: number; t: number; r: number; b: number }
   /** group coordinate space */
   group?: { l: number; t: number; r: number; b: number }
-  hidden?: boolean
 }
 
 /** The OfficeArt content of the table stream: the BLIP store and the shapes of the main text and of the headers. */
@@ -247,6 +240,9 @@ export class Drawings {
   private bstore: { body: number; len: number }[] = []
   private shapes = new Map<number, Shape>()
   private cache = new Map<number, Blip | null>()
+  private count = 0
+  /** the shape of the main text's page background (it stands beside the group of the drawn shapes) */
+  background?: Shape
 
   constructor(
     private tbl: Bytes,
@@ -267,11 +263,18 @@ export class Drawings {
     }
     let guard = 0
     while (p + 9 <= end && guard++ < 16) {
+      // (a byte says whose drawing follows: 0 the main text, 1 the headers)
+      const main = tbl.u8(p) === 0
       p++
       if (tbl.u16(p + 2) !== 0xf002) break
       const len = tbl.u32(p + 4)
       records(tbl, p + 8, Math.min(end, p + 8 + len), (type, _i, body, blen) => {
         if (type === 0xf003) this.group(body, body + blen, 0)
+        else if (type === 0xf004 && main)
+          records(tbl, body, body + blen, (t, _j, b2) => {
+            // (FSP flag fBackground)
+            if (t === 0xf00a && tbl.u32(b2 + 4) & 0x400) this.background = this.shape(body, body + blen)
+          })
       })
       p += 8 + len
     }
@@ -297,42 +300,17 @@ export class Drawings {
   private shape(start: number, end: number): Shape | undefined {
     const b = this.tbl
     let s: Shape | undefined
-    let props: Map<number, number> | undefined
+    const props = new Map<number, Prop>()
     let child: Shape['child']
     let group: Shape['group']
     records(b, start, end, (type, inst, body, len) => {
-      if (type === 0xf00a) s = { spid: b.u32(body), type: inst }
-      else if (type === 0xf00b) props = fopt(b, body, len, inst)
+      if (type === 0xf00a) s = shapeOf(b, inst, body, props)
+      else if (isPropsRecord(type)) addProps(b, body, len, inst, props)
       else if (type === 0xf00f) child = { l: b.i32(body), t: b.i32(body + 4), r: b.i32(body + 8), b: b.i32(body + 12) }
       else if (type === 0xf009) group = { l: b.i32(body), t: b.i32(body + 4), r: b.i32(body + 8), b: b.i32(body + 12) }
     })
     if (!s) return undefined
-    if (props) {
-      const pib = props.get(0x104)
-      if (pib) s.pib = pib
-      const tx = props.get(0x80)
-      if (tx !== undefined) s.txid = tx
-      const fillBools = props.get(0x1bf)
-      const filled = fillBools === undefined ? true : !(fillBools & 0x100000) || !!(fillBools & 0x10)
-      const fill = props.get(0x181)
-      if (filled && fill !== undefined && fill >>> 24 === 0) s.fill = rgb(fill)
-      else if (filled && (fill === undefined || fill >>> 24 !== 0) && s.type !== 75 && s.type !== 0) s.fill = 'FFFFFF'
-      const lineBools = props.get(0x1ff)
-      const lined = lineBools === undefined ? s.type !== 75 && s.type !== 0 : !(lineBools & 0x80000) || !!(lineBools & 0x8)
-      const line = props.get(0x1c0)
-      if (lined) s.line = line !== undefined && line >>> 24 === 0 ? rgb(line) : '000000'
-      const lw = props.get(0x1cb)
-      if (lw !== undefined) s.lineW = lw
-      // WordArt (text effect shapes): the text and its font
-      const gtext = props.get(0xc0)
-      if (s.type >= 136 && s.type <= 175 && gtext !== undefined) {
-        s.text = utf16z(b, gtext, props.get(0x100c0) ?? 0)
-        const font = props.get(0xc5)
-        if (font !== undefined) s.font = utf16z(b, font, props.get(0x100c5) ?? 0)
-      }
-      const grp = props.get(0x3bf)
-      if (grp !== undefined && grp & 0x20000 && grp & 0x2) s.hidden = true
-    }
+    s.order = ++this.count
     if (child) s.child = child
     if (group) s.group = group
     this.shapes.set(s.spid, s)
@@ -360,23 +338,6 @@ export class Drawings {
     this.cache.set(pib, out ?? null)
     return out
   }
-}
-
-/** a zero-terminated UTF-16 string of `len` bytes at most */
-function utf16z(b: Bytes, at: number, len: number): string {
-  let out = ''
-  for (let k = 0; k + 1 < len && k < 4096; k += 2) {
-    const c = b.u16(at + k)
-    if (!c) break
-    out += String.fromCharCode(c)
-  }
-  return out
-}
-
-/** an OfficeArt color (0x00BBGGRR) → hex */
-function rgb(v: number): string {
-  const h = (n: number) => n.toString(16).padStart(2, '0').toUpperCase()
-  return h(v & 0xff) + h((v >> 8) & 0xff) + h((v >> 16) & 0xff)
 }
 
 /** a floating shape's anchor (FSPA) */

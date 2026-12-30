@@ -43,7 +43,9 @@ describe('collab docx: what an op says of what its author had seen', () => {
   })
 
   test('what a peer says that makes no sense is as if it was not said', () => {
-    for (const saw of [7, {}, { rev: -1, at: [] }, { rev: 1, at: [[]] }, { rev: 1, at: [['¶1', -2, 1]] }, { rev: 1, at: [['¶1', 0, NaN]] }]) expect(tracedBy({ ...splice('B', 1, 2), saw } as unknown as DocxOp).saw).toBeUndefined()
+    const at = Array(1000).fill(['¶1', 0, 1])
+    expect(tracedBy({ ...splice('B', 1, 2), saw: { rev: 1, at } }).saw?.at).toHaveLength(1000)
+    for (const saw of [7, {}, { rev: 1, at: [...at, at[0]] }, { rev: -1, at: [] }, { rev: 1, at: [[]] }, { rev: 1, at: [['¶1', -2, 1]] }, { rev: 1, at: [['¶1', 0, NaN]] }]) expect(tracedBy({ ...splice('B', 1, 2), saw } as unknown as DocxOp).saw).toBeUndefined()
     for (const odd of [7, 'x']) expect(over(splice('B', 1, 2), odd as unknown as DocxOp)).toEqual(splice('B', 1, 2))
   })
 })

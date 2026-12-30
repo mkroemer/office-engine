@@ -14,11 +14,14 @@
 import { awayWords, cleanAddress, cleanAlt, refusedAddress } from '../docx/away'
 import { bare, safeHref } from '../url'
 import type { Block, Inline } from '../docx/types'
-import { BOLD, CODE, ITALIC, key, marksKey, nothing, numberOf, pictureId, same, settle, STRIKE, unitsOfDoc, unitsOfSource, type DocUnit, type PictureIds, type Run, type SourceUnit, type SourceUnits, type Unit, type Unsaid } from './held'
+import { BOLD, CODE, ITALIC, key, marksKey, nothing, numberOf, pictureId, same, settle, STRIKE, SUB, SUP, unitsOfDoc, unitsOfSource, type DocUnit, type PictureIds, type Run, type SourceNote, type SourceUnit, type SourceUnits, type Unit, type Unsaid } from './held'
 import { htmlBlockLines } from './blocks'
+import { heldText } from './control'
 import { destination, escape, WORD } from './escape'
+import { NOTE_MARK, normalizeLabel, TAG } from './inline'
 import type { Construct } from './tree'
-import { constructOf, idsOf, placesOf, resolve, runLists, type Resolved, type Table } from './marks'
+import { constructOf, idsOf, placesOf, resolve, runLists, titleOf, type Resolved, type Table } from './marks'
+import { quoted } from './titles'
 import { findMath } from '../math/scan'
 
 /** what of the file or the document the saved text does not hold */
@@ -47,6 +50,10 @@ interface File {
   units: SourceUnit[]
   cut: Int32Array
   front: number
+  /** the lines of each footnote the document still has a mark of; `text`: only in a code block, where it is text, and so is the footnote */
+  notes: { from: number; to: number; text: boolean }[]
+  /** the lines of the others, which go with their last mark */
+  gone: Uint8Array
 }
 
 /**
@@ -72,10 +79,13 @@ function codeSpan(text: string, cell: boolean): string {
   return `${fence}${pad}${cell ? text.replace(/\|/g, '\\|') : text}${pad}${fence}`
 }
 
+/** (those with no mark are said by their tag everywhere) */
 const MARKS: [number, string, string][] = [
   [BOLD, '**', 'strong'],
   [ITALIC, '*', 'em'],
   [STRIKE, '~~', 'del'],
+  [SUP, '', 'sup'],
+  [SUB, '', 'sub'],
 ]
 
 const PUNCT = /[\p{P}\p{S}]/u
@@ -84,9 +94,11 @@ const PUNCT = /[\p{P}\p{S}]/u
  * Whether marks around the runs from `from` to `to` would not be read: inside a word, next to punctuation, `**(a)**`
  * stays text (CommonMark's flanking rules). A tag says it there.
  */
-function unflanked(runs: Run[], from: number, to: number): boolean {
-  const edge = (r: Run, last: boolean) => (r.math ? '$' : r.pic !== undefined ? '!' : r.m & CODE ? '`' : r.href ? '[' : (r.t.at(last ? -1 : 0) ?? ''))
+function unflanked(runs: Run[], from: number, to: number, used: number): boolean {
+  const edge = (r: Run, last: boolean) => (r.m & (SUP | SUB) & ~used ? '<' : r.math ? '$' : r.pic !== undefined ? '!' : r.m & CODE ? '`' : r.href ? '[' : (r.t.at(last ? -1 : 0) ?? ''))
   const beside = (r: Run | undefined, last: boolean) => !!r && !r.math && r.pic === undefined && !r.href && !(r.m & CODE) && WORD.test(r.t.at(last ? -1 : 0) ?? '')
+  // (a space at an edge: the run beside it has the mark too, inside another one that ends there)
+  if (/\s/.test(edge(runs[from], false)) || /\s/.test(edge(runs[to - 1], true))) return true
   return (PUNCT.test(edge(runs[from], false)) && beside(runs[from - 1], true)) || (PUNCT.test(edge(runs[to - 1], true)) && beside(runs[to], false))
 }
 
@@ -97,13 +109,16 @@ interface Picture {
 
 /** what a writing looks up: the pictures by number, and the constructs of the file by mark */
 class Known extends Map<number, Picture> {
+  /** the labels of the footnotes: of those with a mark, and of the definitions that are text while nothing calls them */
+  readonly called = new Set<string>()
+  readonly uncalled = new Set<string>()
   constructor(readonly table: Table) {
     super()
   }
 }
 
 /** the Markdown of runs; a hard break is "\\\n". `html`: they stand in a block of HTML (see `escape`), where marks are tags */
-function inline(runs: Run[], pictures: Known, cell = false, html = false): string {
+function inline(runs: Run[], pictures: Known, cell = false, html = false, head = cell): string {
   runs = resolve({ k: 'text', q: 0, depth: 0, h: 0, list: 0, num: 0, runs }, pictures.table).unit.runs as Run[]
   // (two "$" of different runs may make a formula of what stands between)
   const dollars = findMath(runs.map((r) => (r.m & CODE ? ' ' : r.t)).join('')).length > 0
@@ -118,8 +133,8 @@ function inline(runs: Run[], pictures: Known, cell = false, html = false): strin
       let flag = 0
       let linked = false
       // (an address that would take what follows it into itself stands in angle brackets: `<http://a.com>x`)
-      const own = !!r.href && !r.link && r.raw === undefined && bare(r.t, r.href)
-      const angle = own && !link && !html && (r.angle || !endsThere(runs, i + 1)) && (r.href === r.t || r.href === 'mailto:' + r.t) && !/[\s<>]/.test(r.t)
+      const own = !!r.href && !r.link && r.raw === undefined && bare(r.t, r.href) && !titleOf(r, pictures.table)
+      const angle = own && !link && !html && (r.angle || !startsThere(r, runs[i - 1]) || !endsThere(runs, i + 1)) && (r.href === r.t || r.href === 'mailto:' + r.t) && !/[\s<>]/.test(r.t)
       if (angle) {
         out += `<${r.t}>`
         i++
@@ -127,17 +142,39 @@ function inline(runs: Run[], pictures: Known, cell = false, html = false): strin
       }
       if (!link && r.href && !(own && endsThere(runs, i + 1))) {
         let j = i
-        while (j < to && runs[j].href === r.href && runs[j].link === r.link) j++
+        // (a formula and a footnote's mark have no address of their own; the link of the file goes around them)
+        const within = (x: Run) => x.link === r.link && (x.href === r.href || (!!r.link && !!(x.math || x.note)))
+        // (two links to one address are one only with one title; what was typed into a link says none)
+        let title: string | undefined
+        let copy: string | undefined
+        for (; j < to && within(runs[j]); j++) {
+          const of = titleOf(runs[j], pictures.table)
+          // (one of the file and a copy of it are two)
+          const id = r.link && idsOf(runs[j]).find((x) => constructOf(pictures.table, x) === r.link)
+          if ((of !== undefined && title !== undefined && of !== title) || (id && copy && id !== copy)) break
+          title ??= of
+          copy ??= id
+        }
         const href = r.href
         const c = r.link
+        const noted = !!runs[i - 1]?.note && out.endsWith(']')
         end = j
         linked = true
         wrap = (s) => {
           // (a reference stays one, a title stays: the link as it was, when its text and its address are)
           // (its line breaks, where it stands in a block of HTML, are `SOFT` here)
           const as = (lit: string) => (s.includes(SOFT) ? lit.replace(/\n/g, SOFT) : lit)
-          if (c && (as(c.lit).startsWith(`[${s}]`) || c.lit === `<${s}>`)) return as(c.lit)
-          return `[${s}](${destination(href, cell, html)})`
+          // (right behind a footnote's mark `[label]` would be the address of the mark: its first letter is written as a number, and the link says its own)
+          const alone = noted && c?.kind === 'reference' && (c.lit === `[${s}]` || c.lit === `[${s}][]`)
+          if (alone) s = s.replace(/^[\p{L}\p{N}]/u, (x) => `&#${x.codePointAt(0)};`)
+          if (c && !alone && (as(c.lit).startsWith(`[${s}]`) || c.lit === `<${s}>`))
+            // (`[label]` alone would take a link, a footnote's mark or a bracket behind it for its address)
+            return as(c.lit) + (c.kind === 'reference' && c.lit === `[${s}]` && (runs[j]?.href || runs[j]?.note || (runs[j]?.raw?.[0] === '[' && !(runs[j].m & ~runs[j - 1].m)) || runs[j]?.t[0] === '(') ? '[]' : '')
+          if (c?.kind === 'reference' && !alone) {
+            const label = /\]\[([^[\]]+)\]$/.exec(c.lit)?.[1] ?? c.shown
+            return `[${s}][${as(cell ? label.replace(/\|/g, '\\|') : label)}]`
+          }
+          return `[${s}](${destination(href, cell, html)}${title ? quoted(title, cell, html) : ''})`
         }
       }
       for (const [bit, mark, tag] of MARKS) {
@@ -148,7 +185,7 @@ function inline(runs: Run[], pictures: Known, cell = false, html = false): strin
           end = j
           flag = bit
           linked = false
-          wrap = html || unflanked(runs, i, j) ? (s) => `<${tag}>${s}</${tag}>` : (s) => `${mark}${s}${mark}`
+          wrap = html || !mark || unflanked(runs, i, j, used) ? (s) => `<${tag}>${s}</${tag}>` : (s) => `${mark}${s}${mark}`
         }
       }
       if (wrap) {
@@ -160,7 +197,8 @@ function inline(runs: Run[], pictures: Known, cell = false, html = false): strin
         continue
       }
       // (a "$" against a formula would be read as part of its marks)
-      if (r.raw !== undefined) {
+      if (r.raw !== undefined && !r.note && calls(r.raw, !i && !head && runs[1]?.t[0] === ':', pictures)) out += text(r.t)
+      else if (r.raw !== undefined) {
         const raw = r.t.includes(SOFT) ? r.raw.replace(/\n/g, SOFT) : r.raw
         // (a `|` would end a cell, inside what is written as it was too)
         out += cell ? raw.replace(/\|/g, '\\|') : raw
@@ -168,10 +206,23 @@ function inline(runs: Run[], pictures: Known, cell = false, html = false): strin
       else if (r.math) out = `${out.replace(/(?<!\\)\$$/, '\\$')}${r.math.delim}${r.math.tex}${r.math.delim}`
       else if (r.pic !== undefined) {
         const p = pictures.get(r.pic)
-        if (p) out += `![${escape(r.alt ?? '', cell, undefined, html)}](${destination(p.src, cell, html)})`
+        const title = titleOf(r, pictures.table, 'p')
+        if (p) out += `![${escape(r.alt ?? '', cell, undefined, html)}](${destination(p.src, cell, html)}${title ? quoted(title, cell, html) : ''})`
       } else if (r.t === '\n') out += cell ? ' ' : '\\\n'
       else if (r.m & CODE) out += codeSpan(r.t, cell)
-      else out += runs[i - 1]?.math && r.t.startsWith('$') ? text(r.t).replace(/^\$/, '\\$') : text(r.t)
+      else {
+        let t = text(r.t)
+        if (runs[i - 1]?.math && r.t.startsWith('$')) t = t.replace(/^\$/, '\\$')
+        // (against a footnote's mark a "(" would make a link of it, and a ":" behind the first of a paragraph a definition)
+        if (!html && runs[i - 1]?.note && (t[0] === '(' || (i === 1 && !head && t[0] === ':'))) t = '\\' + t
+        // (an address against the "[" of a link would take that into itself: it is text, and no address)
+        if (!html && !r.href && (runs[i + 1]?.href || runs[i + 1]?.pic !== undefined)) {
+          let word = t.length
+          while (word && !/[\s<`]/.test(t[word - 1])) word--
+          t = t.slice(0, word) + t.slice(word).replace(/https?(?=:\/\/)|www(?=\.)/i, '$&\\')
+        }
+        out += t
+      }
       i++
     }
     return out
@@ -184,6 +235,23 @@ function endsThere(runs: Run[], from: number): boolean {
   let next = ''
   for (let i = from; i < runs.length && !/\s/.test(next); i++) next += runs[i].math || runs[i].pic !== undefined ? '$' : runs[i].t
   return /^[?!.,:*_~'"]*(\s|<|$)/.test(next)
+}
+
+/** the label of a mark `[^label]`, as labels compare */
+const labelIn = (mark: string) => normalizeLabel(mark.slice(1, -1))
+
+/** whether the text `raw`, a `[^label]`, would be a footnote's mark in the file; `first`: with a ":" behind it, at the start of a paragraph */
+function calls(raw: string, first: boolean, known: Known): boolean {
+  if (NOTE_MARK.exec(raw)?.[0] !== raw) return false
+  return known.called.has(labelIn(raw)) || (!first && known.uncalled.has(labelIn(raw)))
+}
+
+/** whether an address written bare behind the run `before` is read as one from its first character on */
+function startsThere(r: Run, before: Run | undefined): boolean {
+  if (!before) return true
+  if (before.math || before.pic !== undefined || before.href || before.m & CODE) return false
+  const last = before.t.at(-1) ?? ''
+  return r.href!.startsWith('mailto:') ? !/[\w.+/-]/.test(last) : /[\s*_~(]/.test(last)
 }
 
 /** text with addresses written bare: they are read as links of themselves, which is the text to the reader */
@@ -468,7 +536,8 @@ function linkGroups(runs: Run[], table: Table) {
     if (!href) continue
     const mark = addressMark(r, table)
     const last = groups[groups.length - 1]
-    if (last?.href === href && last.to === pos && (last.mark === mark || !mark)) last.to += t.length
+    // (what was typed into it has no mark at all; one from another file is a link of its own)
+    if (last?.href === href && last.to === pos && (last.mark === mark || !r.mk)) last.to += t.length
     else groups.push({ from: pos, to: pos + t.length, href, mark, text: '', left: '', right: '' })
   }
   for (const g of groups) {
@@ -585,7 +654,7 @@ const asWas = (u: Unit, o: Unit) => same(u, o, false) && marksKey(u) === marksKe
 const SOFT = '\u2028'
 
 /** a word as it is compared between the file and the document: without what Markdown writes into it */
-const bared = (word: string) => word.replace(/<\/?(?:strong|em|del)>|\]\([^()\s]*\)|\]\[[^\]]*\]|!(?=\[)|\\(?=[!-/:-@[-`{-~])|[*~`[\]]/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
+const bared = (word: string) => word.replace(/<\/?(?:strong|em|del|sup|sub)>|\]\([^()\s]*\)|\]\[[^\]]*\]|!(?=\[)|\\(?=[!-/:-@[-`{-~])|[*~`[\]]/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
 
 /** a picture as a line of the source has it */
 const PICTURE = /!\[(?:[^[\]\\]|\\.)*\](?:\((?:[^()\\]|\\.|\([^()]*\))*\)|\[[^\]]*\])/g
@@ -709,7 +778,7 @@ function body(u: Unit, pictures: Known, html = false): string[] {
     if (runs.length > 1 && !runs[0].t.trim()) runs = runs.slice(1)
     if (runs[0].raw === undefined) runs = [{ ...runs[0], t: runs[0].t.replace(/^ +/, '') }, ...runs.slice(1)]
   }
-  const text = inline(runs, pictures, false, html)
+  const text = inline(runs, pictures, false, html, !!u.h || !!task)
   if (u.h) return [`${'#'.repeat(u.h)} ${text.replace(/\\\n/g, ' ').replace(/(\s)(#+)$/, '$1\\$2')}`]
   return (task + text).split('\n').map((l, i) => (i || !task ? lead(l) : l))
 }
@@ -804,6 +873,10 @@ function blocksOf(u: DocUnit, o: SourceUnit | undefined): DocUnit[] {
   ]
 }
 
+/** a unit written anew that can stand behind the marks its lines had */
+const behind = (file: File, u: DocUnit, o: SourceUnit): boolean =>
+  !o.shares && u.k === o.k && u.q === o.q && u.depth === o.depth && (u.k !== 'text' || (o.k === 'text' && u.list === o.list)) && o.k !== 'table' && file.cut[o.from] >= 0
+
 /** the unit's lines, and the item it opens */
 function unitLines(file: File, w: Writing, u: DocUnit, o: SourceUnit | undefined, level: Level, pictures: Known, from: SourceUnit | undefined, html: boolean): Written {
   /** the item as its own lines have it */
@@ -879,7 +952,7 @@ function unitLines(file: File, w: Writing, u: DocUnit, o: SourceUnit | undefined
   let { first, rest } = marks
   let item = marks.item
   // behind the marks the lines had, while they still say what the unit is
-  if (o && level < 3 && !o.shares && u.k === o.k && u.q === o.q && u.depth === o.depth && (u.k !== 'text' || (o.k === 'text' && u.list === o.list)) && o.k !== 'table' && file.cut[o.from] >= 0) {
+  if (o && level < 3 && behind(file, u, o)) {
     first = marksOf(o.from)
     if (u.k === 'text' && u.list) {
       first = first.replace(/\[[ xX]\][ \t]+$/, '')
@@ -896,27 +969,40 @@ function unitLines(file: File, w: Writing, u: DocUnit, o: SourceUnit | undefined
 
 const blank = (s: string) => /^[ \t>]*$/.test(s)
 
-/** the saved text, and the lines [first, after the last] each unit of the document has in it */
-function write(file: File, doc: DocUnit[], tie: (number | undefined)[], levels: Level[], pictures: Known, from: (u: DocUnit) => SourceUnit | undefined, html: boolean[]): { text: string; ranges: [number, number][] } {
+/** the saved text, and the lines [first, after the last] each unit of the document has in it, those of footnotes that are text now */
+function write(file: File, doc: DocUnit[], tie: (number | undefined)[], levels: Level[], pictures: Known, from: (u: DocUnit) => SourceUnit | undefined, html: boolean[]): { text: string; ranges: [number, number][]; texts: Set<number> } {
   const out: Line[] = []
   const ranges: [number, number][] = []
   const w: Writing = { items: [] }
   /** lines of the file that are written or are a unit's */
   const done = new Uint8Array(file.lines.length)
   for (const u of file.units) for (let k = u.from; k <= u.to; k++) done[k] = 1
+  /** the first lines of the footnotes that are text now, and the lines written of them */
+  const plain = new Map(file.notes.filter((n) => n.text).map((n) => [n.from, n.to]))
+  const texts = new Set<number>()
   const copy = (a: number, b: number) => {
     for (let k = a; k < b; k++) {
+      if (file.gone[k]) continue
+      const to = plain.get(k)
+      if (to !== undefined) {
+        // (it begins a paragraph of its own no more)
+        if (out.length && !blank(out[out.length - 1].text)) out.push({ text: /^[ \t>]*/.exec(file.lines[k])![0].trimEnd() })
+        for (let y = k; y <= to; y++) texts.add(out.length + y - k)
+      }
       out.push({ text: file.lines[k], eol: file.eols[k] })
       done[k] = 1
     }
   }
   const unit = (i: number) => (tie[i] === undefined ? undefined : file.units[tie[i]!])
-  /** an item and the block that begins on its line, both as they were: written once, by the block */
+  /**
+   * An item and the block that begins on its line, which has its marks: written once, by the block. (On a line of its
+   * own the item lost a quote that began on it: `- > [a](u)`, typed after.)
+   */
   const together = (i: number): boolean => {
     const o = unit(i)
     if (!o?.shares || levels[i] > 1 || !asWas(doc[i], o) || tie[i + 1] !== tie[i]! + 1) return false
     const next = unit(i + 1)!
-    return next.shares ? together(i + 1) : levels[i + 1] < 2
+    return next.shares ? together(i + 1) : levels[i + 1] < 2 || (levels[i + 1] === 2 && !next.image && behind(file, doc[i + 1], next))
   }
   copy(0, file.front)
   let prevK: number | undefined
@@ -967,15 +1053,32 @@ function write(file: File, doc: DocUnit[], tie: (number | undefined)[], levels: 
   const after = file.units.length ? file.units[file.units.length - 1].to + 1 : file.front
   if (file.units.length ? prevK === file.units.length - 1 : !doc.length) copy(after, file.lines.length)
   // what is no unit and was not written (link definitions, comments of the source) is not lost with its neighbours
-  const left: number[] = []
-  for (let k = file.front; k < file.lines.length; k++) if (!done[k] && !blank(file.lines[k])) left.push(k)
-  if (left.length) {
-    if (out.length && !blank(out[out.length - 1].text)) out.push({ text: '' })
-    for (const k of left) out.push({ text: file.lines[k], eol: file.eols[k] })
+  const apart_ = () => void (out.length && !blank(out[out.length - 1].text) && out.push({ text: '' }))
+  const note = new Map(file.notes.filter((n) => !done[n.from]).map((n) => [n.from, n]))
+  let begun = false
+  for (let k = file.front; k < file.lines.length; k++) {
+    const n = note.get(k)
+    if (n) {
+      // (a footnote is taken whole, blank lines too, and by itself: a line right under it would be of its text)
+      apart_()
+      // (without the marks of the quote or the item it stood in)
+      const lead = (line: string) => /^[ >\t]*/.exec(line)![0].length
+      const in_ = lead(file.lines[k])
+      for (; k <= n.to; k++) {
+        if (n.text) texts.add(out.length)
+        out.push({ text: file.lines[k].slice(Math.min(in_, lead(file.lines[k]))), eol: file.eols[k] })
+      }
+      k--
+      begun = false
+    } else if (!done[k] && !file.gone[k] && !blank(file.lines[k])) {
+      if (!begun) apart_()
+      begun = true
+      out.push({ text: file.lines[k], eol: file.eols[k] })
+    }
   }
   const usual = file.eols.find((e) => e) ?? '\n'
   const ended = !file.eols.length || !!file.eols[file.eols.length - 1]
-  return { text: out.map((l, i) => l.text + (i < out.length - 1 ? l.eol || usual : ended ? l.eol || usual : '')).join(''), ranges }
+  return { text: out.map((l, i) => l.text + (i < out.length - 1 ? l.eol || usual : ended ? l.eol || usual : '')).join(''), ranges, texts }
 }
 
 /** units with their pictures numbered by what they show */
@@ -1001,6 +1104,37 @@ const runsOfUnit = (u: Unit): Run[] => (u.k === 'text' ? u.runs : u.k === 'table
 /** the addresses a unit links to, an address written bare too */
 const links = (u: Unit): string[] => runsOfUnit(u).flatMap((r) => (r.href ? [r.href] : []))
 
+const KINDS = ['l', 'p'] as const
+
+/** whether each link and picture of `want` has the title it is to have, where the same text stands in `have` */
+function titled(want: Unit, table: Table, have: Unit, written: Table): boolean {
+  const there = runLists(have)
+  return runLists(want).every((runs, k) => {
+    if (!runs.some((r) => r.mk)) return true
+    // the run of what was read that the scan is in, where it ends, and its titles
+    let i = -1
+    let end = 0
+    let has: (string | undefined)[] = []
+    let at = 0
+    for (const r of runs) {
+      const titles = KINDS.map((kind) => titleOf(r, table, kind))
+      for (const to = at + size(r); at < to; at++) {
+        while (end <= at && i + 1 < there[k].length) {
+          const next = there[k][++i]
+          end += size(next)
+          has = KINDS.map((kind) => titleOf(next, written, kind))
+        }
+        // (a space between two links is of neither)
+        if (r.t[r.t.length - (to - at)] !== ' ' && titles.some((title, n) => title !== undefined && (has[n] ?? '') !== title)) return false
+      }
+    }
+    return true
+  })
+}
+
+/** how much of a unit's text a run is: a formula or a picture is one character */
+const size = (r: Run) => (r.math || r.pic !== undefined ? 1 : r.t.length)
+
 /**
  * Whether what was read is the unit wanted: the same, and each link of it there. (A bare address is the text to `same`,
  * which would pass `<http://a.com/p!>` for the link to `/p` with a `!` after it.)
@@ -1008,7 +1142,7 @@ const links = (u: Unit): string[] => runsOfUnit(u).flatMap((r) => (r.href ? [r.h
 function reads(want: Unit, have: Unit, written: Table, table: Table): boolean {
   if (!same(want, have)) return false
   const there = new Set(links(have))
-  if (!links(want).every((l) => there.has(l))) return false
+  if (!links(want).every((l) => there.has(l)) || !titled(want, table, have, written)) return false
   // (a tag, a picture, a footnote stands where it stood, not only among the same words)
   const places = new Set(placesOf(resolve(have, written).unit))
   return placesOf(resolve(want, table).unit).every((p) => places.has(p))
@@ -1050,8 +1184,6 @@ function holds(u: Unit, ids: PictureIds): (c: Construct) => number {
   }
 }
 
-const FORMAT_TAG = /^<\/?(strong|em|del)>$/
-
 /** two ways one thing is written, the second a change inside the first */
 function altered(a: Construct, b: Construct): boolean {
   if (a.kind !== b.kind) return false
@@ -1076,13 +1208,15 @@ interface Verdict {
  * What the constructs of a unit as written say: `made` against those of its source, and the document's unit. A new unit
  * made from another (`apart`) may hold what that one had; it need not.
  */
-function judge(u: DocUnit, o: SourceUnit | undefined, unmarked: Construct[], made: Construct[], ids: PictureIds, marks: Resolved<unknown>): Verdict {
+function judge(u: DocUnit, o: SourceUnit | undefined, unmarked: Construct[], made: Construct[], ids: PictureIds, marks: Resolved<unknown>, known: Known): Verdict {
   // what the text stands for by its marks, and what the document says by itself (formulas, pictures it holds)
   const source = [...unmarked, ...marks.shown]
   const from = new Set(marks.shown)
   const out: Verdict = { added: [], missing: [], changed: [] }
   if (!made.length && !source.length && !marks.altered.length) return out
   const id = (c: Construct) => `${c.kind}\0${c.lit}`
+  // (which text is the mark of a footnote the file defines is told by `same`; any other `[^label]` is text to be written as it was)
+  const told = (c: Construct) => c.kind === 'footnote' && (known.called.has(labelIn(c.lit)) || known.uncalled.has(labelIn(c.lit)))
   // (one construct copied is there as often as its mark is)
   const left = new Map<string, Construct[]>()
   for (const c of source) {
@@ -1093,15 +1227,17 @@ function judge(u: DocUnit, o: SourceUnit | undefined, unmarked: Construct[], mad
   const extra: Construct[] = []
   for (const c of made) if (!left.get(id(c))?.pop()) extra.push(c)
   const now = holds(u, ids)
+  const noted = runsOfUnit(u).some((r) => r.note)
   const had = o ? holds(o, ids) : undefined
   const gone: Construct[] = [...marks.altered]
   for (const list of left.values()) {
     for (const c of list) {
-      if (FORMAT_TAG.test(c.lit)) continue
+      if (TAG.test(c.lit) || told(c)) continue
       // (it came with the text the unit holds)
       if (from.has(c)) out.missing.push(c)
       else if (had) {
-        if (now(c) >= had(c) && now(c) > 0) out.missing.push(c)
+        // (a link around a footnote's mark only is not seen in the document: it can be gone from the text alone)
+        if ((now(c) >= had(c) && now(c) > 0) || (!had(c) && (c.kind === 'link' || c.kind === 'reference'))) out.missing.push(c)
         else gone.push(c)
       }
       // (split off another paragraph: what it says of that one's text must still stand)
@@ -1109,12 +1245,13 @@ function judge(u: DocUnit, o: SourceUnit | undefined, unmarked: Construct[], mad
     }
   }
   for (const c of extra) {
-    // (formatting, and the escapes a block of HTML needs)
-    if (FORMAT_TAG.test(c.lit) || (c.kind === 'charref' && /^&(lt|gt|amp);$/.test(c.lit))) continue
+    // (formatting, the escapes a block of HTML needs, and a letter written as a number behind a footnote's mark)
+    if (TAG.test(c.lit) || told(c) || (noted && c.kind === 'charref' && /^&#\d+;$/.test(c.lit) && /[\p{L}\p{N}]/u.test(c.shown)) || (c.kind === 'charref' && /^&(lt|gt|amp);$/.test(c.lit))) continue
     // (what the document itself asks for)
     if ((c.kind === 'link' || c.kind === 'reference' || c.kind === 'math' || c.kind === 'picture') && now(c)) {
-      // (the same link with other text: its address, its title, its reference stand)
-      const same_ = out.missing.findIndex((g) => g.kind === c.kind && g.target === c.target && tail(g.lit) === tail(c.lit))
+      // (the same link with other text: its address, its title stand)
+      // (one by reference says its address itself where it stands right behind a footnote's mark)
+      const same_ = out.missing.findIndex((g) => (g.kind === c.kind || (g.kind === 'reference' && c.kind === 'link' && noted)) && g.target === c.target && (g.title ?? '') === (c.title ?? ''))
       if (same_ >= 0) out.missing.splice(same_, 1)
       continue
     }
@@ -1130,16 +1267,15 @@ function judge(u: DocUnit, o: SourceUnit | undefined, unmarked: Construct[], mad
   return out
 }
 
-/** of a link or a picture as written: what says where it leads */
-const tail = (lit: string) => lit.slice(Math.max(lit.lastIndexOf(']('), lit.lastIndexOf('][')))
-
 const KIND: Record<Construct['kind'], Loss> = { html: 'html', tag: 'html', link: 'link', reference: 'link', picture: 'picture', footnote: 'footnote', math: 'math', charref: 'charref' }
 
 /** what Markdown, or a tag not meant as one, would be in lines of HTML */
-const IN_HTML = [/\\/g, /\*/g, /~~/g, /`/g, /\]\(/g, /<(?!\/?(?:strong|em|del)>)[A-Za-z!/?]/g, /^[ >]*(?:#{1,6} |[-+] |\d+[.)] )/gm]
+const IN_HTML = [/\\/g, /\*/g, /~~/g, /`/g, /\]\(/g, /<(?!\/?(?:strong|em|del|sup|sub)>)[A-Za-z!/?]/g, /^[ >]*(?:#{1,6} |[-+] |\d+[.)] )/gm]
 
 /** how often each of those is in the lines */
 const markdown = (lines: string[]): number[] => IN_HTML.map((what) => lines.join('\n').match(what)?.length ?? 0)
+
+const noteText = (n: SourceNote) => n.units.map((u) => key(u)).join('\n')
 
 /** the first words of a unit, to say which one */
 function words(u: Unit): string {
@@ -1169,6 +1305,12 @@ function vetted(blocks: Block[], own: Set<string>): Block[] {
  * document's pictures by the part that holds them, as data: URLs.
  */
 export function saveMarkdown(source: string, blocks: Block[], images: Map<string, string> = new Map()): Saved {
+  const held = heldText(source)
+  const saved = savedText(held.text, blocks, images)
+  return { ...saved, text: held.file(saved.text) }
+}
+
+function savedText(source: string, blocks: Block[], images: Map<string, string>): Saved {
   const read = unitsOfSource(source)
   const parts = source.match(/[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$/g) ?? []
   const eols = parts.map((l) => /(\r\n|\r|\n)$/.exec(l)?.[0] ?? '')
@@ -1180,12 +1322,12 @@ export function saveMarkdown(source: string, blocks: Block[], images: Map<string
   const sourcePictures = picturesOf(read)
   // (a paragraph that shows nothing is no unit of the document: its lines stay, as blank ones do)
   const units = numbered(read.units.filter((u) => !nothing(u)), sourcePictures, ids)
-  const file: File = { lines, eols, units, cut: read.source.cut, front: read.source.front }
+  const file: File = { lines, eols, units, cut: read.source.cut, front: read.source.front, notes: [], gone: new Uint8Array(lines.length) }
   const table = read.marked
   const addresses = addressesOf(units, table)
   /** the units in which a link followed its text */
   const moved = new WeakSet<DocUnit>()
-  const followedUnits = unitsOfDoc(vetted(blocks, new Set([...sourcePictures.values()].map((p) => p.src))), images, ids).map((u) => {
+  const followedUnits = unitsOfDoc(vetted(blocks, new Set([...sourcePictures.values()].map((p) => p.src))), images, ids, read.notes).map((u) => {
     const now = follow(u, addresses, table)
     if (now !== u) moved.add(now)
     return now
@@ -1195,6 +1337,28 @@ export function saveMarkdown(source: string, blocks: Block[], images: Map<string
   const pictures = new Known(read.marked)
   for (const p of sourcePictures.values()) pictures.set(numberOf(ids, p.src), p)
   for (const u of doc) for (const p of u.pictures ?? []) pictures.set(p.pic, { alt: p.alt, src: pictures.get(p.pic)?.src ?? p.src })
+
+  // a footnote goes with the last of its marks, as in a Word document; with it one blank line of those around it
+  const cited = new Map<number, DocUnit>()
+  for (const u of doc) for (const r of runsOfUnit(u)) if (r.note && !cited.has(r.note)) cited.set(r.note, u)
+  const noted = new Set(doc.flatMap((u) => u.noted ?? []))
+  read.notes.forEach(({ from, to, mark }, k) => {
+    if (cited.has(k + 1) || noted.has(k + 1)) {
+      pictures[cited.has(k + 1) ? 'called' : 'uncalled'].add(labelIn(mark))
+      return void file.notes.push({ from, to, text: !cited.has(k + 1) })
+    }
+    file.gone.fill(1, from, to + 1)
+    const free = (y: number) => y < 0 || y >= lines.length || !!file.gone[y] || blank(lines[y])
+    if (free(from - 1) && to + 1 < lines.length && blank(lines[to + 1])) file.gone[to + 1] = 1
+    else if (to + 1 >= lines.length && from > 0 && blank(lines[from - 1])) file.gone[from - 1] = 1
+  })
+
+  for (const u of doc) {
+    // (none is defined in a heading, nor on the line of an item's marker)
+    const said = u.k === 'text' && !u.h && !u.list ? textOf(u) : ''
+    const mark = said[0] === '[' && NOTE_MARK.exec(said)?.[0]
+    if (mark && said[mark.length] === ':') pictures.uncalled.add(labelIn(mark))
+  }
 
   // the unit of the file each unit of the document is: by its paragraph's number
   const byPid = new Map<number, number>()
@@ -1237,10 +1401,10 @@ export function saveMarkdown(source: string, blocks: Block[], images: Map<string
 
   const levels: Level[] = doc.map((_, i) => (tie[i] === undefined ? 3 : 0))
   /** what is wrong with each unit of the document in a text written of it */
-  const check = (text: string, ranges: [number, number][]) => {
+  const check = (text: string, ranges: [number, number][], texts: Set<number>) => {
     const got = unitsOfSource(text)
     const own = picturesOf(got)
-    const have = numbered(got.units.filter((u) => !nothing(u)), own, ids)
+    const have = numbered(got.units.filter((u) => !nothing(u) && !texts.has(u.from)), own, ids)
     const wrong = new Array<boolean>(doc.length).fill(false)
     const verdicts = new Array<Verdict | undefined>(doc.length)
     const around = new Array<boolean>(doc.length).fill(false)
@@ -1270,7 +1434,7 @@ export function saveMarkdown(source: string, blocks: Block[], images: Map<string
         if (angled && got_.some((x) => x.made.some((c) => c.kind === 'link' && c.lit.startsWith('<') && !angled.has(c.target)))) wrong[k] = true
         const g = got_[0]
         const unmarked = (o?.made ?? madeFrom(doc[k])?.made ?? []).filter((c) => !c.id && !c.bare)
-        verdicts[k] = judge(doc[k], o, unmarked, got_.flatMap((x) => x.made).filter((c) => !c.bare), ids, marks[k])
+        verdicts[k] = judge(doc[k], o, unmarked, got_.flatMap((x) => x.made).filter((c) => !c.bare), ids, marks[k], pictures)
         // (a table takes its quote along only while its lines do)
         around[k] = !!o && o.q === doc[k].q && o.depth === doc[k].depth && o.around.includes('q') && o.around !== g.around && !(o.k === 'text' && doc[k].k === 'text' && o.list !== (doc[k] as typeof o).list)
       }
@@ -1282,6 +1446,7 @@ export function saveMarkdown(source: string, blocks: Block[], images: Map<string
   let text = ''
   let result: ReturnType<typeof check>
   let ranges: [number, number][] = []
+  let texts: Set<number>
   // the units that stand in a block of HTML as CommonMark reads the text, which this reader shows as any other
   const sourceHtml = htmlBlockLines(source, true)
   // (one that stood in such a block is written so from the start: written as any other it might leave it)
@@ -1298,9 +1463,9 @@ export function saveMarkdown(source: string, blocks: Block[], images: Map<string
   const large = source.length > 1_000_000
   const rounds = large ? 2 : 8
   for (let round = 0; ; round++) {
-    ;({ text, ranges } = write(file, doc, tie, levels, pictures, madeFrom, html))
+    ;({ text, ranges, texts } = write(file, doc, tie, levels, pictures, madeFrom, html))
     text = bom + text
-    result = check(text, ranges)
+    result = check(text, ranges, texts)
     htmlLines = htmlBlockLines(text, true)
     if (round === rounds) break
     const failed = doc.map((_, i) => result.wrong[i] || !!result.verdicts[i]?.added.length || (levels[i] < 3 && !!(result.verdicts[i]?.missing.length || result.around[i])))
@@ -1339,9 +1504,9 @@ export function saveMarkdown(source: string, blocks: Block[], images: Map<string
   // (what did not help is as it was: a unit no writing can say takes nothing with it)
   if (helped.size && result.wrong.some(Boolean)) {
     for (const [k, level] of helped) levels[k] = level
-    ;({ text, ranges } = write(file, doc, tie, levels, pictures, madeFrom, html))
+    ;({ text, ranges, texts } = write(file, doc, tie, levels, pictures, madeFrom, html))
     text = bom + text
-    result = check(text, ranges)
+    result = check(text, ranges, texts)
     htmlLines = htmlBlockLines(text, true)
   }
 
@@ -1371,6 +1536,11 @@ export function saveMarkdown(source: string, blocks: Block[], images: Map<string
     if (src?.k === 'text' && u.k === 'text' && src.to > src.from && lines.slice(src.from, src.to + 1).some((_, k) => sourceHtml.has(src.from + k)) && written.slice(...ranges[i]).join('\n') !== lines.slice(src.from, src.to + 1).join('\n') && unbroken(file, src, u, written.slice(...ranges[i]))) say('html', u)
     for (const e of u.extra ?? []) if (!(e === 'break' && o?.broke && asWas(u, o))) say(e, u)
   })
+  // (the text of a footnote is not edited: what the file says of it is what it said)
+  if (cited.size) {
+    const now = new Map(unitsOfSource(text).notes.map((n) => [n.mark, noteText(n)]))
+    for (const [k, u] of cited) if (now.get(read.notes[k - 1].mark) !== noteText(read.notes[k - 1])) say('footnote', u)
+  }
   // a piece of HTML cut in two, which no unit holds whole
   const whole = new Set(marks.flatMap((m) => m.shown))
   const cut = new Map<Construct, { text: string; i: number }>()

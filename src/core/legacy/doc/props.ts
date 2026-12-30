@@ -2,6 +2,9 @@
  * Character, paragraph, table and section properties of a Word binary document, and the property modifiers
  * (sprms) that build them: a style's or a run's list of sprms applied in order onto the properties it is based on.
  */
+import { NFC } from '../nfc'
+import { langTag } from '../rtf/lang'
+import type { NoteProps } from '../word'
 import { Bytes } from './bin'
 
 // ---------------------------------------------------------------- values
@@ -103,6 +106,9 @@ export interface Chp {
   specVanish: boolean
   cvUl: string
   kcd: number
+  /** language tags of the text and of its East Asian characters ('' = none) */
+  lang: string
+  langEA: string
   // per-run properties (special characters, revisions)
   spec: boolean
   pic: number
@@ -124,7 +130,7 @@ export const DEFAULT_CHP: Chp = {
   istd: 10, b: false, i: false, bCs: false, iCs: false, strike: false, dstrike: false, caps: false, smallCaps: false, vanish: false,
   outline: false, shadow: false, emboss: false, imprint: false, kul: 0, color: 'auto', hps: 20, hpsBi: 20, f0: 0, f1: 0, f2: 0, fBi: 0,
   iss: 0, pos: 0, space: 0, kern: 0, scale: 100, hl: 0, shd: '', brc: null, rtl: false, noProof: false, webHidden: false, specVanish: false,
-  cvUl: 'auto', kcd: 0, spec: false, pic: -1, ole2: false, obj: false, data: false, fldVanish: false, sym: -1, symFtc: 0,
+  cvUl: 'auto', kcd: 0, lang: '', langEA: '', spec: false, pic: -1, ole2: false, obj: false, data: false, fldVanish: false, sym: -1, symFtc: 0,
   rmIns: false, rmDel: false, ibst: 0, dttm: 0, ibstDel: 0, dttmDel: 0,
 }
 
@@ -140,6 +146,8 @@ export interface Tab {
 export interface Pap {
   istd: number
   jc: number
+  /** `jc` is a side of the page (sprmPJc80 with no sprmPJc), not of the line */
+  jcPage?: boolean
   keep: boolean
   keepNext: boolean
   pbb: boolean
@@ -200,7 +208,8 @@ export interface Tc {
   /** vertical merge: 0 none, 1 continues the cell above, 3 starts a merge */
   vm: number
   va: number
-  vertical: boolean
+  /** the text's direction (TextFlow: 0 as usual, 1 turned down, 3 turned up…) */
+  flow: number
   brc: (Brc | undefined)[]
   shd?: string
   w?: number
@@ -209,6 +218,14 @@ export interface Tc {
 
 export interface Tap {
   jc: number
+  /** the alignment counted from where the rows begin (the right side in a right-to-left table) */
+  jcLogical?: number
+  /** a table with text around it: its anchors (`pc`), its place and its distances from the text */
+  pc: number
+  xAbs: number
+  yAbs: number
+  fromText: number[]
+  noOverlap: boolean
   gapHalf: number
   rowH: number
   cantSplit: boolean
@@ -248,23 +265,28 @@ export interface Sep {
   vjc: number
   bidi: boolean
   rtlGutter: boolean
+  /** the direction of the section's text (0 as usual, 1 top to bottom…) */
+  textFlow: number
   lnnMod: number
   dxaLnn: number
   lnc: number
   lnnMin: number
   pgBrc: Brc[]
   pgbProp: number
+  /** the footnotes' and endnotes' number format, first number and restart */
+  ftn: NoteProps
+  aftn: NoteProps
 }
 
 export const defaultSep = (): Sep => ({
   bkc: 2, titlePg: false, w: 12240, h: 15840, landscape: false, left: 1800, right: 1800, top: 1440, bottom: 1440, gutter: 0, hdrTop: 720, hdrBottom: 720,
-  cols: 1, colSpace: 720, evenly: true, colW: new Map(), lBetween: false, pgnStart: 1, pgnRestart: false, nfcPgn: 0, vjc: 0, bidi: false, rtlGutter: false,
-  lnnMod: 0, dxaLnn: 0, lnc: 0, lnnMin: 0, pgBrc: [null, null, null, null], pgbProp: 0,
+  cols: 1, colSpace: 720, evenly: true, colW: new Map(), lBetween: false, pgnStart: 1, pgnRestart: false, nfcPgn: 0, vjc: 0, bidi: false, rtlGutter: false, textFlow: 0,
+  lnnMod: 0, dxaLnn: 0, lnc: 0, lnnMin: 0, pgBrc: [null, null, null, null], pgbProp: 0, ftn: {}, aftn: {},
 })
 
-export const emptyTap = (): Tap => ({ jc: 0, gapHalf: 0, rowH: 0, cantSplit: false, header: false, bidi: false, centers: [], tc: [], brc: [], widthFts: 0, width: 0, pad: [], wBefore: 0 })
+export const emptyTap = (): Tap => ({ jc: 0, gapHalf: 0, rowH: 0, cantSplit: false, header: false, bidi: false, centers: [], tc: [], brc: [], widthFts: 0, width: 0, pad: [], wBefore: 0, pc: 0, xAbs: 0, yAbs: 0, fromText: [0, 0, 0, 0], noOverlap: false })
 
-const newTc = (): Tc => ({ hm: 0, vm: 0, va: 0, vertical: false, brc: [], pad: [] })
+const newTc = (): Tc => ({ hm: 0, vm: 0, va: 0, flow: 0, brc: [], pad: [] })
 
 // ---------------------------------------------------------------- sprm iteration
 
@@ -405,6 +427,11 @@ export function applyChp(c: Chp, g: Uint8Array, style: Chp, ctx?: ChpContext): v
       case 0xca72: c.brc = brc(b, p + 1); break
       case 0x0875: c.noProof = toggle(b.u8(p), style.noProof); break
       case 0x6877: c.cvUl = cv(b, p); break
+      // (0x0400, "no proofing", names no language: the one before stays)
+      case 0x486d:
+      case 0x4873: c.lang = langTag(b.u16(p)) ?? c.lang; break
+      case 0x486e:
+      case 0x4874: c.langEA = langTag(b.u16(p)) ?? c.langEA; break
     }
   })
 }
@@ -436,13 +463,15 @@ function chgTabs(tabs: Tab[], b: Bytes, p: number, close: boolean): Tab[] {
 
 /** Applies the paragraph sprms of a grpprl. */
 export function applyPap(a: Pap, g: Uint8Array): void {
+  // (Word writes both: sprmPJc80 for old readers, sprmPJc for how the line runs)
+  let ofLine = false
   eachSprm(g, (op, b, p) => {
     if (sgc(op) !== 1) return
     switch (op) {
       case 0x4600: a.istd = b.u16(p); break
       case 0x2602: a.ilvl = Math.max(0, Math.min(8, a.ilvl + ((b.u8(p) << 24) >> 24))); break
-      case 0x2403:
-      case 0x2461: a.jc = b.u8(p); break
+      case 0x2403: if (!ofLine) (a.jc = b.u8(p)), (a.jcPage = true); break
+      case 0x2461: a.jc = b.u8(p); a.jcPage = false; ofLine = true; break
       case 0x2405: a.keep = !!b.u8(p); break
       case 0x2406: a.keepNext = !!b.u8(p); break
       case 0x2407: a.pbb = !!b.u8(p); break
@@ -547,17 +576,26 @@ export function applyTap(t: Tap, g: Uint8Array): void {
             const o = tcAt + k * 20
             const f = b.u16(o)
             tc.hm = f & 3
-            tc.vertical = !!(f & 4)
+            tc.flow = (f >> 2) & 7
             tc.vm = (f >> 5) & 3
             tc.va = (f >> 7) & 3
-            tc.brc = [0, 1, 2, 3].map((s) => brc80(b, o + 4 + s * 4))
+            // (all zero: the side is the table's to draw; only all ones says "no line")
+            tc.brc = [0, 1, 2, 3].map((s) => (b.u32(o + 4 + s * 4) ? brc80(b, o + 4 + s * 4) : undefined))
           }
           t.tc.push(tc)
         }
         break
       }
-      case 0x5400:
-      case 0x548a: t.jc = b.u16(p) & 3; break
+      case 0x5400: t.jc = b.u16(p) & 3; break
+      case 0x548a: t.jc = t.jcLogical = b.u16(p) & 3; break
+      case 0x360d: t.pc = b.u8(p); break
+      case 0x940e: t.xAbs = b.i16(p); break
+      case 0x940f: t.yAbs = b.i16(p); break
+      case 0x9410: t.fromText[0] = b.i16(p); break
+      case 0x9411: t.fromText[1] = b.i16(p); break
+      case 0x941e: t.fromText[2] = b.i16(p); break
+      case 0x941f: t.fromText[3] = b.i16(p); break
+      case 0x3465: t.noOverlap = !!b.u8(p); break
       case 0x9601: dxaLeft = b.i16(p); break
       case 0x9602: t.gapHalf = b.i16(p); break
       case 0x3403:
@@ -619,6 +657,9 @@ export function applyTap(t: Tap, g: Uint8Array): void {
         if (tc) tc.vm = b.u8(p + 2) & 3
         break
       }
+      case 0x7629:
+        for (const tc of cells(b.u8(p), b.u8(p + 1))) tc.flow = b.u16(p + 2) & 7
+        break
       case 0xd62c:
         for (const tc of cells(b.u8(p + 1), b.u8(p + 2))) tc.va = b.u8(p + 3) & 3
         break
@@ -732,6 +773,7 @@ export function applySep(s: Sep, g: Uint8Array): void {
       case 0x9024: s.bottom = b.i16(p); break
       case 0xb025: s.gutter = b.u16(p); break
       case 0x3228: s.bidi = !!b.u8(p); break
+      case 0x5033: s.textFlow = b.u16(p); break
       case 0x322a: s.rtlGutter = !!b.u8(p); break
       case 0x702b:
       case 0x702c:
@@ -742,6 +784,16 @@ export function applySep(s: Sep, g: Uint8Array): void {
       case 0xd236:
       case 0xd237: s.pgBrc[op - 0xd234] = brc(b, p + 1); break
       case 0x522f: s.pgbProp = b.u16(p); break
+      case 0x303c:
+      case 0x303e: {
+        const notes = op === 0x303c ? s.ftn : s.aftn
+        notes.restart = (['continuous', 'eachSect', 'eachPage'] as const)[b.u8(p)]
+        break
+      }
+      case 0x503f: s.ftn.start = b.u16(p); break
+      case 0x5041: s.aftn.start = b.u16(p); break
+      case 0x5040: s.ftn.fmt = NFC[b.u16(p)]; break
+      case 0x5042: s.aftn.fmt = NFC[b.u16(p)]; break
     }
   })
 }

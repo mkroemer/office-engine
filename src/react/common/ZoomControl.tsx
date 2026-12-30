@@ -1,5 +1,5 @@
 import { Icon } from '../edit/Toolbar'
-import { formatNumber, useStrings } from '../strings'
+import { formatNumber, langOf, useStrings } from '../strings'
 
 export type Zoom = number | 'fit'
 
@@ -17,7 +17,7 @@ export function ZoomControl({ zoom, effective, onChange }: { zoom: Zoom; effecti
   }
   const t = useStrings()
   return (
-    <div className="de-zoom" role="group" aria-label={t.zoom.group}>
+    <div className="de-zoom" lang={langOf(t)} role="group" aria-label={t.zoom.group}>
       <button type="button" aria-label={t.zoom.out} onClick={() => step(-1)}>
         <Icon name="zoomOut" size={16} />
       </button>

@@ -3,7 +3,8 @@
  * lose: the metadata of a rich value (`vm`: a picture in a cell, a linked data type), the runs and the phonetic
  * guides of an inline string, a what-if data table (`<f t="dataTable">`), and the flags of a formula that ask to be
  * computed on every pass (`ca`, `aca`, `bx`). They are read with the cell (`SheetHandler`) and written back with it
- * (`cellXml`), for the cells that were not given another value.
+ * (`cellXml`), for the cells that were not given another value. So is, of a text file, the decimal mark of a number
+ * that is not the one of the file (`FormReader`).
  */
 import { escAttr } from '../raw'
 import { shiftSqref, type Shift } from './follow'
@@ -21,6 +22,32 @@ export interface CellXtra {
   f?: string
   /** the attributes of `<f t="dataTable" …/>`: the cell is a what-if data table, its formula has no text */
   dt?: Record<string, string>
+  /** the decimal mark the number has in the text file, where the file's own is the other one: a CSV is written with it */
+  mark?: '.' | ','
+}
+
+/** the extras by cell key, which knows where the data tables among them are: asked at every edit */
+export class XtraMap extends Map<number, CellXtra> {
+  // (no initializer: a map made from entries sets them before the fields are there)
+  declare tables?: Set<number>
+  override set(key: number, x: CellXtra): this {
+    if (x.dt) (this.tables ??= new Set()).add(key)
+    else this.tables?.delete(key)
+    return super.set(key, x)
+  }
+  override delete(key: number): boolean {
+    this.tables?.delete(key)
+    return super.delete(key)
+  }
+  override clear(): void {
+    this.tables?.clear()
+    super.clear()
+  }
+}
+
+/** the extras that are data tables, by cell key */
+export function* dataTables(map: Map<number, CellXtra>): Generator<[number, CellXtra]> {
+  for (const key of (map as XtraMap).tables ?? []) yield [key, map.get(key)!]
 }
 
 /** attributes of `<c>` kept with the value: the metadata record of a rich value, and whether the phonetic guides show */
@@ -48,8 +75,8 @@ export function isXml(raw: string, P: string): string {
 
 /**
  * `<f t="dataTable" …/>` of a cell, where the rows / columns that moved since the file was read (`shifts`) put it: the
- * cells of the table (`ref`) and its input cells (`r1`, `r2`) follow them. '' when one of them was deleted (what a
- * table has lost an input cell of is not a table: the cell keeps its value).
+ * cells of the table (`ref`) and its input cells (`r1`, `r2`) follow them. An input cell that was deleted is said so
+ * (`del1`, `del2`), as Excel does: the table is still one. '' when all of its cells were deleted.
  */
 export function dataTableXml(dt: Record<string, string>, shifts: Shift[], P: string): string {
   let attrs = ''
@@ -57,8 +84,9 @@ export function dataTableXml(dt: Record<string, string>, shifts: Shift[], P: str
     let value = v
     if (shifts.length && (k === 'ref' || k === 'r1' || k === 'r2')) {
       const moved = shiftSqref(v, shifts)
-      if (moved === null) return ''
-      value = moved
+      if (moved !== null) value = moved
+      else if (k === 'ref') return ''
+      else if (!(`del${k[1]}` in dt)) attrs += ` del${k[1]}="1"`
     }
     attrs += ` ${k}="${escAttr(value)}"`
   }

@@ -86,7 +86,7 @@ const LIMITS: [string, string][] = [
   ['TO_DATE TO_DOLLARS TO_PERCENT TO_PURE_NUMBER', 'give the number as it is: how a cell shows it is the cell\'s format'],
   ['CELL', '`address`, `col`, `row`, `contents`, `type`, `format`, `color`, `parentheses`, `prefix`, `protect`, `width`; `filename` is empty'],
   ['GETPIVOTDATA', 'reads the values a pivot table of the file shows (the engine does not compute pivot tables)'],
-  ['SUBTOTAL AGGREGATE', 'a row hidden inside the range of a filter (the sheet\'s or a table\'s) counts as filtered out; hiding rows does not by itself compute the formulas again'],
+  ['SUBTOTAL AGGREGATE', 'a row hidden inside the range of a filter (the sheet\'s or a table\'s) counts as filtered out'],
   ['BESSELI BESSELJ BESSELK BESSELY', 'computed to full precision: the examples of the help center show the fewer digits of older versions of Excel'],
 ]
 
@@ -231,7 +231,7 @@ function report(): string {
   out.push(
     `The engine computes **${count(all)}** of them${extra.length ? ` (and ${code(extra)}, which neither list names)` : ''}; **${missing.length}** are missing${
       missing.length === missing.length - reachable.length ? ', all of them out of reach (see below)' : ''
-    }. A formula that uses a missing one is not computed: it keeps the value the file holds, which no longer follows the cells it reads, and shows \`#NAME?\` when typed in the editor.`,
+    }. A formula that calls a function the engine does not have is not computed: a function not known here may be a macro's or an add-in's, so its cell keeps the value it holds, and a formula typed with it shows \`#NAME?\`.`,
     '',
   )
   if (reachable.length) {

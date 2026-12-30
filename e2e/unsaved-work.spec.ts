@@ -109,7 +109,10 @@ const callSave = (v: Viewer) =>
   })
 const saves = (v: Viewer, n: number) => v.page.waitForFunction((n) => window.__saves.length >= n, n)
 const letSave = (v: Viewer, i: number, error?: string) => v.page.evaluate(([i, error]) => window.__saves[i].done(error), [i, error] as const)
-const said = async (v: Viewer) => {
+/** what the calls said, once no more than `waiting` of them wait */
+const said = async (v: Viewer, waiting = 0) => {
+  await v.page.waitForFunction((n) => window.__said.filter((x) => x === 'waiting').length <= n, waiting, { timeout: 15_000 }).catch(() => {})
+  // (one that settles too early would by then)
   await v.page.waitForTimeout(150)
   return v.page.evaluate(() => window.__said)
 }
@@ -427,7 +430,7 @@ describe('controller.save() (#426)', () => {
     await typed(v)
     await callSave(v)
     await saves(v, 1)
-    expect(await said(v)).toEqual(['waiting'])
+    expect(await said(v, 1)).toEqual(['waiting'])
     await letSave(v, 0, 'disk full')
     expect(await said(v)).toEqual(['disk full'])
     expect((await state(v)).dirty).toBe(true)
@@ -442,7 +445,7 @@ describe('controller.save() (#426)', () => {
     await callSave(v)
     await saves(v, 1)
     await callSave(v)
-    expect(await said(v)).toEqual(['waiting', 'waiting'])
+    expect(await said(v, 2)).toEqual(['waiting', 'waiting'])
     await letSave(v, 0)
     expect(await said(v)).toEqual(['stored', 'stored'])
     expect(await v.page.evaluate(() => window.__saves.length)).toBe(1)
@@ -455,7 +458,7 @@ describe('controller.save() (#426)', () => {
     await callSave(v)
     await letSave(v, 1)
     await saves(v, 3)
-    expect(await said(v)).toEqual(['stored', 'stored', 'stored', 'waiting', 'waiting'])
+    expect(await said(v, 2)).toEqual(['stored', 'stored', 'stored', 'waiting', 'waiting'])
     await letSave(v, 2)
     expect(await said(v)).toEqual(['stored', 'stored', 'stored', 'stored', 'stored'])
     expect(await v.page.evaluate(() => window.__saves.length)).toBe(3)

@@ -67,7 +67,7 @@ export async function drawing(o: Opened, { rows = 0, cols = 0, hiddenRows = [], 
   for (const c of hiddenCols) colAxis.set(c, 0)
   const meta = (await o.engine.call('xlsx.load' as any, [0])) as WorkbookMeta
   const styles = wb.styles.xfs.map((x) => x.css)
-  const out = await sheetPrintable(client, () => 0, { rows, cols, rowAxis, colAxis, merges, colStyles, gridLines, done: true }, { ...meta, styles, formats: wb.styles.xfs.map((x) => x.numFmt), baseFont: {} }, en)
+  const out = await sheetPrintable(client, () => 0, { rows, cols, rowAxis, colAxis, merges, colStyles, gridLines, done: true }, { ...meta, sheets: [], styles, formats: wb.styles.xfs.map((x) => x.numFmt), baseFont: {} }, en)
   const web = new Map<string, string>()
   const html = renderToStaticMarkup(out.node as any)
   let r = 0

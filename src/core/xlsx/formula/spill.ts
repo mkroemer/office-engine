@@ -29,9 +29,12 @@ const ARRAYS = new Set(
 )
 
 /**
- * The parameters Excel's file format gives the class of arrays (`A`): Apache POI's table of the functions,
- * poi/src/main/resources/org/apache/poi/ss/formula/function/functionMetadata.txt. The functions that came after the
- * table take what Microsoft's page of each says they do, the arrays of their older forms (COVARIANCE.P of COVAR).
+ * The parameters that take arrays. Two public tables say what class Excel's file format gives each: Apache POI's
+ * (poi/src/main/resources/org/apache/poi/ss/formula/function/functionMetadata.txt, class `A`) and LibreOffice's import
+ * and export of the format (sc/source/filter/excel/xlformula.cxx). The fits (LINEST, TREND, GROWTH, LOGEST,
+ * FREQUENCY) are references in the first and arrays in the second, which is followed. Neither says anything of the
+ * functions that were add-ins (GCD, XNPV…): their lists are taken whole, as before. The functions that came after the
+ * tables take what Microsoft's page of each says they do, the arrays of their older forms (COVARIANCE.P of COVAR).
  */
 const ARRAY_PARAMS: Record<string, (i: number) => boolean> = Object.fromEntries(
   (
@@ -42,6 +45,14 @@ const ARRAY_PARAMS: Record<string, (i: number) => boolean> = Object.fromEntries(
       ['TTEST T.TEST PROB', (i: number) => i < 2],
       ['FORECAST FORECAST.LINEAR', (i: number) => i > 0],
       ['IRR MIRR', (i: number) => i === 0],
+      ['FREQUENCY', () => true],
+      ['LINEST LOGEST', (i: number) => i < 2],
+      ['TREND GROWTH', (i: number) => i < 3],
+      ['GCD LCM MULTINOMIAL IMSUM IMPRODUCT', () => true],
+      ['XNPV', (i: number) => i > 0],
+      ['XIRR', (i: number) => i < 2],
+      ['FVSCHEDULE', (i: number) => i === 1],
+      ['SERIESSUM', (i: number) => i === 3],
     ] as const
   ).flatMap(([names, is]) => names.split(' ').map((n) => [n, is])),
 )
@@ -69,6 +80,24 @@ function arrayParam(name: string, i: number, args: Ast[]): boolean {
   }
   return false
 }
+
+/**
+ * The functions newer than the format's table that work on arrays: what a formula without the mark gives them is taken
+ * whole. (Excel marks the formulas it writes with them; a file of another writer may not.)
+ */
+const NEWER_ARRAYS = new Set(
+  'FILTER SORT SORTBY UNIQUE CHOOSECOLS CHOOSEROWS HSTACK VSTACK TOCOL TOROW WRAPCOLS WRAPROWS TAKE DROP EXPAND TRIMRANGE GROUPBY PIVOTBY MAP REDUCE SCAN BYROW BYCOL ARRAYFORMULA FLATTEN ARRAY_CONSTRAIN SORTN QUERY'.split(' '),
+)
+
+/** whether the older formula language takes an array for argument `i` when it computes a formula of a file */
+export function takesArrays(name: string, i: number, args: Ast[]): boolean {
+  // (N and T take a reference, and give its first cell)
+  if (name === 'N' || name === 'T' || NEWER_ARRAYS.has(name) || (name === 'XLOOKUP' && (i === 1 || i === 2)) || (name === 'XMATCH' && i === 1)) return true
+  return arrayParam(name, i, args)
+}
+
+/** what Google Sheets writes for a function Excel does not have, inside an IFERROR with the value it computed */
+export const PLACEHOLDER = '__XLUDF.DUMMYFUNCTION'
 
 /** the functions that compute their arguments only when they take them: which of those take one value */
 const CHOOSING: Record<string, (i: number, n: number) => boolean> = {
@@ -211,7 +240,8 @@ function kindOf(ast: Ast, walk: Walk, scope: ReadonlyMap<string, Kind>, inArray:
       return most([taken(go(ast.left)), taken(go(ast.right))])
     case 'call': {
       const { name, args } = ast
-      if (name === 'ISOMITTED') return ONE
+      // (the placeholder is an error, one value, not a function that may give anything)
+      if (name === 'ISOMITTED' || name === PLACEHOLDER) return ONE
       if (name === 'SINGLE') {
         args.forEach(go)
         return ONE

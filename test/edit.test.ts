@@ -646,7 +646,7 @@ describe('xlsx row heights', () => {
     expect(new Map<number, number>(undo.layout.rowSizes).get(0)).toBe(title)
   })
 
-  test('text with line breaks: the cell wraps and its row grows to show every line, undone in one step', async () => {
+  test('text with line breaks: the cell wraps, its row is given no height and so follows it (#726), undone in one step', async () => {
     const mem = new Blob([await Bun.file(S('sample.xlsx')).arrayBuffer()])
     const { engine, cell } = await openXlsx(mem)
     const rowPx = (res: any, r: number) => new Map<number, number>(res.layout?.rowSizes).get(r)
@@ -654,9 +654,9 @@ describe('xlsx row heights', () => {
     const res: any = await engine.call('xlsx.set', [0, [{ r: 70, c: 9, input: 'one\ntwo\nthree' }, { r: 71, c: 9, input: 'plain' }]])
     expect(res.styles.map((x: any) => x.css.whiteSpace)).toEqual(['pre-wrap'])
     expect((await cell(70, 9))[2]).toBe(res.styles[0].index)
-    expect(rowPx(res, 70)).toBe(60)
+    expect(rowPx(res, 70)).toBeUndefined()
     expect(rowPx(res, 71)).toBeUndefined()
-    // the same style again, a row already tall enough: nothing new
+    // the same style again: nothing new
     const again: any = await engine.call('xlsx.set', [0, [{ r: 70, c: 10, input: 'a\nb' }]])
     expect(again.styles).toBeUndefined()
     expect(again.layout).toBeUndefined()
@@ -681,16 +681,16 @@ describe('xlsx row heights', () => {
     expect(re.info.xlsx!.styles[(await re.cell(75, 9))[2]].whiteSpace).toBe('pre-wrap')
     const sizes = new Map<number, number>()
     for (const e of re.events) if (e.event === 'xlsx:progress' && e.data.sheet === 0) for (const [r, px] of e.data.rowSizes) sizes.set(r, px)
-    expect(sizes.get(70)).toBe(60)
+    expect(sizes.has(70)).toBe(false)
     expect(sizes.has(75)).toBe(false)
 
-    // one undo: the text, the wrap and the row height
+    // one undo: the text and the wrap
     for (let i = 0; i < 3; i++) await engine.call('xlsx.undo', [])
     const undone: any = await engine.call('xlsx.undo', [])
     expect(rowPx(undone, 70)).toBeUndefined()
     expect(await cell(70, 9)).toBeUndefined()
     const redone: any = await engine.call('xlsx.redo', [])
-    expect(rowPx(redone, 70)).toBe(60)
+    expect(rowPx(redone, 70)).toBeUndefined()
     expect((await cell(70, 9))[1]).toBe('one\ntwo\nthree')
   })
 })

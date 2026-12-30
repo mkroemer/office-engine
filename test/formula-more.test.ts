@@ -1,6 +1,7 @@
 /** The math, text, date, lookup, information, aggregate and Google Sheets functions added for the function coverage. */
 import { describe, expect, test } from 'bun:test'
-import { colIndex, evaluateArray, evaluateDynamic, evaluateFormula, FormulaError, parseFormula, type CellProvider, type ErrorCode, type PivotInfo, type Value } from '../src/core/xlsx/formula'
+import { colIndex, evaluate, evaluateArray, evaluateDynamic, evaluateFormula, evaluateRange, FormulaError, parseFormula, type CellProvider, type ErrorCode, type PivotInfo, type Value } from '../src/core/xlsx/formula'
+import { getDate1904, getDayFirst, isoToSerial, setDate1904, setDayFirst } from '../src/core/xlsx/formula/dates'
 
 type Sheets = Record<string, Record<string, Value>>
 
@@ -559,6 +560,166 @@ describe('FORECAST.ETS', () => {
     expect(f('FORECAST.ETS(20,B1:B24,A1:A24)')).toEqual(E('#NUM!'))
     expect(f('FORECAST.ETS(25,B1:B24,A1:A20)')).toEqual(E('#N/A'))
     expect(f('FORECAST.ETS.CONFINT(25,B1:B24,A1:A24,1.5)')).toEqual(E('#NUM!'))
+  })
+})
+
+// (`5/12/2026` is a day in either order; a text that is one with the day first only says how its formula is written)
+describe('the order of day and month in the texts of a formula', () => {
+  const p = makeProvider({
+    Sheet1: {
+      // 15 January, 5 December, 20 December and 12 May 2026
+      A2: 46037, A3: 46361, A4: 46376, A5: 46154, B2: 100, B3: 1000, B4: 2000, B5: 50,
+      F1: '05/12/2026', F2: '25/12/2026', F3: '12/25/2026', F4: '=DATEVALUE("05/12/2026")',
+    },
+  })
+  const f = (text: string, provider = p) => evaluateFormula(text, { provider, sheet: 'Sheet1', r: 9, c: 9 })
+  const day = (text: string) => f(`TEXT(${text},"yyyy-mm-dd hh:mm")`)
+
+  test('a date that is one with the day first only is read so, and those beside it in the formula with it', () => {
+    expect(f('SUMIFS(B2:B5,A2:A5,">=01/12/2026",A2:A5,"<=31/12/2026")')).toBe(3000)
+    expect(f('COUNTIFS(A2:A5,">= 01-12-26",A2:A5,"< 31-12-2026 23:59")')).toBe(2)
+    expect(f('SUMIF(A2:A5,"20/12/2026",B2:B5)')).toBe(2000)
+    expect(f('SUMIF(A2:A5,"<>20/12/2026",B2:B5)')).toBe(1150)
+    expect(f('SUM(SUMIF(A2:A5,{"05/12/2026","20/12/2026"},B2:B5))')).toBe(3000)
+    expect(f('MONTH("25/12/2026")')).toBe(12)
+    expect(f('"25/12/2026"-"05/12/2026"')).toBe(20)
+    expect(f('LAMBDA(d,MONTH(d))("25/12/2026")')).toBe(12)
+    expect(day('DATEVALUE("25-12-2026")')).toBe('2026-12-25 00:00')
+    expect(day('"25/12/2026 2:30 PM"+0')).toBe('2026-12-25 14:30')
+    // (the texts of cells it reads too; a formula it reads keeps its own order)
+    expect(day('IF(TRUE,F1+0,"25/12/2026")')).toBe('2026-12-05 00:00')
+    expect(day('IF(TRUE,F4,"25/12/2026")')).toBe('2026-05-12 00:00')
+    expect(day('IF("25/12/2026"+0,F4,0)+F1-F4')).toBe('2026-12-05 00:00')
+  })
+
+  test('any other formula reads the month first, as Excel does where it is written so', () => {
+    expect(day('DATEVALUE("8/22/2011")')).toBe('2011-08-22 00:00')
+    expect(day('DATEVALUE("05/12/2026")')).toBe('2026-05-12 00:00')
+    expect(f('SUMIFS(B2:B5,A2:A5,">=05/12/2026",A2:A5,"<=12/31/2026")')).toBe(3050)
+    // one of each: the formula tries both orders itself
+    expect(day('IFERROR(DATEVALUE("31/12/2026"),DATEVALUE("12/31/2026"))')).toBe('2026-12-31 00:00')
+    // (nothing says how these are meant: another day of no year, a year of two digits, no day at all, a text of a cell)
+    for (const x of ['DATEVALUE("25/12")', 'DATEVALUE("25/12/26")', 'DATEVALUE("31/02/2026")', 'DATEVALUE("25/13/2026")', 'DATEVALUE("25/12/2026 25:61")', 'DATEVALUE("25.12.2026")', 'DATEVALUE(F2)']) expect([x, f(x)]).toEqual([x, E('#VALUE!')])
+    expect(day('F3+0')).toBe('2026-12-25 00:00')
+    // a lookup compares, it reads no date in a text
+    expect(f('MATCH("20/12/2026",A2:A5,0)')).toEqual(E('#N/A'))
+  })
+
+  test('the same where the workbook counts its days from 1904', () => {
+    const mac = makeProvider({ Sheet1: {} }, { date1904: true })
+    expect(f('DATEVALUE("25/12/2026")', mac)).toBe(46381 - 1462)
+    expect(f('"25/12/2026"-"05/12/2026"', mac)).toBe(20)
+    // (31 December 1899 is no day there: the same parsed formula is read by each workbook's own)
+    const both = parseFormula('IF("31/12/1899"="",0,DATEVALUE("05/12/2026"))')
+    for (const [provider, want] of [[mac, 46154 - 1462], [p, 46361], [mac, 46154 - 1462]] as const) expect(evaluate(both, { provider, sheet: 'Sheet1', r: 9, c: 9 })).toBe(want)
+  })
+
+  test('wherever in the formula the date stands', () => {
+    expect(f('--"25/12/2026"')).toBe(46381)
+    expect(f('DATEVALUE("25/12/2026 ")')).toBe(46381)
+    expect(f('LAMBDA(d,d+DATEVALUE("25/12/2026"))(0)')).toBe(46381)
+    // (one of each: the month first, whichever is read)
+    expect(f('DAY("12/25/2026")+IFERROR(DAY("25/12/2026"),0)')).toBe(25)
+    const range = (text: string) => evaluateRange(parseFormula(text), { provider: p, sheet: 'Sheet1', r: 9, c: 9 })?.r0
+    expect(range('INDIRECT("A"&MONTH("25/12/2026"))')).toBe(11)
+  })
+
+  test('a defined name and a LAMBDA read their own dates, whatever those of the formula that uses them', () => {
+    const DEFS: Record<string, string> = {
+      Cutoff: 'DATEVALUE("12/25/2026")', Start: 'DATEVALUE("05/12/2026")', Last: 'SUMIFS(Sheet1!$B$2:$B$5,Sheet1!$A$2:$A$5,">=10/01/2026",Sheet1!$A$2:$A$5,"<=12/31/2026")',
+      December: 'SUMIFS(Sheet1!$B$2:$B$5,Sheet1!$A$2:$A$5,">=01/12/2026",Sheet1!$A$2:$A$5,"<=31/12/2026")', Both: 'Cutoff+DAY("25/12/2026")',
+      ToFr: 'LAMBDA(x,TEXT(DATEVALUE("12/25/2026")+x,"yyyy-mm-dd"))', Uk: 'LAMBDA(x,DATEVALUE("25/12/2026")+x)', Apply: 'LAMBDA(g,g(0)+0*DATEVALUE("12/25/2026"))', Read: 'LAMBDA(g,g("05/12/2026")+0*DATEVALUE("25/12/2026"))',
+      
+      ToMonth: 'LAMBDA(d,MONTH(DATEVALUE(d)))', Alias: 'ToMonth', ToDate: 'LAMBDA(d,DATEVALUE(d))', CountFrom: 'LAMBDA(r,COUNTIF(r,From))', Us: 'ToDate("05/12/2026")', Due: 'DATEVALUE(Sheet1!$F$1)', DueUs: 'DATEVALUE(Sheet1!$F$3)', Next: 'Due+1', Later: 'Due+0*DATEVALUE("25/12/2026")',
+      From: '">=01/12/2026"', Until: '"<=31/12/2026"', UsUntil: '"<=12/31/2026"', Same: 'Until', Here: 'Until', Loop: 'Loop',
+      // (what is no other day in the other order says none: a default, a year begun, a text that is no date)
+      Else: 'LAMBDA(d,IFERROR(DATEVALUE(d),DATEVALUE("1/1/2000")))', Empty: 'LAMBDA(d,IF(d="",DATEVALUE("01/01/1900"),DATEVALUE(d)))', Batch: 'LAMBDA(d,IF(d="01/02/2026 batch",0,DATEVALUE(d)))',
+      Short: 'LAMBDA(d,DATEVALUE(d)+0*DATEVALUE("5/12/26"))', Two: '{">=20/12/2026",">=31/12/2026"}', Long: 'Long1', ...Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`Long${i + 1}`, i < 29 ? `Long${i + 2}` : '"<=31/12/2026"'])),
+      Hidden: 'LAMBDA(Until,DATEVALUE(Until))',
+    }
+    const defs = Object.fromEntries(Object.entries(DEFS).map(([k, x]) => [k.toLowerCase(), parseFormula(x)]))
+    const named = { ...p, name: (n: string, sheet?: string) => (sheet === 'Other' && n === 'From' ? defs.until : n === 'Here' && sheet !== 'Sheet1' ? undefined : defs[n.toLowerCase()]) }
+    const DAY = '"31/12/2026"'
+    for (const [text, want] of [
+      ['Cutoff', 46381], [`IF(F2<>${DAY},Cutoff,0)`, 46381], ['Start', 46154], [`IF(F2<>${DAY},Start,0)`, 46154], [`LET(d,Start,IF(F2<>${DAY},d,0))`, 46154], ['Last', 3000], [`IF(F2<>${DAY},Last,0)`, 3000],
+      // (and what is read after the name, by the formula again)
+      [`Cutoff*0+DATEVALUE(${DAY})`, 46387], ['December', 3000], ['IF(F2<>"12/31/2026",December,0)', 3000], ['Both', 46406],
+      ['ToFr(0)', '2026-12-25'], ['ToFr(0)&" "&DAY("31/12/2026")', '2026-12-25 31'], [`IF(${DAY}="",0,ToFr(0))`, '2026-12-25'], ['Uk(1)', 46382], ['Uk(1)+0*DAY("12/25/2026")', 46382],
+      [`SUM(MAP({0,1},Uk))+0*DAY("12/25/2026")`, 92763],
+      // a LAMBDA written in the formula and called in a name, and a function of the engine, which reads as where it is called
+      ['Apply(LAMBDA(x,x+DATEVALUE("25/12/2026")))', 46381], ['Read(LAMBDA(x,DATEVALUE(x)))', 46361], ['Read(LAMBDA(x,DATEVALUE(x)+0*DAY("5/12/2026")))', 46154], ['Read(DATEVALUE)', 46361],
+      // a LAMBDA without a date of its own reads what it is given as the formula that calls it
+      ...['"25/12/2026"', '"12/25/2026"'].flatMap((d) => ['ToMonth', 'Alias', 'LAMBDA(g,g)(ToMonth)'].map((n) => [`${n}(${d})`, 12] as const)),
+      ...['MAP({"25/12/2026","20/11/2026"},ToMonth)', 'MAP({"25/12/2026","20/11/2026"},Alias)', 'BYROW({"25/12/2026";"20/11/2026"},ToMonth)', 'MAP({"12/25/2026","11/20/2026"},ToMonth)'].map((x) => [`SUM(${x})`, 23] as const),
+      ['ToDate(F1)', 46154], [`IF(F2<>${DAY},ToDate(F1),0)`, 46361], [`IF(F2<>${DAY},DATEVALUE(F1),0)`, 46361], ['Read(ToDate)', 46361], [`IF(F2<>${DAY},Us,0)`, 46154],
+      // a name that computes has one value in every formula, also of a text in a cell
+      ...['Due', 'DueUs', 'Next'].flatMap((n, i) => [n, `IF(F2<>${DAY},${n},0)`, `IF(F2<>"12/31/2026",${n},0)`].map((x) => [x, [46154, 46381, 46155][i]] as const)), ['Later', 46154],
+      ...['Else', 'Empty', 'Batch'].map((n) => [`${n}("25/12/2026")`, 46381] as const), ['IFERROR(Short("25/12/2026"),0)', 0], ['Short("05/12/2026")+0*DAY("25/12/2026")', 46154],
+      // what LET and LAMBDA name is theirs, whatever the workbook calls so
+      ['LET(Until,"05/12/2026",DATEVALUE(Until))', 46154], ['LET(x,1,Until,"05/12/2026",y,DATEVALUE(Until),y)', 46154], ['LAMBDA(Until,DATEVALUE(Until))("05/12/2026")', 46154], ['LAMBDA(x,[Until],DATEVALUE(Until)+x)(0,"05/12/2026")', 46154],
+      ['Hidden("05/12/2026")', 46154], ['Hidden("05/12/2026")+0*DAY("25/12/2026")', 46361], ['LET(Until,DATEVALUE("05/12/2026")&Until,LEFT(Until,5))', '46361'], ['LET(Until,1,Until)+COUNTIF(A2:A5,From)+0*LEN(Until)', 3],
+      // (but written with its sheet it is the one of the workbook)
+      ['LET(Until,"05/12/2026",DATEVALUE(Until)+0*LEN(Sheet1!Until))', 46361], ['LET(Until,"05/12/2026",DATEVALUE(Until)+0*LEN(Until))', 46154],
+      // a name that is only a text is one of the formula's own
+      ['SUM(COUNTIFS(A2:A5,">=01/12/2026",A2:A5,Two))', 1], ['COUNTIFS(A2:A5,">=01/12/2026",A2:A5,Long)', 2], ['COUNTIFS(A2:A5,">=01/12/2026",A2:A5,Other!From)', 2], ['COUNTIFS(A2:A5,">=01/12/2026",A2:A5,Here)', 2],
+      ['SUMIFS(B2:B5,A2:A5,From,A2:A5,"<=31/12/2026")', 3000], ['SUMIFS(B2:B5,A2:A5,">=01/12/2026",A2:A5,Same)', 3000], [`IF(F2<>${DAY},SUMIFS(B2:B5,A2:A5,UsUntil),0)`, 3150], ['COUNTIF(A2:A5,From)', 4], ['CountFrom(A2:A5)+0*DAY("25/12/2026")', 4],
+    ] as const) expect([text, f(text, named as typeof p)]).toEqual([text, want])
+    expect(f('Loop+DATEVALUE("05/12/2026")', named as typeof p)).toEqual(E('#NUM!'))
+    expect(getDayFirst()).toBe(false)
+  })
+
+  test('a date of a cell in the file (ISO) is not read by the order of a formula, nor does it change that', () => {
+    setDayFirst(true)
+    try {
+      expect(isoToSerial('05/12/2026', false)).toBe(46154)
+      expect(getDayFirst()).toBe(true)
+    } finally {
+      setDayFirst(false)
+    }
+  })
+
+  test('a formula that runs out of stack leaves nothing set', () => {
+    const mac = makeProvider({ Sheet1: {} }, { date1904: true })
+    const asts = Array.from({ length: 200 }, () => parseFormula('"25/12/2026"' + '&1'.repeat(4000)))
+    let up = 0
+    let left = 0
+    const go = (): void => {
+      try {
+        go()
+      } catch (e) {
+        if (!(e instanceof RangeError)) throw e
+      }
+      const ast = up++ % 40 ? undefined : asts.pop()
+      if (!ast) return
+      try {
+        evaluate(ast, { provider: mac, sheet: 'Sheet1', r: 9, c: 9 })
+      } catch {
+        // (not even the call has room)
+      }
+      if (!getDate1904() && !getDayFirst()) return
+      left++
+      setDate1904(false)
+      setDayFirst(false)
+    }
+    go()
+    expect([asts.length, left]).toEqual([0, 0])
+  })
+})
+
+describe('range functions and errors', () => {
+  test('an error argument of a range function is the result, not a one-cell range', () => {
+    expect(ev('COUNTIF(#REF!,"x")')).toEqual(E('#REF!'))
+    expect(ev('COUNTIFS(#REF!,"x")')).toEqual(E('#REF!'))
+    expect(ev('SUMIF(#REF!,"x",C2:C5)')).toEqual(E('#REF!'))
+    expect(ev('SUMIFS(#REF!,#REF!,">150")')).toEqual(E('#REF!'))
+    expect(ev('AVERAGEIF(#REF!,"x",C2:C5)')).toEqual(E('#REF!'))
+    expect(ev('IFERROR(COUNTIF(#REF!,"x"),"gone")')).toBe('gone')
+    expect(ev('MATCH("x",#REF!,0)')).toEqual(E('#REF!'))
+    expect(ev('XMATCH("x",#REF!)')).toEqual(E('#REF!'))
+    expect(ev('XLOOKUP("x",#REF!,C2:C5,"none")')).toEqual(E('#REF!'))
+    expect(ev('IFNA(MATCH("x",#REF!,0),"not in the list")')).toEqual(E('#REF!'))
+    // An error inside a real range still just does not match.
+    expect(ev('COUNTIF(E1:E4,"x")')).toBe(0)
   })
 })
 

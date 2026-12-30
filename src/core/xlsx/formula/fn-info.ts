@@ -176,7 +176,7 @@ export const INFO: Record<string, FnDef> = {
   FORMULATEXT: A(1, 1, ([v], ev) => {
     const ref = cellOf(v)
     const f = ev.provider.formula?.(ref.sheet, ref.r0, ref.c0)
-    if (f === undefined) throw ERR.NA
+    if (f === undefined || ev.provider.formulaHidden?.(ref.sheet, ref.r0, ref.c0)) throw ERR.NA
     return '=' + stripFunctionPrefixes(f)
   }),
   ISREF: A(1, 1, ([v]) => v instanceof RangeV || v instanceof UnionV),

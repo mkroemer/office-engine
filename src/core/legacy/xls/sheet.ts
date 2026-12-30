@@ -2,9 +2,10 @@
  * A worksheet substream (BOF … EOF) read into a sheet model: cells with their values, formulas and formats, rows,
  * columns, merged cells, the sheet view (frozen panes, gridlines, zoom), page setup, hyperlinks and comments.
  */
+import { readAutoFilter, readAutoFilter12, type XlsColumnFilter } from './filter'
 import { colName } from '../../xlsx/workbook'
 import { ERRORS, Parts, R, rkValue, str8At } from './biff'
-import { readAnchor, type Anchor, type SheetChart } from './drawing'
+import { Shapes, type Anchor, type SheetChart } from './drawing'
 import type { FormulaEnv } from './formula'
 import type { Palette, XlsxStyles } from './styles'
 
@@ -132,6 +133,8 @@ export interface SheetModel {
   colBreaks: number[]
   /** AutoFilter buttons are shown (the range is the sheet's _FilterDatabase name) */
   autoFilter: boolean
+  /** the criteria of its columns */
+  filters: XlsColumnFilter[]
   /** embedded charts (BIFF8) */
   charts: SheetChart[]
 }
@@ -267,6 +270,7 @@ export function readSheet(env: SheetEnv, data: Uint8Array, start: number): Sheet
     rowBreaks: [],
     colBreaks: [],
     autoFilter: false,
+    filters: [],
     charts: [],
   }
   const { cr, cc, cx, ck, cv, rows, cols, merges, shared, arrays, links, notes } = m
@@ -283,6 +287,7 @@ export function readSheet(env: SheetEnv, data: Uint8Array, start: number): Sheet
     cv.push(v)
   }
   const texts = new Map<number, string>()
+  const shapes = new Shapes()
   let lastObj = -1
   /** the place of the shape last read, and of the chart whose substream comes next */
   let anchor: Anchor | undefined
@@ -563,6 +568,23 @@ export function readSheet(env: SheetEnv, data: Uint8Array, start: number): Sheet
       case R.AUTOFILTERINFO:
         m.autoFilter = true
         break
+      case R.AUTOFILTER: {
+        const f = readAutoFilter(data.subarray(o, pos), b8, env.text8)
+        if (f) m.filters.push(f)
+        break
+      }
+      case R.AUTOFILTER12: {
+        const rec = data.subarray(o, pos)
+        const more: Uint8Array[] = []
+        while (pos + 16 <= end && dv.getUint16(pos, true) === R.CONTINUEFRT12) {
+          const len = dv.getUint16(pos + 2, true)
+          more.push(data.subarray(pos + 16, Math.min(end, pos + 4 + len)))
+          pos += 4 + len
+        }
+        const f = readAutoFilter12(rec, more, b8, env.text8)
+        if (f) m.filters.push(f)
+        break
+      }
       case R.PROTECT:
         m.protect = n >= 2 && !!dv.getUint16(o, true)
         break
@@ -600,7 +622,7 @@ export function readSheet(env: SheetEnv, data: Uint8Array, start: number): Sheet
       // past 8 KB of drawing records, Excel writes the shapes that follow in CONTINUE records
       case R.MSODRAWING:
       case R.CONTINUE:
-        if (b8) anchor = readAnchor(joined(data.subarray(o, pos)))
+        if (b8) anchor = shapes.read(joined(data.subarray(o, pos)))
         break
       case R.OBJ: {
         // ftCmo: object type 0x19 is a comment, 5 a chart

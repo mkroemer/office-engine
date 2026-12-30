@@ -9,7 +9,7 @@ import { describe, expect, test } from 'bun:test'
 import { at, book, openBook, rows } from './xlsx-builder'
 import { escAttr, getAttr, parseRaw, rootEl, setAttr } from '../src/core/raw'
 import { attrValue } from '../src/core/xml'
-import { cutAfter, cutEdited, pasteCut, pendingCut } from '../src/core/xlsx/clip'
+import { carryCut, cutAfter, cutEdited, pasteCut, pendingCut } from '../src/core/xlsx/clip'
 
 const X14 = 'http://schemas.microsoft.com/office/spreadsheetml/2009/9/main'
 const XM = 'http://schemas.microsoft.com/office/excel/2006/main'
@@ -445,7 +445,8 @@ describe('a move, a sort and a deleted sheet are followed like rows inserted', (
     expect(sheet).toContain('<conditionalFormatting sqref="A1:A2 C3:C4"><cfRule type="colorScale"')
     expect(sheet).toContain('<conditionalFormatting sqref="A1:A2 C3:C4"><cfRule type="expression" priority="1"><formula>A1&gt;$E$1</formula>')
     expect(sheet).toMatch(/<dataValidation [^>]*sqref="A1:A2 C3:C4"/)
-    expect(sheet).toContain('<hyperlink ref="A1:A2" location="Data!A1:A4"/><hyperlink ref="C3:C4" location="Data!A1:A4"/>')
+    // (the links of the cells cut travel with them, an element for each cell)
+    expect(sheet).toContain('<hyperlink ref="A1" location="Data!A1:A4"/><hyperlink ref="A2" location="Data!A1:A4"/><hyperlink ref="C3" location="Data!A1:A4"/><hyperlink ref="C4" location="Data!A1:A4"/>')
     expect(await saved.text('xl/workbook.xml')).toContain('Data!$A$1:$A$2')
   })
 
@@ -643,7 +644,9 @@ describe('a move, a sort and a deleted sheet are followed like rows inserted', (
     // taken back and made again: it goes back and comes again
     expect(cutAfter(at, ((await call(o, 'xlsx.undo', [])) as any).relocated)).toEqual(block)
     expect(cutAfter(block, ((await call(o, 'xlsx.redo', [])) as any).relocated)).toEqual(at)
-    await sheetOp(o, 0, { op: 'paste', range: range('E1'), cells: clip.cells, from: { sheet: at.sheet, r0: at.r0, c0: at.c0 }, moved: true })
+    // (the cells as the view pastes them: what they name followed the rows with them)
+    const cut = carryCut(pendingCut(clip.cells, at.sheet, 'S', 2, 0), res.relocated, () => 'S')
+    await sheetOp(o, 0, { op: 'paste', range: range('E1'), cells: pasteCut(cut, at, 'S'), from: { sheet: at.sheet, r0: at.r0, c0: at.c0 }, moved: true })
     // the link of the cell cut went with it; that of the cell above stays where the row put it
     expect(await (await o.save()).text(SHEET1)).toContain('<hyperlink ref="A3" location="S!A2"/><hyperlink ref="E1" location="S!A3"/>')
     // (no block any more)

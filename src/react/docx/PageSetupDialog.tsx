@@ -65,10 +65,12 @@ export function PageSetupDialog({ page, onOk, onClose }: { page: PageSetup; onOk
     const hi = p ? p.h : Math.max(page.w, page.h)
     return land ? { w: hi, h: lo } : { w: lo, h: hi }
   })()
+  // (the binding's room is not changed here, and is needed beside the margins)
+  const gutter = page.gutter ?? 0
   const bad =
     nums.some((v) => !Number.isFinite(v) || v < 0 || v > 15) ||
-    toPt(nums[1] + nums[3]) > size.w - 72 ||
-    toPt(nums[0] + nums[2]) > size.h - 72 ||
+    toPt(nums[1] + nums[3]) + (page.gutterAt === 'top' ? 0 : gutter) > size.w - 72 ||
+    toPt(nums[0] + nums[2]) + (page.gutterAt === 'top' ? gutter : 0) > size.h - 72 ||
     !Number.isFinite(gapN) ||
     gapN < 0 ||
     gapN > 10
@@ -164,8 +166,8 @@ export function PageSetupDialog({ page, onOk, onClose }: { page: PageSetup; onOk
       <div className="de-ps-grid">
         {field(0, t.pageSetup.top)}
         {field(2, t.pageSetup.bottom)}
-        {field(3, t.pageSetup.left)}
-        {field(1, t.pageSetup.right)}
+        {field(3, page.mirror ? t.pageSetup.inside : t.pageSetup.left)}
+        {field(1, page.mirror ? t.pageSetup.outside : t.pageSetup.right)}
       </div>
 
       <div className="de-ps-row">

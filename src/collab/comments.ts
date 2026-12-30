@@ -14,6 +14,9 @@ export interface CommentOp {
   id?: string
   cid: string
   c: DocComment | null
+  /** who made it left the text and the mentions as they were: it takes them as they are where it is applied, and
+   * does nothing to a comment deleted by then */
+  kept?: true
 }
 
 export const isCommentOp = (op: unknown): op is CommentOp => !!op && typeof op === 'object' && (op as { t?: unknown }).t === 'comment'
@@ -21,17 +24,18 @@ export const isCommentOp = (op: unknown): op is CommentOp => !!op && typeof op =
 interface CommentUndo {
   cid: string
   prev: DocComment | null
+  kept?: true
 }
 
-const isCommentUndo = (u: unknown): u is CommentUndo => !!u && typeof u === 'object' && 'cid' in u && 'prev' in u
+export const isCommentUndo = (u: unknown): u is CommentUndo => !!u && typeof u === 'object' && 'cid' in u && 'prev' in u
 
 export async function applyComment(client: DocumentClient, op: CommentOp): Promise<ApplyResult> {
-  const prev = await client.direct('comments.set', op.cid, op.c)
-  return { undo: { cid: op.cid, prev } satisfies CommentUndo, result: prev }
+  const prev = await client.direct('comments.set', op.cid, op.c, op.kept)
+  return { undo: { cid: op.cid, prev, ...(op.kept ? { kept: op.kept } : {}) } satisfies CommentUndo, result: prev }
 }
 
 /** reverts a comment op (its undo token); false when `undo` is not one */
 export function revertComment(client: DocumentClient, undo: unknown): Promise<void> | false {
   if (!isCommentUndo(undo)) return false
-  return client.direct('comments.set', undo.cid, undo.prev).then(() => undefined)
+  return client.direct('comments.set', undo.cid, undo.prev, undo.kept).then(() => undefined)
 }

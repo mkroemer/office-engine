@@ -45,6 +45,8 @@ export interface NumberCell {
   h: number
   /** its number format */
   format: string | undefined
+  /** the decimal sign numbers are shown with (default a point) */
+  decimal?: string
   /** px of its font, the font (CSS), and that of the workbook */
   px: number
   font: string
@@ -63,10 +65,10 @@ export interface NumberCell {
  * A number as its cell shows it (`fitNumber`). The text is measured: the font a browser has for a sheet's is not always
  * as narrow. Where nothing measures (a server), a digit counts for the width Calibri gives it.
  */
-export function fitCell(text: string, { w, h, format, px, font, baseFont, rot = 0, out, free = NUMBER_PAD, whole }: NumberCell): Fitted {
+export function fitCell(text: string, { w, h, format, px, font, baseFont, rot = 0, out, free = NUMBER_PAD, whole, decimal }: NumberCell): Fitted {
   const size = (s: string) => measured(s, font) ?? s.length * px * DIGIT
   if (whole && !rot) return size(text) > w - free ? { text, squeeze: Math.max(0.2, (w - free) / size(text)) } : { text }
   const room = numberRoom(w, h, rot, px * 1.2, out)
-  if (rot) return fitNumber(text, room, room, rot === 255 ? (s) => s.length * px * 1.2 : size, isGeneral(format))
-  return fitNumber(text, room, w - free, size, isGeneral(format), measured('0', baseFont) ?? DIGIT_PX)
+  if (rot) return fitNumber(text, room, room, rot === 255 ? (s) => s.length * px * 1.2 : size, isGeneral(format), DIGIT_PX, decimal)
+  return fitNumber(text, room, w - free, size, isGeneral(format), measured('0', baseFont) ?? DIGIT_PX, decimal)
 }

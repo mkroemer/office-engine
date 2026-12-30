@@ -474,15 +474,15 @@ describe('xlsx: formulas that were not computed', () => {
 describe('xlsx: sheets and names', () => {
   test('P2-017 / P2-011: a sheet name takes no apostrophe at its ends; renaming follows into the defined names', async () => {
     const o = await openBook(await book({ sheets: [{ name: 'A', rows: rows([[1]]) }, { name: 'B', rows: rows([[{ f: 'A!A1', v: 1 }]]) }], names: '<definedName name="_xlnm.Print_Area" localSheetId="0">A!$A$1:$B$2</definedName><definedName name="Top">A!$A$1</definedName>' }))
-    await o.engine.call('xlsx.bookOp', [{ op: 'rename', index: 0, name: "Q1 'draft'" }])
+    // (refused, not changed: #364)
+    await expect(o.engine.call('xlsx.bookOp', [{ op: 'rename', index: 0, name: "Q1 'draft'" }])).rejects.toThrow('Invalid sheet name')
+    await o.engine.call('xlsx.bookOp', [{ op: 'rename', index: 0, name: "Q1 'draft' 2" }])
     const xml = await (await o.save()).text('xl/workbook.xml')
-    const name = /<sheet name="([^"]+)"/.exec(xml)![1].replace(/&apos;/g, "'")
-    expect(name.startsWith("'") || name.endsWith("'")).toBe(false)
-    expect(name).toBe("Q1 'draft_")
-    expect(xml).toContain(`localSheetId="0">'Q1 ''draft_'!$A$1:$B$2</definedName>`)
-    expect(xml).toContain(`<definedName name="Top">'Q1 ''draft_'!$A$1</definedName>`)
+    expect(/<sheet name="([^"]+)"/.exec(xml)![1].replace(/&apos;/g, "'")).toBe("Q1 'draft' 2")
+    expect(xml).toContain(`localSheetId="0">'Q1 ''draft'' 2'!$A$1:$B$2</definedName>`)
+    expect(xml).toContain(`<definedName name="Top">'Q1 ''draft'' 2'!$A$1</definedName>`)
     await o.load(1)
-    expect(await o.formula(1, 0, 0)).toBe("='Q1 ''draft_'!A1")
+    expect(await o.formula(1, 0, 0)).toBe("='Q1 ''draft'' 2'!A1")
   })
 
   test('C6: a workbook with macros is saved as one: its type, its extension, its macros', async () => {

@@ -42,9 +42,9 @@ async function partText(blob: Blob, path: string) {
   return (await ZipArchive.open(new BlobSource(blob))).text(path)
 }
 const bodyOf = (xml: string) => xml.slice(xml.indexOf('<w:body>'))
-async function editPara(engine: Engine, p: Paragraph, runs?: Paragraph['runs']): Promise<EditResult> {
+async function editPara(engine: Engine, p: Paragraph, runs?: Paragraph['runs'], rest: Paragraph[] = []): Promise<EditResult> {
   const edited: Paragraph = { ...p, edited: true, runs: runs ?? p.runs }
-  return (await engine.call('docx.edit', [{ anchor: p.pid, list: [paraSpec([edited])], want: true }])) as EditResult
+  return (await engine.call('docx.edit', [{ anchor: p.pid, list: [paraSpec([edited, ...rest])], want: true }])) as EditResult
 }
 /** the first text run of the first paragraph is changed (the way the editor does it) and the file saved */
 async function editFirst(file: Blob, from = 'Hello', to = 'EDITED') {
@@ -54,7 +54,8 @@ async function editFirst(file: Blob, from = 'Hello', to = 'EDITED') {
   const first = p.runs[i] as Extract<Inline, { t: 'text' }>
   const runs = [...p.runs]
   runs[i] = { ...first, text: first.text.replace(from, to) }
-  await editPara(engine, p, runs)
+  // (with the parts a break cuts it in)
+  await editPara(engine, p, runs, paras(blocks).filter((q) => q !== p && q.pid === p.pid))
   const saved = (await engine.call('save', [])) as Blob
   // (a run of text is written with xml:space="preserve": not what these tests look at)
   return { xml: bodyOf(await partText(saved, 'word/document.xml')).replace(/ xml:space="preserve"/g, ''), saved, p, engine }
@@ -165,7 +166,8 @@ describe('P3-008 breaks, tabs and direction of an edited paragraph', () => {
     const { xml, p } = await edit(col + '<w:r><w:t>x</w:t></w:r>' + clr)
     expect(xml).toContain(col)
     expect(xml).toContain(clr)
-    expect(shown(p)).toBe('Hello \nx\n')
+    // (what follows the column break is a part of the paragraph by itself, as behind a page break)
+    expect(shown(p)).toBe('Hello ')
   })
   test('a plain break is still a plain break', async () => {
     const { xml } = await edit('<w:r><w:t>a</w:t><w:br/><w:t>b</w:t></w:r>')

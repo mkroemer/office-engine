@@ -4,7 +4,8 @@
  * stream offset, the latest edit wins), which locates the DocumentContainer, the slides, masters and notes.
  */
 import { PASSWORD_MESSAGE } from '../../filetype'
-import { savedDate, type Cfb } from '../cfb'
+import type { Cfb } from '../cfb'
+import { savedDate } from '../props'
 import { Rec, RT } from './records'
 import { ppt9 } from './text'
 

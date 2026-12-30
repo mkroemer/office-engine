@@ -6,7 +6,9 @@ import type { DocumentClient } from '../core/worker/client'
 import { getPeers, subscribePeers, type PeerView } from './hosts'
 import { startCollab, type Collab, type CollabOptions } from './index'
 import type { CollabStatus } from './session'
-import { useStrings } from '../react/strings'
+import { langOf, useStrings } from '../react/strings'
+import { DefaultDialog, useHostUI } from '../react/ui'
+import type { Unsent } from './session'
 
 const transportIds = new WeakMap<object, number>()
 let nextTransportId = 0
@@ -20,7 +22,7 @@ function optsKey(o: CollabOptions | undefined): string {
     if (id === undefined) transportIds.set(o.transport, (id = ++nextTransportId))
     t = `#${id}`
   }
-  return `${t}|${o.room}|${o.base ?? 0}|${o.user.id ?? ''}|${o.user.name}|${o.user.color ?? ''}`
+  return `${t}|${o.room}|${o.base ?? 0}|${o.user.id ?? ''}|${o.user.name}|${o.user.color ?? ''}|${o.keepUnsent === false ? 'no-keep' : ''}`
 }
 
 export interface CollabState {
@@ -29,12 +31,19 @@ export interface CollabState {
   error?: string
 }
 
-/** runs a collaboration session for `client` while `opts` is set */
-export function useCollab(client: DocumentClient | null | undefined, opts: CollabOptions | undefined): CollabState {
+/**
+ * Runs a collaboration session for `client` while `opts` is set. `writable` false (a viewer that is not editable):
+ * changes kept on the device are left there (see `CollabOptions.keepUnsent`); 'comments' (one where comments can be
+ * made): comments among them are taken up.
+ */
+export function useCollab(client: DocumentClient | null | undefined, opts: CollabOptions | undefined, writable: boolean | 'comments' = true): CollabState {
   const [state, setState] = useState<CollabState>({ collab: null, status: null })
   const key = optsKey(opts)
   const optsRef = useRef(opts)
   optsRef.current = opts
+  const writableRef = useRef(writable)
+  writableRef.current = writable
+  useEffect(() => state.collab?.session.setWritable(writable), [state.collab, writable])
   useEffect(() => {
     const o = optsRef.current
     if (!client || !o) {
@@ -44,6 +53,8 @@ export function useCollab(client: DocumentClient | null | undefined, opts: Colla
     let c: Collab
     try {
       c = startCollab(client, o)
+      // (before anything arrives: nothing is taken up in a viewer that is not editable)
+      c.session.setWritable(writableRef.current)
     } catch (e) {
       setState({ collab: null, status: 'error', error: (e as Error).message })
       return
@@ -76,6 +87,18 @@ export function CollabBar({ client, state }: { client: DocumentClient; state: Co
     () => getPeers(client),
   )
   const [pending, setPending] = useState(0)
+  const [kept, setKept] = useState(false)
+  const [stuck, setStuck] = useState(false)
+  useEffect(() => {
+    const s = state.collab?.session
+    setKept(!!s?.kept)
+    return s?.on('kept', setKept)
+  }, [state.collab])
+  useEffect(() => {
+    const s = state.collab?.session
+    setStuck(!!s?.stuck)
+    return s?.on('stuck', setStuck)
+  }, [state.collab])
   useEffect(() => {
     const s = state.collab?.session
     if (!s) return
@@ -83,15 +106,19 @@ export function CollabBar({ client, state }: { client: DocumentClient; state: Co
     return () => clearInterval(t)
   }, [state.collab])
   if (!state.status) return null
-  const title = state.status === 'error' ? state.error ?? t.collab.stopped : state.status === 'live' && pending ? t.collab.saving(pending) : LABEL[state.status]
+  // (connected or between two tries: what the person is to know is the same)
+  const unsent = stuck && state.status !== 'error'
+  const label = unsent ? t.collab.stuck : state.status === 'offline' && kept ? t.collab.offlineKept : LABEL[state.status]
+  const title = state.status === 'error' ? state.error ?? t.collab.stopped : unsent ? t.collab.stuckNote : state.status === 'live' && pending ? t.collab.saving(pending) : label
   return (
-    <span className="de-collab">
-      <span className={`de-collab-status de-collab-${state.status}`} title={title}>
+    <span className="de-collab" lang={langOf(t)}>
+      <span className={`de-collab-status de-collab-${unsent ? 'error' : state.status}`} title={title}>
         <span className="de-collab-dot" />
-        <span className="de-collab-label">{state.status === 'live' ? (peers.length ? t.collab.editing(peers.length + 1) : LABEL.live) : LABEL[state.status]}</span>
+        <span className="de-collab-label">{state.status === 'live' && peers.length ? t.collab.editing(peers.length + 1) : label}</span>
       </span>
+      {state.collab && <UnsentChanges collab={state.collab} />}
       {peers.length > 0 && (
-        <span className="de-peers">
+        <span className="de-peers" lang="">
           {peers.slice(0, 5).map((p) => (
             <span key={p.site} className="de-peer" style={{ background: cssColor(p.color) }} title={p.name}>
               {initials(p.name)}
@@ -105,6 +132,60 @@ export function CollabBar({ client, state }: { client: DocumentClient; state: Co
         </span>
       )}
     </span>
+  )
+}
+
+/** changes kept on the device that could not be put back into the document: said, shown, copied, removed */
+function UnsentChanges({ collab }: { collab: Collab }) {
+  const t = useStrings()
+  const Dialog = useHostUI().Dialog ?? DefaultDialog
+  const [list, setList] = useState<Unsent[]>([])
+  const [open, setOpen] = useState(false)
+  useEffect(() => {
+    let over = false
+    const read = () => void collab.unsent().then((u) => over || setList(u))
+    read()
+    const off = collab.on('unsent', read)
+    return () => {
+      over = true
+      off()
+      setList([])
+    }
+  }, [collab])
+  if (!list.length) return null
+  const changes = list.reduce((n, u) => n + u.changes, 0)
+  const close = () => setOpen(false)
+  return (
+    <>
+      <button type="button" className="de-collab-unsent" onClick={() => setOpen(true)} data-testid="de-collab-unsent">
+        {t.collab.unsent(changes)}
+      </button>
+      {open && (
+        <Dialog title={t.collab.unsent(changes)} onClose={close} actions={[{ label: t.common.close, primary: true, onClick: close }]}>
+          <div className="de-dialog-note">{t.collab.unsentNote}</div>
+          {list.map((u) => (
+            <div key={u.id} className="de-collab-unsent-entry">
+              <div className="de-dialog-label">{t.collab.unsentFrom(u.changes, new Date(u.time).toLocaleString(t.locale))}</div>
+              {u.maybe && <div className="de-dialog-note">{t.collab.unsentMaybe}</div>}
+              <textarea readOnly rows={4} lang="" value={u.text} />
+              <div className="de-dialog-btns">
+                <button type="button" className="de-btn" disabled={!u.text} onClick={() => void navigator.clipboard?.writeText(u.text).catch(() => {})}>
+                  {t.collab.unsentCopy}
+                </button>
+                {u.reason === 'large' && (
+                  <button type="button" className="de-btn" onClick={() => void collab.retryUnsent(u.id)}>
+                    {t.collab.unsentRetry}
+                  </button>
+                )}
+                <button type="button" className="de-btn" onClick={() => void collab.discardUnsent(u.id)}>
+                  {t.collab.unsentRemove}
+                </button>
+              </div>
+            </div>
+          ))}
+        </Dialog>
+      )}
+    </>
   )
 }
 

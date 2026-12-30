@@ -31,6 +31,8 @@
   --de-input-bg: #ffffff;
   --de-input-border: #747775;
   --de-swatch-border: rgba(0, 0, 0, 0.15);
+  --de-checker-a: transparent;
+  --de-checker-b: transparent;
   --de-disabled: #b0b4ba;
   --de-danger: #b42318;
   --de-danger-border: #f3c2bd;
@@ -47,6 +49,9 @@
   --de-cm-on: rgba(251, 188, 4, 0.6);
   --de-cm-line: #f29900;
   --de-cm-card: #ffffff;
+  --de-note-bg: #ffffe1;
+  --de-note-ink: #202124;
+  --de-note-line: #5f6368;
   --de-cm-quote: #f29900;
   --de-cm-line-on: #c26401;
   /* type and shape */
@@ -194,6 +199,8 @@
   --de-input-bg: #1f2124;
   --de-input-border: #8e918f;
   --de-swatch-border: rgba(255, 255, 255, 0.18);
+  --de-checker-a: #b4b9bf;
+  --de-checker-b: #9aa0a6;
   --de-disabled: #6f7378;
   --de-danger: #f2b8b5;
   --de-danger-border: #6e2b27;
@@ -320,6 +327,7 @@
   border-radius: var(--de-radius-lg);
   padding: 14px 18px;
   box-shadow: var(--de-shadow);
+  outline: none;
 }
 .de-zoom {
   position: absolute;
@@ -379,6 +387,17 @@
   position: relative;
   transform-origin: 0 0;
 }
+/* a line between text columns, as long as the longest of them */
+.de-col-sep { position: relative; }
+.de-col-sep::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(-1 * var(--docx-col-gap, 0pt));
+  border-left: 0.5pt solid currentColor;
+  pointer-events: none;
+}
 .de-page-skeleton {
   position: absolute;
   background: var(--de-page);
@@ -393,10 +412,42 @@
   animation: de-pulse 1.4s ease-in-out infinite;
 }
 @keyframes de-pulse { 50% { opacity: 0.45; } }
+/* the guide text of a ruby is no text of the page: who copies, searches or walks through it has the base */
+.de-doc rt[data-guide]::before { content: attr(data-guide); }
+/* (the browser puts it down to the top of the letters, by its baseline: what hangs below that would be in them) */
+.de-doc rt[data-guide] { position: relative; inset-block-end: 0.2em; }
+/* raised or lowered text with guide text over it: a line of its own, or the browser puts all guide texts of the line at one height */
+.de-apart { display: inline-block; text-indent: 0; text-decoration: inherit; }
+/* text with guide text over it in a line of an exact height: a box of no height, whose foot is on the line */
+.de-flat {
+  display: inline-block;
+  block-size: 0;
+  margin-block-start: -4em;
+  line-height: 0;
+  text-indent: 0;
+  text-decoration: inherit;
+}
+/* a letter with an emphasis mark in such a line: the mark takes no room of it (see `marked` in docx/render.tsx) */
+.de-em { position: relative; }
+.de-em::before {
+  content: attr(data-em);
+  position: absolute;
+  inset-block: auto 100%;
+  inset-inline: 0;
+  font-size: 0.5em;
+  line-height: 1;
+  letter-spacing: 0;
+  text-align: center;
+  text-indent: 0;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.de-em[data-under]::before { inset-block: 100% auto; }
 .de-doc {
   color: var(--de-page-ink, #000);
-  font-kerning: normal;
-  text-rendering: optimizeLegibility;
+  /* text is set as the PDF sets it, and as Word does unless a run asks for more: no kerning, no ligatures */
+  font-kerning: none;
+  font-variant-ligatures: no-common-ligatures;
 }
 .de-doc a { color: inherit; text-decoration: inherit; }
 .de-doc a[data-anchor] { cursor: pointer; }
@@ -426,6 +477,29 @@
   text-decoration-skip-spaces: var(--docx-ul-trail, end);
 }
 .de-p > span { white-space: inherit; }
+/* A line is as high as its font says (--docx-ratio, see docx/line-height.ts) times the paragraph's spacing, a number:
+   each size in it has its own of that. A run of a font of its own says that font's. */
+/* a paragraph of the look of its smallest text (see strutFont): what says no look of its own has the document's */
+.de-p[data-strut] > * { font-size: var(--docx-size); font-family: var(--docx-font); --docx-ratio: var(--docx-base); }
+.de-p, .de-p [style*='--docx-ratio'], .de-p[data-strut] > * { line-height: calc(var(--docx-lh, 1) * var(--docx-ratio, 1.17)); }
+/* at least so high: a length, so each run is asked for its own */
+.de-p[data-least], .de-p[data-least] > span, .de-p[data-least] > a > span { line-height: max(var(--docx-least, 0pt), calc(var(--docx-ratio, 1.17) * 1em)); }
+/* the box of a paragraph's borders, under its text (see boxCss in docx/render.tsx) */
+.de-p.de-boxed { position: relative; }
+.de-p.de-boxed[data-boxed="shd"] { isolation: isolate; }
+.de-p.de-boxed::before {
+  content: '';
+  position: absolute;
+  inset: var(--docx-box);
+  box-sizing: border-box;
+  border-top: var(--docx-box-t);
+  border-right: var(--docx-box-r);
+  border-bottom: var(--docx-box-b);
+  border-left: var(--docx-box-l);
+  background: var(--docx-box-fill);
+  pointer-events: none;
+}
+.de-p.de-boxed[data-boxed]::before { z-index: -1; }
 /* (the tabs of a code block are those of an editor of code: every 8 characters from where the line starts) */
 .de-p.de-code { tab-size: 8; -moz-tab-size: 8; }
 /* A tab laid out to a tab stop (docx/tabs.ts): no width of its own. The gap to the stop stands before it: a no-break
@@ -435,6 +509,12 @@
 .de-tabchar[data-on] { tab-size: 0; -moz-tab-size: 0; letter-spacing: 0; }
 .de-tabchar[data-on]::before { content: '\a0'; letter-spacing: var(--docx-gap, 0px); text-decoration-skip-spaces: none; }
 .de-tabchar[data-on]::after { content: '\200b'; }
+/* (the direction mark after it: before it, the caret behind the tab has no place) */
+.de-tabchar[data-on][data-dir="ltr"]::after { content: '\200b\200e'; }
+.de-tabchar[data-on][data-dir="rtl"]::after { content: '\200b\200f'; }
+/* the text at a tab stop past the edge of its paragraph: on its line it takes no more room than there is (the tab's
+   margin), and is moved to where it stands */
+.de-p [data-held] { position: relative; left: var(--docx-held); }
 .de-tabchar[data-on][data-ld="dot"] { background: radial-gradient(circle, currentColor 0.55px, transparent 0.75px) left bottom 0.22em / 4px 2px repeat-x; }
 .de-tabchar[data-on][data-ld="middleDot"] { background: radial-gradient(circle, currentColor 0.55px, transparent 0.75px) left center / 4px 2px repeat-x; }
 .de-tabchar[data-on][data-ld="hyphen"] { background: linear-gradient(90deg, currentColor 60%, transparent 60%) left bottom 0.42em / 5px 1px repeat-x; }
@@ -442,7 +522,11 @@
 /* a justified paragraph going on on the next page: its last line here is not its last, it is justified (an empty
    line after it takes the place of the last; the part's height is set, that line is outside it) */
 .de-p.de-just::after { content: ''; display: inline-block; width: 100%; }
-.de-marker { display: inline-block; text-indent: 0; white-space: pre; }
+.de-marker-box { display: inline-block; text-indent: 0; white-space: pre; }
+/* a line may end after such a box, and does before a word it has no room for. Not where that word is longer than a
+   line (docx/tabs.ts): it begins beside the number, as in a paragraph without one */
+.de-marker[data-keep] { white-space: nowrap; }
+.de-marker[data-keep]::after { content: '\2060'; font-size: 0; }
 /* a number that ends at the place it stands (centred: its half is past it, see layoutMarkers) */
 .de-marker-num { display: inline-flex; justify-content: flex-end; width: 0; white-space: pre; }
 .de-tbl {
@@ -451,10 +535,19 @@
 }
 [data-obj][data-tc] { outline: 2px solid currentColor; outline-offset: 1px; }
 [data-obj][data-tc='del'] { opacity: 0.45; }
+.de-p[data-end]::after { content: '¶'; color: var(--docx-end); text-decoration: underline; }
+.de-p[data-end='del']::after { text-decoration: line-through; }
 .de-tbl-wrap { position: relative; }
+/* hidden text that is a whole paragraph or row takes no place; it keeps where it stands, for what goes there */
+.de-doc .de-p.de-gone, .de-doc div.de-gone { height: 0 !important; min-height: 0 !important; margin: 0 !important; padding: 0 !important; border: 0 !important; overflow: hidden !important; visibility: hidden; }
+.de-doc tr.de-gone { visibility: collapse; }
+.de-tbl .de-pic { display: inline-block; max-width: 100%; overflow: hidden; vertical-align: bottom; }
+/* shapes likewise; what reaches just past their frame (a line of no height, an arrow head) stays within the padding */
+.de-tbl .de-cut { max-width: 100%; clip-path: inset(-6px); }
 .de-tbl-wrap > .de-tbl { margin: 0 !important; }
 .de-col-resize { position: absolute; top: 0; bottom: 0; width: 6px; cursor: col-resize; z-index: 2; touch-action: none; }
 .de-col-resize:hover { background: var(--de-accent-soft); background: color-mix(in srgb, var(--de-accent) 35%, transparent); }
+.de-tbl td.de-unmarked ::selection { background: transparent; color: inherit; }
 .de-tbl td.de-cell-sel { box-shadow: inset 0 0 0 9999px var(--de-accent-soft); box-shadow: inset 0 0 0 9999px color-mix(in srgb, var(--de-accent) 16%, transparent); }
 .de-tbl td {
   vertical-align: top;
@@ -462,6 +555,23 @@
   text-indent: 0;
   padding: 0;
 }
+/* a cell in a row of exact height: what is over it is cut (and not scrolled to by the caret) */
+.de-cut, .de-turn[style] { overflow: hidden; overflow: clip; }
+/* text turned a quarter: as long as its cell is high, or as its longest paragraph up to 450 pt (as in the PDF, see TURNED) */
+.de-turn { display: flex; flex-direction: column; width: 100%; height: max-content; min-height: 100%; max-height: 450pt; }
+.de-turn[style] { min-height: 0; max-height: none; }
+/* (what goes past the text at its sides, a box around it, is cut by the cell and not by the text) */
+.de-tbl td > div.de-cut { margin-inline: -4px; padding-inline: 4px; }
+/* the sides emphasis marks stand on: `over` alone says nothing of turned text */
+.de-turn { --de-over: over right; --de-under: under left; }
+.de-turn-rl { writing-mode: vertical-rl; }
+.de-turn-lr { writing-mode: vertical-rl; transform: rotate(180deg); }
+@supports (writing-mode: sideways-lr) {
+  .de-turn-lr { writing-mode: sideways-lr; transform: none; --de-over: over left; --de-under: under right; }
+}
+.de-turn[data-va='middle'] { justify-content: center; }
+.de-turn[data-va='bottom'] { justify-content: flex-end; }
+.de-turn > * { flex: none; }
 /* a picture that is not in the document: a box in the line, with its alt text */
 .de-away {
   display: inline-block;
@@ -495,13 +605,42 @@ a > .de-away { text-decoration: none; cursor: pointer; }
   vertical-align: bottom;
   overflow: hidden;
 }
+/* a text box: its shapes, drawn under the text; the text stands in a frame of its own on each shape */
 .de-tbox {
   display: inline-block;
+  position: relative;
   vertical-align: top;
   text-indent: 0;
-  padding: 3.6pt 7.2pt;
-  overflow: hidden;
 }
+.de-tframe {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+}
+.de-pic {
+  display: inline-block;
+  position: relative;
+  vertical-align: bottom;
+}
+/* (the line around a picture is over it: a click there is a click on the picture) */
+.de-pic svg { pointer-events: none; }
+/* the lines around a page, and the numbers of its lines in the margin (its width is the page's) */
+.de-page-lines, .de-line-nos { position: absolute; box-sizing: border-box; pointer-events: none; user-select: none; }
+.de-line-nos { left: 0; width: 100%; }
+.de-line-nos > span { position: absolute; white-space: nowrap; }
+.de-line-nos > span::before { content: attr(data-n); }
+/* (what stands behind the text is over the page's paper, not under it) */
+.de-page-inner { isolation: isolate; }
+/* footnotes at the foot of a page: read, not edited. Selecting and copying their text is by the mouse, from inside them */
+.de-page-notes { position: absolute; }
+.de-page-notes, .de-endnote { user-select: none; }
+.de-page-notes[data-pick], .de-endnote[data-pick] { user-select: text; }
+.de-note-sep { position: relative; }
+.de-note-sep::before { content: ''; position: absolute; left: 0; top: 50%; width: min(144pt, 33.333%); border-top: 1px solid currentColor; }
+.de-doc a[data-note-to], .de-note-back { cursor: pointer; }
+/* (the number of a note, as the text it is) */
+.de-note-back { padding: 0; border: 0; background: none; font: inherit; color: inherit; letter-spacing: inherit; text-align: inherit; }
+.de-rule { display: inline-block; vertical-align: bottom; }
 /* a diagram: its shapes' text is its own, not the paragraph's around it */
 .de-ddgm {
   display: inline-block;
@@ -516,24 +655,20 @@ a > .de-away { text-decoration: none; cursor: pointer; }
   text-transform: none;
   color: var(--de-page-ink, #000);
 }
+/* the shapes under a text box's text, and a shape over or behind the text of a paragraph: neither takes room */
+.de-draw, .de-float { position: absolute; pointer-events: none; }
+.de-draw { left: 0; top: 0; }
+/* WordArt: its text is drawn from here, so that it is no text of the paragraph (not selected, not copied) */
+.de-art { position: absolute; inset: 0; pointer-events: none; -webkit-user-select: none; user-select: none; direction: ltr; }
+.de-art > span { position: absolute; left: 0; top: 0; font-size: 100px; line-height: 0; white-space: pre; transform-origin: 0 0; }
+.de-art > span::before { content: attr(data-art); }
+.de-art > span::after { content: ''; display: inline-block; height: 1em; }
 /* TeX math ($…$, $$…$$ in Markdown): MathML drawn by the browser */
 .de-p > span.de-math { white-space: normal; text-indent: 0; }
 .de-math[data-display] { display: block; }
 .de-math merror { border: 0; background: none; color: var(--de-status-error, #d93025); font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 0.85em; }
 /* mathematics, a document's and a slide's (`.de-txt`): a font with the tables that stretch brackets and roots */
 :is(.de-math, .de-txt) math { font-family: 'STIX Two Math', 'Cambria Math', 'Latin Modern Math', math; }
-/* a box around part of an equation, which the browser does not draw by itself */
-:is(.de-math, .de-txt) menclose[notation='box'] { border: 0.06em solid; padding: 0.15em; }
-:is(.de-math, .de-txt) menclose[notation~='top'] { border-top: 0.06em solid; padding-top: 0.15em; }
-:is(.de-math, .de-txt) menclose[notation~='bottom'] { border-bottom: 0.06em solid; padding-bottom: 0.15em; }
-:is(.de-math, .de-txt) menclose[notation~='left'] { border-left: 0.06em solid; padding-left: 0.15em; }
-:is(.de-math, .de-txt) menclose[notation~='right'] { border-right: 0.06em solid; padding-right: 0.15em; }
-/* table columns (aligned, cases, array) where the browser reads only CSS for them (Chromium) */
-:is(.de-math, .de-txt) mtd[columnalign='left'] { text-align: left; }
-:is(.de-math, .de-txt) mtd[columnalign='right'] { text-align: right; }
-:is(.de-math, .de-txt) mtable[columnspacing='0em 2em'] > mtr > mtd { padding-left: 0; padding-right: 0; }
-:is(.de-math, .de-txt) mtable[columnspacing='0em 2em'] > mtr > mtd[columnalign='right']:not(:first-child) { padding-left: 2em; }
-:is(.de-math, .de-txt) mtable[columnspacing='1em'] > mtr > mtd + mtd { padding-left: 1em; }
 
 /* ---------------------------------------------------------------- xlsx */
 .de-xlsx {
@@ -557,7 +692,16 @@ a > .de-away { text-decoration: none; cursor: pointer; }
   padding: 0 10px;
   border-right: 1px solid var(--de-border);
   color: var(--de-muted);
+  position: relative;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
+.de-fx-ref > input { position: absolute; inset: 0; width: 100%; box-sizing: border-box; margin: 0; padding: 0 10px; border: 0; outline: none; background: var(--de-input-bg); color: var(--de-text); font: inherit; opacity: 0; cursor: text; }
+.de-fx-ref > input:focus { opacity: 1; box-shadow: inset 0 -2px 0 var(--de-accent); }
+.de-fx-ref:hover { color: var(--de-text); }
+/* the formula of another cell, which fills this one */
+.de-fx-val.de-fx-ghost { color: var(--de-muted); }
 .de-fx-val {
   flex: 1;
   min-width: 0;
@@ -566,10 +710,20 @@ a > .de-away { text-decoration: none; cursor: pointer; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.de-grid {
+/* (the room of the grid: zoomed, the grid is larger or smaller than it in its own pixels, and scaled to fill it) */
+.de-grid-zoom {
   position: relative;
   flex: 1;
   min-height: 0;
+  overflow: hidden;
+}
+.de-grid {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  transform-origin: 0 0;
   overflow: auto;
   /* the sheet keeps its own colors in the dark theme */
   background: var(--de-page);
@@ -587,8 +741,30 @@ a > .de-away { text-decoration: none; cursor: pointer; }
   position: absolute;
   overflow: hidden;
 }
+/*
+ * A sheet whose columns run from the right. The scroll box alone turns round (it begins at the right, its bar at the
+ * left, a wheel moves it as it is seen); what is in it is laid out and read as ever, and placed from the right by the
+ * grid. Below: what has a side of its own in this file.
+ */
+.de-grid[data-rtl] { direction: rtl; }
+.de-grid[data-rtl] > * { direction: ltr; }
+.de-grid[data-rtl] .de-grid-view { margin-left: auto; right: 0; left: auto; }
+.de-grid[data-rtl] :is(.de-head-c, .de-head-r) { border-right: 0; border-left: 1px solid var(--de-head-border); }
+.de-grid[data-rtl] .de-corner { left: auto; right: 0; border-right: 0; border-left: 1px solid var(--de-corner-border); }
+.de-grid[data-rtl] .de-grip-r { left: auto; }
+.de-grid[data-rtl] .de-ol-margin:not(.de-ol-above) { border-right: 0; border-left: 1px solid var(--de-corner-border); }
+/* (drawn with their x as the grid counts it: the drawing is turned round) */
+.de-grid[data-rtl] .de-note-line { left: auto; right: 0; transform: scaleX(-1); }
+.de-grid[data-rtl] .de-cm-mark { transform: scaleX(-1); }
+.de-grid[data-rtl] .de-peer-tag { left: auto; right: -2px; border-radius: 3px 3px 0 3px; }
 /* XLSX: pictures and charts over the cells; clicks go through to the cell below */
+.de-xl-spark { position: absolute; pointer-events: none; user-select: none; }
+.de-xl-spark ~ span { position: relative; }
+/* a link in a shape's text is clicked as it is tabbed to; the rest of the shape lets the pointer through */
+.de-xl-shapes a { pointer-events: auto; cursor: pointer; }
 .de-xl-pic { position: absolute; z-index: 2; object-fit: fill; pointer-events: none; user-select: none; }
+/* shapes and text boxes, drawn as a slide's: nothing of the grid's text rules is theirs */
+.de-xl-shapes { position: absolute; z-index: 2; pointer-events: none; user-select: none; direction: ltr; text-align: left; white-space: normal; line-height: normal; color: var(--de-page-ink, #000); }
 .de-xl-drawing {
   position: absolute; z-index: 2; box-sizing: border-box; display: flex; flex-direction: column; align-items: center; justify-content: center;
   gap: 3px; padding: 6px; overflow: hidden; border: 1px dashed var(--de-border); border-radius: 4px; background: var(--de-chrome); background: color-mix(in srgb, var(--de-chrome) 94%, transparent);
@@ -627,7 +803,7 @@ a > .de-away { text-decoration: none; cursor: pointer; }
 .de-cf-axis { position: absolute; top: -2px; bottom: -2px; border-left: 1px dashed; }
 .de-cf-icon { position: absolute; }
 .de-cf-bars ~ span, .de-cf-icon ~ span { position: relative; }
-.de-cf-said { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.de-cf-said, .de-pdf-said { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .de-head-c,
 .de-head-r {
   position: absolute;
@@ -668,7 +844,7 @@ a > .de-away { text-decoration: none; cursor: pointer; }
 .de-tab-bar[hidden] {
   display: none;
 }
-/* the tabs scroll on their own; the figures stay put at the right, out of their scroll box */
+/* the tabs scroll on their own; the figures stay put at the right, out of their scroll box. They leave the tabs what these need, up to 40% of the row, and scroll too where they are long */
 .de-tab-bar {
   display: flex;
   align-items: stretch;
@@ -689,9 +865,16 @@ a > .de-away { text-decoration: none; cursor: pointer; }
   overflow-x: auto;
   scrollbar-width: thin;
 }
+.de-tab-bar > .de-zoom {
+  position: static;
+  flex: none;
+  border: 0;
+  box-shadow: none;
+}
 .de-tab-bar > .de-tabs {
   flex: 1;
-  min-width: 0;
+  /* what they need (see `TabBar`), and 40% of the row at most: the figures have the rest */
+  min-width: min(40%, var(--xlsx-tabs-need, 100%));
   border-top: 0;
 }
 .de-tab {
@@ -702,15 +885,40 @@ a > .de-away { text-decoration: none; cursor: pointer; }
   white-space: nowrap;
 }
 .de-tab:hover { background: var(--de-tab-hover); }
+.de-xl-chartsheet {
+  flex: 1;
+  min-height: 0;
+  padding: 16px;
+  overflow: hidden;
+  background: var(--de-page);
+  color: var(--de-page-ink);
+}
+.de-tab-stats[hidden] { display: none; }
+/* a tab of the file's color; selected, it is as any selected tab, with a line of the color */
+.de-tab-colored,
+.de-tab-colored:hover {
+  background: var(--xlsx-tab);
+  color: var(--xlsx-tab-ink);
+}
+.de-tab-colored:hover { filter: brightness(0.93); }
 .de-tab[aria-selected='true'] {
   background: var(--de-tab-on);
   color: var(--de-tab-ink);
   font-weight: 600;
   box-shadow: inset 0 2px 0 var(--de-tab-ink);
 }
+.de-tab-colored[aria-selected='true'] {
+  background: var(--de-tab-on);
+  color: var(--de-tab-ink);
+  box-shadow: inset 0 -4px 0 var(--xlsx-tab);
+  filter: none;
+}
 /* the selected range's sum / count / average, beside (not inside) the scrolling tabs */
 .de-tab-stats {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
   display: flex;
   align-items: center;
   gap: 14px;
@@ -722,7 +930,12 @@ a > .de-away { text-decoration: none; cursor: pointer; }
   white-space: nowrap;
   user-select: none;
 }
-.de-tab-stats span { display: inline-flex; gap: 4px; }
+.de-tab-stats span { display: inline-flex; flex: none; gap: 4px; }
+/* a narrow viewer: the figures and the zoom on a line of their own, or the tabs beside them could not be reached */
+.de-tab-bar-narrow { flex-wrap: wrap; height: auto; }
+.de-tab-bar-narrow > .de-tabs { flex: 0 0 100%; }
+.de-tab-bar-narrow > .de-tab-stats { flex: 1 1 0; height: 26px; padding: 0 12px; border-left: 0; border-top: 1px solid var(--de-border); }
+.de-tab-bar-narrow > .de-zoom { height: 26px; border-top: 1px solid var(--de-border); border-radius: 0; }
 
 /* ---------------------------------------------------------------- pptx */
 .de-thumbs {
@@ -750,8 +963,16 @@ a > .de-away { text-decoration: none; cursor: pointer; }
   font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
+/* the collaborators who are on a slide, or a sheet: a mark in the color of each */
+.de-peers-at { display: flex; gap: 2px; pointer-events: auto; }
+.de-peers-at > span { width: 8px; height: 8px; border-radius: 50%; box-shadow: 0 0 0 1px var(--de-chrome); }
+.de-thumb > .de-peers-at { position: absolute; left: 6px; top: 18px; width: 18px; flex-wrap: wrap; justify-content: flex-end; }
+.de-tab > .de-peers-at { display: inline-flex; margin-left: 6px; vertical-align: middle; }
 .de-thumb .de-slide { outline: 1px solid var(--de-border); }
 .de-thumb[aria-current='true'] .de-slide { outline: 2px solid var(--de-accent); }
+.de-thumbs:focus-visible { outline: 2px solid var(--de-accent); outline-offset: -2px; }
+/* where a slide dragged goes */
+.de-thumb-drop { position: absolute; left: 24px; right: 12px; height: 3px; border-radius: 2px; background: var(--de-accent); pointer-events: none; }
 .de-slide {
   position: relative;
   overflow: hidden;
@@ -791,6 +1012,10 @@ a > .de-away { text-decoration: none; cursor: pointer; }
   pointer-events: none;
 }
 .de-bul { display: inline-block; text-indent: 0; white-space: pre; }
+/* the same mark of a paragraph that is being edited (see EditPara) */
+.de-txt-edit [data-bul]::before { content: attr(data-bul); display: inline-block; text-indent: 0; white-space: pre; min-width: var(--bul-w, 0); padding-inline-end: var(--bul-pr, 0); font-size: var(--bul-size); color: var(--bul-color); font-family: var(--bul-font); }
+/* (a picture as the mark: as large as `BulletPicture` shows it) */
+.de-txt-edit [data-bul-img]::before { height: 0.7em; min-width: max(var(--bul-w, 0px), 0.7em); background: var(--bul-img) left bottom / contain no-repeat; content: ''; content: '' / var(--bul-alt); }
 .de-stbl {
   border-collapse: collapse;
   table-layout: fixed;
@@ -801,6 +1026,7 @@ a > .de-away { text-decoration: none; cursor: pointer; }
   padding: 0;
   vertical-align: top;
 }
+.de-stbl .de-diag { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 .de-hidden-slide { opacity: 0.55; }
 
 /* ---------------------------------------------------------------- pdf */
@@ -843,11 +1069,52 @@ a > .de-away { text-decoration: none; cursor: pointer; }
 /* behind the runs: fills the page while text is selected in it, so the selection follows the pointer over the gaps */
 .de-pdf .textLayer .endOfContent { display: block; position: absolute; inset: 100% 0 0; z-index: 0; cursor: default; user-select: none; }
 .de-pdf .textLayer.selecting .endOfContent { top: 0; }
+.de-error .de-btn + .de-btn { margin-inline-start: 8px; }
+.de-error .de-btn { margin-top: 10px; border: 1px solid var(--de-border); background: var(--de-pop); color: var(--de-text); }
+/* a page whose part of the file did not come */
+.de-pdf-lost { position: absolute; inset: 0; z-index: 3; display: flex; align-items: flex-start; justify-content: center; padding: 48px 12px; text-align: center; user-select: none; pointer-events: none; }
+/* (it stays in view while any of its page is, a page often taller than the view: a box that hides its overflow would
+   be what it stuck to, one that clips it is not) */
+.de-pdf-page:has(> .de-pdf-lost) { overflow: clip; }
+.de-pdf-lost > * { position: sticky; top: 48px; pointer-events: auto; }
+/* what "select all" ends in: far to the side, or a press in a margin near the file's start or end would land in one */
+.de-pdf-edge { position: absolute; top: 0; inset-inline-start: -10000px; width: 1px; height: 1px; overflow: hidden; font-size: 1px; line-height: 1px; color: transparent; }
+.de-pdf-edge:last-child { top: auto; bottom: 0; }
+.de-pdf-edge::selection { background: transparent; }
 .de-pdf-links { position: absolute; inset: 0; z-index: 2; pointer-events: none; }
 .de-pdf-links a { position: absolute; display: block; pointer-events: auto; border-radius: 2px; }
 .de-pdf-links a:hover { background: var(--de-accent-soft); background: color-mix(in srgb, var(--de-accent) 14%, transparent); }
 /* a selection dragged across a link does not follow it */
 .de-pdf .textLayer.selecting ~ .de-pdf-links { display: none; }
+/* the marks of a page's notes, and the card with the text of one. The marks are of the page, which is paper in every theme */
+.de-pdf-notes { position: absolute; inset: 0; z-index: 2; pointer-events: none; }
+.de-pdf-note { appearance: none; position: absolute; box-sizing: border-box; margin: 0; padding: 0; border: 0; background: none; color: var(--de-page-ink, #000); cursor: pointer; pointer-events: auto; user-select: none; }
+.de-pdf-note-drawn { min-width: 18px; min-height: 18px; border-radius: 3px; }
+.de-pdf-note-note,
+.de-pdf-note-beside {
+  --size: 24px;
+  display: flex; align-items: center; justify-content: center; width: var(--size); height: var(--size);
+  /* (all of it on the page, which cuts off what is not) */
+  left: clamp(0px, var(--x) - var(--size) / 2, 100% - var(--size)); top: clamp(0px, var(--y) - var(--size) / 2, 100% - var(--size));
+}
+.de-pdf-note-beside { --size: 18px; }
+.de-pdf-note svg { fill: var(--note); }
+.de-pdf-note:hover, .de-pdf-note[aria-expanded='true'] { background: var(--de-accent-soft); background: color-mix(in srgb, var(--de-accent) 22%, transparent); border-radius: 4px; }
+.de-pdf-note:focus-visible { outline: 2px solid var(--de-accent); outline-offset: 1px; border-radius: 4px; }
+.de-pdf .textLayer.selecting ~ .de-pdf-notes > * { pointer-events: none; }
+.de-pdf-card {
+  position: absolute; z-index: 30; box-sizing: border-box; width: 320px; overflow: auto; padding: 4px 0; padding-inline-end: var(--close); --close: 36px; background: var(--de-pop); color: var(--de-text);
+  border: 1px solid var(--de-border); border-radius: 10px; box-shadow: var(--de-pop-shadow); font: 13px/1.45 var(--de-font); text-align: start; outline: none; cursor: default;
+}
+/* in a column of its own, where the text does not go under it as it is scrolled */
+.de-pdf-card > .de-pdf-card-close { position: sticky; top: 0; float: inline-end; width: calc(var(--close) - 6px); height: calc(var(--close) - 6px); margin-inline-end: calc(3px - var(--close)); padding: 0; justify-content: center; }
+@media (pointer: coarse) { .de-pdf-card { --close: 50px; } }
+.de-pdf-card-part { padding: 8px 14px; padding-inline-end: 4px; }
+.de-pdf-card-part + .de-pdf-card-part { border-top: 1px solid var(--de-border); }
+.de-pdf-card-by { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; overflow-wrap: anywhere; }
+.de-pdf-card-by time { color: var(--de-muted); font-size: 12px; }
+.de-pdf-card-text { margin-top: 2px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; cursor: text; }
+.de-pdf-card-text em { color: var(--de-muted); }
 
 /* ---------------------------------------------------------------- editing */
 .de-mode {
@@ -1075,6 +1342,8 @@ a > .de-away { text-decoration: none; cursor: pointer; }
 }
 .de-tb-grid button:hover { transform: scale(1.15); }
 .de-tb-grid button.on { box-shadow: 0 0 0 2px var(--de-pop), 0 0 0 3.5px var(--de-accent); }
+:is(.de-tb-grid, .de-gridpick) button:focus-visible { outline: 2px solid var(--de-text); outline-offset: 1px; }
+:is(.de-symbols button, .de-tb-none):focus-visible { outline: 2px solid var(--de-accent); outline-offset: -2px; }
 .de-tb-custom {
   margin: 10px 0 6px;
   color: var(--de-muted);
@@ -1141,6 +1410,22 @@ a > .de-away { text-decoration: none; cursor: pointer; }
 ::highlight(de-find) { background-color: var(--de-find); color: var(--de-find-ink); }
 ::highlight(de-find-cur) { background-color: var(--de-find-on); color: var(--de-find-ink); }
 ::highlight(de-cm-draft) { background-color: var(--de-cm-on); }
+/* several ranges: one layer, so that where two overlap is tinted once */
+.de-ranges { position: absolute; inset: 0; opacity: 0.14; pointer-events: none; }
+.de-ranges > div { position: absolute; background: var(--de-accent); }
+.de-addmode {
+  position: absolute;
+  inset-inline-end: 8px;
+  bottom: 8px;
+  z-index: 6;
+  padding: 4px 8px;
+  border: 1px solid var(--de-accent);
+  border-radius: 4px;
+  background: var(--de-head);
+  color: var(--de-head-ink);
+  font: 12px/1.3 var(--de-font);
+  pointer-events: none;
+}
 .de-range {
   position: absolute;
   background: var(--de-accent-soft);
@@ -1179,13 +1464,30 @@ a > .de-away { text-decoration: none; cursor: pointer; }
 .de-prompt input:focus { border-color: var(--de-accent); }
 .de-prompt .de-btn { border: 1px solid var(--de-border); background: var(--de-pop); }
 .de-shape-sel { position: absolute; border: 1.5px solid var(--de-accent); pointer-events: none; z-index: 5; transform-origin: 50% 50%; }
-.de-handle { position: absolute; background: var(--de-page); border: 1px solid var(--de-accent); border-radius: 2px; pointer-events: auto; }
-.de-h-nw, .de-h-se { cursor: nwse-resize; }
-.de-h-ne, .de-h-sw { cursor: nesw-resize; }
-.de-h-n, .de-h-s { cursor: ns-resize; }
-.de-h-e, .de-h-w { cursor: ew-resize; }
+.de-shape-type { position: absolute; width: 1px; height: 1.6em; padding: 0; margin: 0; border: 0; resize: none; opacity: 0; pointer-events: none; overflow: hidden; }
+/* what an input method composes is seen under its shape */
+.de-shape-type.on { opacity: 1; z-index: 6; padding: 0 4px; font: 14px/1.4 var(--de-font); background: var(--de-pop); color: var(--de-text); outline: 1px solid var(--de-accent); }
+.de-band { position: absolute; border: 1px dashed var(--de-accent); background: var(--de-accent-soft); background: color-mix(in srgb, var(--de-accent) 12%, transparent); pointer-events: none; z-index: 5; }
+.de-handle { position: absolute; background: var(--de-page); border: 1px solid var(--de-accent); border-radius: 2px; pointer-events: auto; touch-action: none; }
+.de-stem { position: absolute; border-left: 1px solid var(--de-accent); }
+.de-h-rot { border-radius: 50%; cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20' fill='none'%3E%3Cpath d='M15.5 10a5.5 5.5 0 1 1-2-4.3M14 2.5v3.5h-3.5' stroke='white' stroke-width='3.5'/%3E%3Cpath d='M15.5 10a5.5 5.5 0 1 1-2-4.3M14 2.5v3.5h-3.5' stroke='black' stroke-width='1.5'/%3E%3C/svg%3E") 10 10, grab; }
+/* a finger needs more than the handle drawn */
+@media (pointer: coarse) {
+  .de-handle::after { content: ''; position: absolute; inset: -100%; }
+}
 .de-slide-editable [data-top] { cursor: move; }
+/* a shape of which only the outline is drawn takes the pointer there alone */
+.de-slide-editable .de-el:has(> .de-hits) { pointer-events: none; }
+.de-slide-editable .de-hits > path { pointer-events: stroke; }
 .de-slide-editable [data-sid] { cursor: text; }
+.de-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
 .de-present {
   position: fixed;
   inset: 0;
@@ -1206,6 +1508,7 @@ a > .de-away { text-decoration: none; cursor: pointer; }
 .de-el[data-unseen] { pointer-events: none; }
 .de-present [data-act] > .de-el[data-unseen] { pointer-events: auto; }
 .de-present[data-awake] [data-act] > .de-el, .de-present[data-awake] span[data-act] { cursor: pointer; }
+.de-slide-frame:not(.de-slide-editable) span[data-act], .de-slide-frame:not(.de-slide-editable) [data-act] > .de-el { cursor: pointer; }
 .de-present .de-slide { box-shadow: none; }
 /* (a hidden slide that was asked for is shown as any other: pale is its mark in the editor) */
 .de-present .de-hidden-slide { opacity: 1; }
@@ -1250,14 +1553,40 @@ a > .de-away { text-decoration: none; cursor: pointer; }
   bottom: 56px;
   z-index: 4;
 }
+.de-ol-margin,
+.de-ol-line { position: absolute; }
+.de-ol-margin { background: var(--de-head); border-right: 1px solid var(--de-corner-border); z-index: 1; }
+.de-ol-margin.de-ol-above { border-right: 0; border-bottom: 1px solid var(--de-corner-border); }
+/* the bracket: a line down (across) the middle of the group's lane */
+.de-ol-line { z-index: 1; pointer-events: none; background: linear-gradient(var(--de-head-ink), var(--de-head-ink)) center / 1px 100% no-repeat; }
+.de-ol-line.de-ol-above { background-size: 100% 1px; }
+.de-ol-btn {
+  position: absolute;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid var(--de-head-ink);
+  border-radius: 2px;
+  background: var(--de-head);
+  color: var(--de-head-ink);
+  font: 10px/1 system-ui, sans-serif;
+  cursor: pointer;
+}
+.de-ol-btn:hover { background: var(--de-tab-hover); }
 .de-grip-c { position: absolute; top: 0; width: 6px; cursor: col-resize; z-index: 3; }
 .de-grip-r { position: absolute; left: 0; height: 6px; cursor: row-resize; z-index: 3; }
 .de-grip-c:hover, .de-grip-r:hover { background: var(--de-accent-soft); background: color-mix(in srgb, var(--de-accent) 35%, transparent); }
 .de-ctx {
   position: fixed;
   z-index: 50;
+  /* (higher than the window, it scrolls; a submenu, fixed, is not clipped by this) */
+  max-height: calc(100vh - 8px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   min-width: 240px;
-  max-width: 340px;
+  max-width: min(380px, calc(100vw - 8px));
   padding: 6px 0;
   background: var(--de-pop);
   border-radius: var(--de-radius-lg);
@@ -1288,7 +1617,7 @@ a > .de-away { text-decoration: none; cursor: pointer; }
 .de-ctx-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .de-ctx-hint { margin-left: 16px; color: var(--de-muted); font-size: 12px; }
 .de-ctx-more { display: inline-flex; margin: 0 -6px 0 8px; color: var(--de-muted); transform: rotate(-90deg); }
-.de-ctx-sub { min-width: 200px; max-height: calc(100vh - 8px); overflow-y: auto; }
+.de-ctx-sub { min-width: 200px; }
 .de-ctx-sep { height: 1px; margin: 6px 0; background: var(--de-sep); }
 .de-ctx-head { padding: 6px 16px 2px 38px; color: var(--de-muted); font-size: 11px; font-weight: 600; letter-spacing: 0.03em; text-transform: uppercase; }
 .de-tab-add { display: inline-flex; align-items: center; padding: 0 10px; }
@@ -1299,12 +1628,15 @@ a > .de-away { text-decoration: none; cursor: pointer; }
 .de-fref-pt { border-style: dashed; }
 .de-cell-hl { z-index: 4; pointer-events: none; color: var(--de-sheet-ink); overflow: hidden; overflow-wrap: break-word; }
 .de-cell-edit { overflow-wrap: break-word; }
+/* what the text of the editor is measured in (see `useEditBox`) */
+.de-cell-ruler { left: 0; top: 0; visibility: hidden; pointer-events: none; }
 /* the field that has the keyboard while no cell is edited (see XlsxView): there to receive typed / composed / inserted text */
 .de-cell-sink { position: absolute; z-index: 0; padding: 0; margin: 0; border: 0; outline: none; resize: none; overflow: hidden; opacity: 0; pointer-events: none; background: transparent; caret-color: transparent; }
 /* the corner of the selection: dragged to copy it down / right */
 .de-fill-handle { position: absolute; z-index: 4; box-sizing: border-box; width: 8px; height: 8px; border: 1px solid var(--de-page); background: var(--de-accent); cursor: crosshair; }
 /* the cells copied or cut, until they are pasted or let go: dashes on the colour of the sheet, so that they are seen over
    the line round the cell selected too */
+.de-filled { position: absolute; z-index: 3; box-sizing: border-box; border: 1px solid var(--de-accent); pointer-events: none; }
 .de-taken { position: absolute; z-index: 4; box-sizing: border-box; border: 2px solid var(--de-page); pointer-events: none; }
 .de-taken::before { content: ''; position: absolute; inset: -2px; border: 2px dashed var(--de-accent); }
 .de-fill-preview { position: absolute; z-index: 3; box-sizing: border-box; border: 1px dashed var(--de-sheet-ink); pointer-events: none; }
@@ -1327,10 +1659,14 @@ a > .de-away { text-decoration: none; cursor: pointer; }
   text-align: left;
   white-space: normal;
 }
-/* offered before anything is asked for, over cells that may be clicked next: no wider than the names and short signatures need */
 .de-fbegin { max-width: 300px; }
+/* offered before anything is asked for: in the formula bar beside the "=", over no cell. The names that fit in one line (the
+   others wrap out of sight); between them the bar is clicked */
+.de-foffer { position: absolute; z-index: 1; left: 124px; right: 8px; top: 0; bottom: 1px; display: flex; flex-wrap: wrap; overflow: hidden; font-family: var(--de-font); color: var(--de-muted); pointer-events: none; }
+.de-foffer .de-fsug { padding: 0 8px; pointer-events: auto; }
+.de-foffer .de-fsug-name { font-weight: 400; }
 .de-fsug { padding: 3px 10px; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.de-fsug.on, .de-fidle .de-fsug:hover { background: var(--de-hover-soft); }
+.de-fsug.on, .de-foffer .de-fsug:hover { background: var(--de-hover-soft); }
 .de-fsug-name { font-weight: 600; }
 .de-fsug-args { margin-left: 2px; color: var(--de-muted); }
 .de-fsug-desc { margin-top: 2px; color: var(--de-muted); font-size: 11.5px; white-space: normal; }
@@ -1340,6 +1676,29 @@ a > .de-away { text-decoration: none; cursor: pointer; }
 /* XLSX: the addresses in a cell's text, and the card of the selected cell's links (under it) */
 .de-xlink { text-decoration: underline; color: var(--de-sheet-link); }
 .de-xlink-own { color: inherit; }
+.de-note-card {
+  position: absolute;
+  z-index: 29;
+  box-sizing: border-box;
+  overflow: hidden;
+  padding: 8px 10px;
+  background: var(--de-pop);
+  border: 1px solid var(--de-border);
+  border-radius: 8px;
+  box-shadow: var(--de-pop-shadow);
+  font: 13px/1.4 var(--de-font);
+  color: var(--de-text);
+  text-align: start;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+/* (cut at its height: the text goes on) */
+.de-note-card[data-more]::after { content: '…'; position: absolute; inset: auto 0 0; padding: 16px 10px 2px; background: linear-gradient(transparent, var(--de-pop) 65%); font-weight: 700; }
+.de-note-card > div + div { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--de-border); }
+/* (a note set to stay visible: as the file has it, over the cells; a click goes to the cell under it) */
+.de-note { position: absolute; z-index: 5; box-sizing: border-box; overflow: hidden; padding: 2px 5px; background: var(--de-note-bg); border: 1px solid var(--de-note-line); color: var(--de-note-ink); font: 12px/1.35 var(--de-font); text-align: start; white-space: pre-wrap; overflow-wrap: anywhere; pointer-events: none; }
+.de-note-line { position: absolute; left: 0; top: 0; z-index: 5; overflow: visible; stroke: var(--de-note-line); pointer-events: none; }
 .de-linkcard {
   position: absolute;
   z-index: 30;
@@ -1367,6 +1726,16 @@ a > .de-away { text-decoration: none; cursor: pointer; }
 .de-linkcard-goto:hover { text-decoration: underline; }
 .de-linkcard-goto { padding: 0; border: 0; background: none; font: inherit; font-weight: 500; cursor: pointer; text-align: left; }
 .de-linkcard-hint { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--de-muted); font-size: 12px; }
+/* XLSX: what the file says to enter in the selected cell; the cells under it can be clicked */
+.de-prompt-card {
+  position: absolute; z-index: 29; box-sizing: border-box; width: max-content; padding: 6px 10px; overflow: hidden; pointer-events: none;
+  background: var(--de-pop); border: 1px solid var(--de-border); border-radius: 8px; box-shadow: var(--de-pop-shadow);
+  color: var(--de-text); font: 13px/1.4 var(--de-font); text-align: left; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.de-prompt-card > b { display: block; }
+/* (a cell with a note and an input message: one under the other) */
+.de-card-stack { position: absolute; z-index: 29; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; pointer-events: none; }
+.de-card-stack > * { position: relative; flex: 0 1 auto; min-height: 36px; max-width: 100%; }
 /* XLSX: the list of values a cell takes (its data validation): a button at the cell, the values under it; its dialog */
 .de-list-btn {
   position: absolute; z-index: 4; display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box; padding: 0;
@@ -1495,7 +1864,8 @@ a > .de-away { text-decoration: none; cursor: pointer; }
   position: absolute;
   top: 12px;
   left: 12px;
-  z-index: 6;
+  /* under the Find bar, which is as wide as a phone */
+  z-index: 5;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1604,6 +1974,12 @@ a > .de-away { text-decoration: none; cursor: pointer; }
 .de-details dt { color: var(--de-muted); }
 .de-details dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .de-details-sep { grid-column: 1 / -1; height: 1px; background: var(--de-sep); }
+.de-about { display: flex; flex-direction: column; gap: 10px; }
+.de-about a { color: var(--de-accent); text-decoration: none; border-radius: 2px; }
+.de-about a:hover { text-decoration: underline; }
+.de-about a:focus-visible { outline: 2px solid var(--de-accent); outline-offset: 2px; }
+.de-about-report { display: flex; flex-direction: column; gap: 2px; padding-top: 10px; border-top: 1px solid var(--de-sep); font-size: 13px; }
+.de-about-report a { align-self: flex-start; font-weight: 500; }
 .de-toast {
   position: absolute;
   left: 50%;
@@ -1620,6 +1996,16 @@ a > .de-away { text-decoration: none; cursor: pointer; }
 /* (two at once, as why a value was refused and what was not entered: the second above the first) */
 .de-toast ~ .de-toast {
   bottom: 76px;
+}
+.de-preparing {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  white-space: nowrap;
+}
+.de-preparing .de-btn {
+  color: inherit;
+  background: transparent;
 }
 
 /* xlsx: find, borders popover */
@@ -1644,6 +2030,8 @@ a > .de-away { text-decoration: none; cursor: pointer; }
 .de-collab-syncing .de-collab-dot { background: var(--de-status-busy); animation: de-collab-pulse 1s ease-in-out infinite alternate; }
 .de-collab-offline .de-collab-dot { background: var(--de-status-idle); }
 .de-collab-error { color: var(--de-danger); }
+.de-collab-unsent { height: 24px; padding: 0 9px; border: 1px solid var(--de-danger); border-radius: var(--de-radius-xl); font: inherit; font-size: 12px; color: var(--de-danger); background: var(--de-head); white-space: nowrap; cursor: pointer; }
+.de-collab-unsent-entry { display: flex; flex-direction: column; gap: 6px; }
 .de-collab-error .de-collab-dot { background: var(--de-status-error); }
 @keyframes de-collab-pulse { to { opacity: 0.35; } }
 @media (max-width: 640px) { .de-collab-label { display: none; } }
@@ -1743,6 +2131,7 @@ a > .de-away { text-decoration: none; cursor: pointer; }
 .de-cm-at { color: var(--de-accent); font-weight: 600; }
 .de-cm-count { margin: 8px 0 0 36px; padding-top: 8px; border-top: 1px solid var(--de-sep); color: var(--de-accent); font-size: 12px; }
 .de-cm-unplaced { display: block; margin-top: 8px; color: var(--de-muted); font-size: 12px; }
+.de-cm-where { margin: 0 0 8px; color: var(--de-muted); font-size: 12px; }
 .de-cm-unsent { display: block; margin-top: 8px; color: var(--de-accent); font-size: 12px; font-style: italic; }
 .de-cm-kept { display: block; width: 100%; text-align: left; font: inherit; color: inherit; }
 .de-cm-kept > span { display: block; }
@@ -1785,6 +2174,9 @@ a > .de-away { text-decoration: none; cursor: pointer; }
 /* an SVG file: the picture alone, scaled down to fit */
 .de-picture { display: flex; align-items: center; justify-content: center; padding: 24px; box-sizing: border-box; }
 .de-picture img { display: block; max-width: 100%; max-height: 100%; object-fit: contain; }
+/* what a picture leaves transparent: on a dark ground a checkerboard, as most icons and logos are black, or white, on nothing.
+   (the picture is a file: a dark variant of its own is for a page that is dark behind it) */
+.de-picture img { color-scheme: light; background: repeating-conic-gradient(var(--de-checker-a) 0 25%, var(--de-checker-b) 0 50%) 0 0 / 16px 16px; }
 .de-body-stacked { flex-direction: column; }
 .de-src-pane { position: relative; flex: none; min-width: 0; min-height: 0; display: flex; background: var(--de-chrome); }
 .de-body-stacked .de-src-pane { width: auto !important; }
@@ -1806,6 +2198,7 @@ a > .de-away { text-decoration: none; cursor: pointer; }
 .de-dark .de-src-btn { color: var(--de-text); }
 .de-src-btn:hover { background: var(--de-hover); }
 .de-src-notice { flex: none; padding: 6px 12px; font-size: 12px; line-height: 1.4; color: var(--de-muted); background: var(--de-head); border-bottom: 1px solid var(--de-border); }
+.de-protected .de-btn { margin-inline-start: 8px; padding: 1px 8px; border: 1px solid var(--de-border); background: var(--de-pop); color: var(--de-text); }
 .de-src-scroll { flex: 1; min-height: 0; overflow: auto; display: flex; align-items: stretch; background: var(--de-src-bg); }
 .de-src-gutter, .de-src-hl, .de-src-input { margin: 0; font: 13px/20px var(--de-src-font); letter-spacing: 0; tab-size: 4; white-space: pre; word-wrap: normal; overflow-wrap: normal; }
 .de-src-gutter {
@@ -1904,3 +2297,17 @@ a > .de-away { text-decoration: none; cursor: pointer; }
   /* menus and cards have an edge */
   .de-root :is(.de-dd-pop, .de-tb-pop, .de-ctx, .de-cm-pop, .de-dialog) { outline: 1px solid CanvasText; }
 }
+.de-fc { width: 440px; }
+.de-fc-panel { display: flex; flex-direction: column; gap: 10px; min-height: 280px; }
+.de-fc-panel > * { flex: none; }
+.de-fc-field { display: flex; align-items: center; gap: 8px; font-size: 13px; min-width: 0; }
+.de-fc-field > span { flex: none; min-width: 96px; }
+.de-fc-field input, .de-fc-field select { flex: 1; min-width: 0; }
+.de-fc-field output { overflow-wrap: anywhere; }
+.de-dialog input.de-fc-color { flex: none; width: 44px; height: 28px; padding: 2px; }
+.de-dialog input[type='checkbox'] { width: auto; }
+.de-fc-line { padding: 5px 10px; border: 1px solid var(--de-border); border-radius: var(--de-radius); background: var(--de-pop); color: var(--de-text); font: inherit; font-size: 12.5px; cursor: pointer; }
+.de-fc-line[aria-pressed='true'] { background: var(--de-accent); border-color: var(--de-accent); color: var(--de-accent-ink); }
+.de-fc-line[aria-pressed='mixed'] { border-style: dashed; border-color: var(--de-accent); }
+.de-fc-preview { display: grid; width: 160px; align-self: center; padding: 4px; background: var(--de-input-bg); }
+.de-fc-preview span { height: 30px; }

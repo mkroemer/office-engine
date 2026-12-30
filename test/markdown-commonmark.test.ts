@@ -63,9 +63,8 @@ const GFM_ON_PURPOSE: Record<string, number[]> = {
   'HTML is shown as text': [12, 22],
   // `xmpp:` is no scheme a link may have
   'address with another scheme': [19],
-}
-const GFM_NOT_READ: Record<string, number[]> = {
-  'footnotes are not read': [23, 24, 25],
+  // (GitHub drops one: here nothing of the text goes without a word)
+  'a footnote without a mark is shown as text': [23],
 }
 /** an example whose result its source leaves open */
 const GFM_ANY = '<IGNORE>\n'
@@ -83,7 +82,7 @@ describe('the examples of CommonMark 0.31.2 and of GitHub’s extensions', () =>
 
   test('every extension example gives its HTML, but those listed', () => {
     expect(extensions.length).toBe(30)
-    expect(failing(extensions, (e, out) => e.html === GFM_ANY || comparableGfm(out) === comparableGfm(e.html))).toEqual(listed(GFM_ON_PURPOSE, GFM_NOT_READ))
+    expect(failing(extensions, (e, out) => e.html === GFM_ANY || comparableGfm(out) === comparableGfm(e.html))).toEqual(listed(GFM_ON_PURPOSE))
   })
 })
 
@@ -258,6 +257,20 @@ const HTML_ELEMENTS: Record<string, string[]> = {
 }
 const MATHML = ['math', 'semantics', 'annotation', 'mrow', 'mi', 'mn', 'mo', 'mtext', 'mspace', 'msup', 'msub', 'msubsup', 'mfrac', 'msqrt', 'mroot', 'mover', 'munder', 'munderover', 'mtable', 'mtr', 'mtd', 'mstyle', 'merror', 'mpadded', 'mphantom']
 
+/** the only declarations a formula is styled with: its alignment, room, rules and strikes. No text of the source */
+const MATH_STYLE = (() => {
+  const line = '(?:0\\.06em (?:solid|dashed)|3px double)'
+  const stroke = 'linear-gradient\\(to (?:top left|top right|top|right),transparent calc\\(50% - 0\\.04em\\),currentColor calc\\(50% - 0\\.04em\\) calc\\(50% \\+ 0\\.04em\\),transparent calc\\(50% \\+ 0\\.04em\\)\\)'
+  const one = `(?:text-align:(?:left|right)|padding(?:-(?:left|right|top|bottom))?:(?:0|0\\.15em|1em|2em)|border(?:-(?:left|right|top|bottom))?:${line}|border-collapse:collapse|background-image:${stroke}(?:,${stroke})*|(?:-webkit-)?print-color-adjust:exact)`
+  return new RegExp(`^${one}(?:;${one})*$`)
+})()
+
+/** and the classes beside them, for a page that forbids `style` attributes */
+const MATH_CLASS = (() => {
+  const one = 'tex-(?:box|side-(?:top|bottom|left|right)|strike-(?:h|v|bltr|tlbr|bltr-tlbr)|left|right|pl-[012]|pr-0|ruled|rule-(?:left|right|top|bottom)-(?:solid|dashed|double))'
+  return new RegExp(`^${one}(?: ${one})*$`)
+})()
+
 /** what in a piece of HTML is not allowed, as an HTML parser reads it */
 async function violations(html: string): Promise<string[]> {
   const bad: string[] = []
@@ -273,8 +286,12 @@ async function violations(html: string): Promise<string[]> {
         const allowed = Object.hasOwn(HTML_ELEMENTS, e.tagName) ? HTML_ELEMENTS[e.tagName] : undefined
         if (!math && !allowed) bad.push(`element ${e.tagName}`)
         for (const [name, raw] of e.attributes) {
-          if (math ? /^on|^(href|src|style|xlink:href|action)$/.test(name) : !allowed?.includes(name)) bad.push(`attribute ${e.tagName} ${name}`)
-          if (math) continue
+          if (math ? /^on|^(href|src|xlink:href|action)$/.test(name) : !allowed?.includes(name)) bad.push(`attribute ${e.tagName} ${name}`)
+          if (math) {
+            if (name === 'style' && !MATH_STYLE.test(raw)) bad.push(`style ${raw}`)
+            if (name === 'class' && !MATH_CLASS.test(raw)) bad.push(`class ${raw}`)
+            continue
+          }
           const v = value(e.tagName, name, raw)
           // (the scheme as the browser's own parser reads it; an address it cannot read goes nowhere)
           const scheme = (name === 'href' || name === 'src') && URL.canParse(v, 'https://base.invalid/') ? new URL(v, 'https://base.invalid/').protocol : 'https:'
@@ -435,4 +452,14 @@ describe('@p10node/markdown: no text takes more than its length', () => {
     expect(render('*a **a '.repeat(25_000) + 'b' + ' a** a*'.repeat(25_000))).toContain('<em>a <strong>a ')
     expect(render('!['.repeat(50_000) + 'a' + '](u)'.repeat(50_000))).toBe('<p><img src="u" alt="a"></p>')
   }, 60_000)
+})
+
+describe('@p10node/markdown: a formula’s styles', () => {
+  test('boxes, strikes and rules are styled from the fixed list, with nothing of the source', async () => {
+    const md = '$$\\boxed{a}+\\cancel{b}+\\bcancel{c}+\\xcancel{d}+\\sout{e}$$\n\n$$\\begin{array}{|l||r:c|}\\hline a & b & c\\\\ \\hdashline d & e & f \\\\ \\cline{1-2}\\end{array}$$\n\n$$\\begin{aligned} a &= 1 & b &= 2 \\end{aligned}$$\n\n$$\\begin{cases} a & b \\end{cases}$$'
+    const html = render(md)
+    expect(html.match(/ style="/g)!.length).toBeGreaterThan(8)
+    expect(await violations(html)).toEqual([])
+    expect(await violations('<math><mrow style="background-image:url(x)"></mrow></math>')).toHaveLength(1)
+  })
 })

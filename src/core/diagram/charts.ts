@@ -72,11 +72,15 @@ export interface GanttTask {
   active?: boolean
   crit?: boolean
   milestone?: boolean
+  /** where the bar stops, when the days left out after it are part of the task's time */
+  shown?: number
 }
 
 export interface Gantt {
   title?: string
   sections: { name: string; tasks: GanttTask[] }[]
+  /** the dates of the tasks are times of a day: the axis shows no date */
+  timesOnly?: boolean
 }
 
 const HOUR = 3600e3
@@ -112,18 +116,27 @@ export function renderGantt(g: Gantt): Rendered {
   const X = (t: number) => x0 + (t - t0) * scale
   const svg = new Svg()
   const H = y0 + tasks.length * ROW + axisH + MARGIN + 6
-  // ticks
+  // ticks: from two days on, one of a day at least, so that the axis names days
   const steps = [HOUR, 3 * HOUR, 6 * HOUR, 12 * HOUR, DAY, 2 * DAY, 7 * DAY, 14 * DAY, 30 * DAY, 91 * DAY, 365 * DAY]
-  let step = steps.find((st) => span / st <= 12) ?? 365 * DAY
+  // (a dozen ticks at most, and no date over the next one)
+  const room = (st: number) => textWidth(st >= 365 * DAY ? '0000' : st >= 30 * DAY ? '0000-00' : st >= DAY || !g.timesOnly ? '0000-00-00' : '00:00', 11) + 4
+  const fits = (st: number) => span / st <= 12 && st * scale >= room(st)
+  let step = steps.find((st) => fits(st) && (g.timesOnly || span < 2 * DAY || st >= DAY)) ?? 365 * DAY
   // past a dozen years: every 2, 5, 10, 20, 50… of them (a tick a year of a span of 100 000 years is 100 000 lines)
-  for (let k = 0; span / step > 12; k++) step *= k % 3 === 1 ? 2.5 : 2
+  for (let k = 0; !fits(step); k++) step *= k % 3 === 1 ? 2.5 : 2
   const first = Math.ceil(t0 / step) * step
+  const date = (d: Date) => `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`
   const label = (t: number) => {
     const d = new Date(t)
-    if (step < DAY) return `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`
+    if (step < DAY) {
+      const time = `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}`
+      if (g.timesOnly) return time
+      // the day, at its beginning and at the first tick
+      return t % DAY === 0 ? date(d) : t - step < t0 ? `${date(d)} ${time}` : time
+    }
     if (step >= 365 * DAY) return String(d.getUTCFullYear())
     if (step >= 30 * DAY) return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}`
-    return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`
+    return date(d)
   }
   const bottom = y0 + tasks.length * ROW + 4
   for (let t = first; t <= t1; t += step) {
@@ -153,7 +166,7 @@ export function renderGantt(g: Gantt): Rendered {
         svg.text(x + 14, y, t.name, { size: 12 })
       } else {
         const xa = X(t.start)
-        const w = Math.max(3, X(t.end) - xa)
+        const w = Math.max(3, X(t.shown ?? t.end) - xa)
         const fill = t.done ? '#c7ccd6' : color
         svg.rect(xa, y - 9, w, 18, { fill, stroke: t.crit ? '#c0392b' : t.active ? THEME.dark : undefined, sw: t.crit || t.active ? 2 : 0 }, 3)
         const tw = textWidth(t.name, 12)

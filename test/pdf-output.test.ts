@@ -1,8 +1,9 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
-import { Font, FontBook, subsetFont } from '../src/core/font'
+import { canvasMeasurer, Font, FontBook, subsetFont, type PlatformMeasurer, type PlatformText } from '../src/core/font'
 import { decodeGif, decodePng, jpegInfo } from '../src/core/draw/image'
 import { ellipsePath, parseColor, parsePath, rectPath } from '../src/core/draw/path'
+import { fromPortable, toPortable } from '../src/core/draw/portable'
 import { pageToSvg } from '../src/core/draw/svg'
 import { parseTransform, svgItems } from '../src/core/draw/svg-in'
 import { layoutParagraphs, type ParaSpec, type RunStyle } from '../src/core/draw/text'
@@ -453,6 +454,15 @@ describe('review: hostile input, copied text, licenses', () => {
   const texts = (items: DrawItem[]) => items.filter((i): i is Extract<DrawItem, { t: 'text' }> => i.t === 'text')
   const contents = (objects: Map<number, { dict: string; stream?: Uint8Array }>) => [...objects.values()].map((o) => (o.stream && !o.dict.includes('/Length1') && !o.dict.includes('/Subtype/') ? latin1(o.stream) : '')).join('\n')
 
+  test('text runs with looks of their own never make a picture refused: past their limit a text takes one look', async () => {
+    const runs = '<tspan fill="#ff0000">a</tspan>'.repeat(1000)
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><defs><text id="t">${runs}</text></defs>${'<use href="#t"/>'.repeat(110)}</svg>`
+    const flat = (items: DrawItem[]): DrawItem[] => items.flatMap((i) => (i.t === 'group' ? flat(i.items) : [i]))
+    const drawn = texts(flat(await svgItems(svg, book()))).length
+    // a hundred texts set run by run, the ten past the limit each as one
+    expect(drawn).toBe(100 * 1000 + 10)
+  }, 20_000)
+
   test('an SVG whose uses repeat uses is refused, not multiplied; a use of itself is drawn once', async () => {
     let svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><defs><rect id="a0" width="1" height="1"/>'
     for (let i = 1; i <= 20; i++) svg += `<g id="a${i}"><use href="#a${i - 1}"/><use href="#a${i - 1}"/></g>`
@@ -749,5 +759,152 @@ describe('final check: precision, reuse, edges', () => {
     const warnings: string[] = []
     await slidePage({ index: 0, w: 10, h: 10, els: [{ t: 'pic', box: { x: 0, y: 0, w: 5, h: 5 }, target: 'a.png' }] }, { fonts: book(), part: () => Promise.reject(Object.create(null)), onWarning: (w) => warnings.push(w) })
     expect(warnings).toEqual(['A picture could not be read: an error'])
+  })
+})
+
+describe('text no file serves, on a page the platform paints', () => {
+  const style = (over: Partial<RunStyle> = {}): RunStyle => ({ font: 'Test Em', size: 10, color: BLACK, ...over })
+  const para = (runs: ParaSpec['runs']): ParaSpec => ({ runs, align: 'left', marL: 0, indent: 0, before: 0, after: 0, emptySize: 10 })
+  /** every UTF-16 unit that starts a code point is a cluster 10 px wide; a line of 8 + 2 px */
+  const fake = (asked: PlatformText[] = []): PlatformMeasurer => (t) => {
+    asked.push(t)
+    const clusters: number[] = []
+    for (let i = 0; i < t.text.length; i += t.text.codePointAt(i)! > 0xffff ? 2 : 1) clusters.push(i)
+    return Promise.resolve({ clusters, advances: clusters.map(() => 10), ascent: 8, descent: 2 })
+  }
+  const viet = 'Tiếng Việt ờ'
+  const lay = async (measurer: PlatformMeasurer | undefined, width = 1000) => {
+    const missing: string[] = []
+    const out = await layoutParagraphs(book().forPlatform(measurer), [para([{ text: viet, style: style({ font: '"Nothing", sans-serif', bold: true }) }])], width, { onMissing: (f) => missing.push(f) })
+    return { out, missing, items: out.items.filter((i): i is Extract<DrawItem, { t: 'text' }> => i.t === 'text') }
+  }
+
+  test('its own characters in the platform font, at the measured advances, with lines broken by them', async () => {
+    const asked: PlatformText[] = []
+    const { items, missing, out } = await lay(fake(asked), 70)
+    expect(asked[0]).toMatchObject({ text: viet, font: '"Nothing", sans-serif', weight: 700, italic: false })
+    // 10 px a character: "Tiếng " | "Việt ờ"
+    expect(items.map((i) => i.text)).toEqual(['Tiếng ', 'Việt ờ'])
+    expect(items[0].font).toEqual({ css: '"Nothing", sans-serif', weight: 700, italic: false })
+    expect(items[1].advances).toEqual([10, 10, 10, 10, 10, 10])
+    expect(out.width).toBe(60)
+    // not "set in Helvetica"
+    expect(missing).toEqual([])
+  })
+
+  test('without a measurer it is Helvetica, as before', async () => {
+    const { items, missing } = await lay(undefined)
+    expect(items[0].font).toBe('Helvetica-Bold')
+    expect(missing).toEqual(['"Nothing", sans-serif'])
+  })
+
+  test('the view of a book shares its files, and text a file serves stays in the file', async () => {
+    const base = book()
+    const out = await layoutParagraphs(base.forPlatform(fake()), [para([{ text: 'abc', style: style() }])], 100)
+    const same = await layoutParagraphs(base, [para([{ text: 'abc', style: style() }])], 100)
+    expect((out.items[0] as Extract<DrawItem, { t: 'text' }>).font).toBe((same.items[0] as Extract<DrawItem, { t: 'text' }>).font)
+    expect(base.platform).toBeUndefined()
+  })
+
+  test('SVG: a tspan for each word, where the advances put it, in the family, weight and style', () => {
+    const page: Page = { w: 100, h: 20, items: [{ t: 'text', x: 5, y: 15, size: 10, font: { css: '"Arial", sans-serif', weight: 700, italic: true }, glyphs: [0, 0, 0, 0, 0, 0], advances: [10, 10, 4, 4, 10, 10], text: 'ờ<  cd', clusters: [0, 1, 2, 3, 4, 5], fill: BLACK }] }
+    const svg = pageToSvg(page)
+    expect(svg).toContain('font-family="&quot;Arial&quot;, sans-serif" font-size="10" font-weight="bold" font-style="italic"')
+    expect(svg).toContain('<tspan x="5">ờ&lt;</tspan><tspan x="33">cd</tspan></text>')
+  })
+
+  test('SVG: a font file under the family named for it, word by word so that the browser can join a ligature; names of clips take a prefix', async () => {
+    const font = await Font.open(EM)
+    const text: DrawItem = { t: 'text', x: 0, y: 15, size: 10, font, glyphs: [1, 2, 3], advances: [8, 5, 6], text: 'fi a', clusters: [0, 2, 3], fill: BLACK }
+    const page: Page = { w: 100, h: 20, items: [{ t: 'group', clip: rectPath(0, 0, 10, 10), items: [text] }] }
+    const svg = pageToSvg(page, { words: true, fontFamily: () => 'de-pf0', idPrefix: 'p3-' })
+    expect(svg).toContain(`font-family="'de-pf0', sans-serif"`)
+    // one space between two words: one element, and the browser sets the space
+    expect(svg).toContain('<text x="0" y="15">fi a</text>')
+    // spaces a justified line made wider, or two of them: each word at its place
+    expect(pageToSvg({ ...page, items: [{ ...text, stretched: true }] }, { words: true })).toContain('<tspan x="0">fi</tspan><tspan x="13">a</tspan>')
+    // one word is written without an element of its own
+    expect(pageToSvg({ ...page, items: [{ ...text, text: 'fi', glyphs: [1], advances: [8], clusters: [0] }] }, { words: true })).toContain('<text x="0" y="15"')
+    // the clip stays: the text reaches past it; one that the text stays inside is left out, with its group
+    const wide: Page = { w: 100, h: 40, items: [{ t: 'group', clip: rectPath(0, 0, 100, 20), items: [text] }] }
+    expect(pageToSvg(wide, { words: true })).not.toContain('<g')
+    expect(pageToSvg(wide)).toContain('clip-path')
+    expect(svg).toContain('<clipPath id="p3-c1">')
+    expect(svg).toContain('clip-path="url(#p3-c1)"')
+    // as before without them: the file's own name, a place for each character
+    expect(pageToSvg(page)).toContain(`<text x="0 0 8 13" y="15" font-family="'Test Em'"`)
+  })
+
+  test('SVG to be painted: the look most texts have is said once, a move is added into the places, a column shares its clip', () => {
+    const font = { css: 'serif', weight: 400, italic: false } as const
+    const text = (over: Partial<Extract<DrawItem, { t: 'text' }>> = {}): DrawItem => ({ t: 'text', x: 0, y: 15, size: 10, font, glyphs: [0, 0, 0, 0], advances: [10, 10, 10, 10], text: 'long', clusters: [0, 1, 2, 3], fill: BLACK, ...over })
+    /** a cell 20 px wide at (x, y), its text moved into it */
+    const cell = (x: number, y: number, over?: Partial<Extract<DrawItem, { t: 'text' }>>): DrawItem => ({ t: 'group', clip: rectPath(x, y, 20, 20), items: [{ t: 'group', transform: [1, 0, 0, 1, x + 2, y], items: [text(over)] }] })
+    const svg = pageToSvg({ w: 100, h: 100, items: [cell(0, 0), cell(0, 20), cell(50, 0), cell(0, 40, { font: { css: 'serif', weight: 700, italic: false } })] }, { words: true })
+    expect(svg).toMatch(/^<svg [^>]*font-family="serif" font-size="10" fill="rgb\(0,0,0\)" font-kerning="normal" text-rendering="geometricPrecision">/)
+    expect(svg).not.toContain('<g')
+    expect(svg.match(/<clipPath /g)).toHaveLength(2)
+    expect(svg).toContain('<text x="2" y="15" clip-path="url(#c1)">long</text><text x="2" y="35" clip-path="url(#c1)">long</text><text x="52" y="15" clip-path="url(#c2)">long</text>')
+    expect(svg).toContain('<text x="2" y="55" font-weight="bold" clip-path="url(#c1)">long</text>')
+    // where most are bold, the others say that they are not
+    const bold = { font: { css: 'serif', weight: 700, italic: true } as const }
+    expect(pageToSvg({ w: 100, h: 100, items: [text(bold), text(bold), text()] }, { words: true })).toContain('<text x="0" y="15" font-weight="normal" font-style="normal">long</text>')
+  })
+
+  test('SVG to be painted: right-to-left words say their direction, each an element at its left edge', async () => {
+    const out = await layoutParagraphs(book().forPlatform(fake()), [para([{ text: 'אב גד', style: style({ font: 'Nothing' }) }])], 1000)
+    const svg = pageToSvg({ w: 400, h: 20, items: out.items }, { words: true })
+    const words = [...svg.matchAll(/<text x="([\d.]+)"[^>]*direction="rtl" text-anchor="end">([^<]+)<\/text>/g)].map((m) => [m[2], Number(m[1])] as const)
+    expect(words.map((w) => w[0])).toEqual(['גד', 'אב'])
+    expect(words[0][1]).toBeLessThan(words[1][1])
+  })
+
+  test('SVG to be painted: a link to an address is an `<a>` over its place; one to a page is not written', () => {
+    const items: DrawItem[] = [{ t: 'group', transform: [1, 0, 0, 1, 5, 6], items: [{ t: 'link', x: 1, y: 2, w: 30, h: 10, url: 'https://example.org/?a=1&b=2' }, { t: 'link', x: 0, y: 0, w: 1, h: 1, url: '', dest: { page: 1 } }] }]
+    expect(pageToSvg({ w: 100, h: 40, items }, { words: true })).toContain('<a href="https://example.org/?a=1&amp;b=2"><rect x="6" y="8" width="30" height="10" fill="none" pointer-events="all"/></a></svg>')
+    expect(pageToSvg({ w: 100, h: 40, items })).not.toContain('<a ')
+  })
+
+  test('SVG: a tab ends a word, and the next one is written at the tab stop', async () => {
+    const out = await layoutParagraphs(book().forPlatform(fake()), [para([{ text: 'a\tb \t\tc', style: style({ font: 'Nothing' }) }])], 1000)
+    const text = out.items[0] as Extract<DrawItem, { t: 'text' }>
+    // (the tab's advance is the glyph's before it: stops are 96 px apart)
+    expect(text.advances[0]).toBe(96)
+    const svg = pageToSvg({ w: 400, h: 20, items: out.items })
+    expect(svg).toContain('<tspan x="0">a</tspan><tspan x="96">b</tspan><tspan x="288">c</tspan>')
+  })
+
+  test('the platform font crosses as it is, and a PDF file writes it in Helvetica with a warning', async () => {
+    const { items } = await lay(fake())
+    const page: Page = { w: 200, h: 50, items }
+    const portable = toPortable([page])
+    expect(portable.fonts).toEqual([])
+    expect(await fromPortable(structuredClone(portable))).toEqual([page])
+    const warnings: string[] = []
+    const pdf = await writePdf([page], { onWarning: (w) => warnings.push(w) })
+    expect(latin1(pdf).startsWith('%PDF')).toBe(true)
+    expect(latin1(pdf)).toContain('/BaseFont/Helvetica-Bold')
+    expect(warnings).toEqual(['Text in a font of the platform ("Nothing", sans-serif) cannot be embedded: it is set in Helvetica'])
+  })
+
+  test('the canvas measurer: a character measured once, a word once for its kerning, a number not at all', async () => {
+    const measured: string[] = []
+    // (a kerned pair: "AV" is 2 px narrower than A and V)
+    const ctx = { font: '', textRendering: 'auto', measureText: (t: string) => (measured.push(t), { width: [...t.replace(/\p{M}/gu, '')].length * 10 - (t.includes('AV') ? 2 : 0), fontBoundingBoxAscent: 9, fontBoundingBoxDescent: 3 }) }
+    const m = canvasMeasurer(ctx)!
+    const of = (text: string) => m({ text, font: 'serif', size: 10, weight: 400, italic: false })
+    // (the clusters of a word share its width as their characters are wide: graphemes, white space one by one)
+    expect(await of('AV e\u0301')).toEqual({ clusters: [0, 1, 2, 3], advances: [9, 9, 10, 10], ascent: 9, descent: 3 })
+    // (in fractions of a pixel, as the picture is to be painted)
+    expect([ctx.font, ctx.textRendering]).toEqual(['400 10px serif', 'geometricPrecision'])
+    let before = measured.length
+    expect((await of('AV AV')).advances).toEqual([9, 9, 10, 9, 9])
+    expect(measured.length).toBe(before)
+    await of('0123456789.,-')
+    before = measured.length
+    for (let i = 0; i < 100; i++) expect((await of(`${1000 + i * 7}.25`)).advances).toEqual(Array(7).fill(10))
+    expect(measured.length).toBe(before)
+    expect((await of('x'.repeat(100))).advances).toEqual(Array(100).fill(10))
+    expect(canvasMeasurer()).toBeUndefined()
   })
 })

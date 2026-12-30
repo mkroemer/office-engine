@@ -142,6 +142,8 @@ const tooLarge = () => new Error(`An SVG picture of more than ${MAX_SVG_ELEMENTS
 class SvgReader {
   /** elements and path segments drawn so far */
   private drawn = 0
+  /** the runs set apart so far, past the first of their text */
+  private extraRuns = 0
   private segments = 0
   /** the ids a `use` is drawing: one that refers back to itself is drawn once */
   private using = new Set<string>()
@@ -347,17 +349,32 @@ class SvgReader {
   }
 
   private async text(el: XEl, st: Style): Promise<DrawItem[]> {
-    // one line: the element's text and its tspans', at the element's place
-    const text = textOf(el).replace(/\s+/g, ' ').trim()
-    if (!text) return []
-    const fill = this.paint(st.fill, st.fillOpacity, null, el)
-    const color: Rgba = fill?.t === 'color' ? fill.color : fill ? (fill.stops[0]?.color ?? { r: 0, g: 0, b: 0, a: 1 }) : { r: 0, g: 0, b: 0, a: 0 }
-    if (color.a <= 0) return []
+    // one line: the element's text and its tspans', at the element's place; runs with looks of their own (a chart's
+    // rich text: tspans with no place of their own) are set one after another
+    let styled = !el.t?.trim() && el.c.some((c) => local(c.n) === 'tspan' && (c.a.fill || c.a['font-size'] || c.a['font-weight'] || c.a['font-family'])) && el.c.every((c) => local(c.n) === 'tspan' && !c.a.x && !c.a.y && !c.a.dx && !c.a.dy)
+    // (they are counted apart from the elements: a picture whose runs would pass the limit is still drawn, its
+    // texts past that each in one look)
+    if (styled && (this.extraRuns += el.c.length - 1) > MAX_SVG_ELEMENTS) styled = false
+    const runs = (styled ? el.c.map((c) => ({ text: textOf(c), st: this.style(c, st) })) : [{ text: textOf(el), st }]).map((r) => ({ ...r, text: r.text.replace(/\s+/g, ' ') }))
+    if (runs.length) {
+      runs[0].text = runs[0].text.trimStart()
+      runs[runs.length - 1].text = runs[runs.length - 1].text.trimEnd()
+    }
     const x = num(el.a.x?.split(/[\s,]+/)[0])
     const y = num(el.a.y?.split(/[\s,]+/)[0])
-    const line = await textLine(this.book, text, { font: st.font, size: st.fontSize, bold: st.bold, italic: st.italic, color, underline: st.underline }, { onMissing: this.opts.onMissing })
-    const dx = st.anchor === 'middle' ? -line.width / 2 : st.anchor === 'end' ? -line.width : 0
-    return [{ t: 'group', transform: [1, 0, 0, 1, x + dx, y], items: line.items }]
+    const set: { items: DrawItem[]; at: number }[] = []
+    let width = 0
+    for (const run of runs) {
+      if (!run.text) continue
+      const fill = this.paint(run.st.fill, run.st.fillOpacity, null, el)
+      const color: Rgba = fill?.t === 'color' ? fill.color : fill ? (fill.stops[0]?.color ?? { r: 0, g: 0, b: 0, a: 1 }) : { r: 0, g: 0, b: 0, a: 0 }
+      if (color.a <= 0) continue
+      const line = await textLine(this.book, run.text, { font: run.st.font, size: run.st.fontSize, bold: run.st.bold, italic: run.st.italic, color, underline: run.st.underline }, { onMissing: this.opts.onMissing })
+      set.push({ items: line.items, at: width })
+      width += line.width
+    }
+    const dx = st.anchor === 'middle' ? -width / 2 : st.anchor === 'end' ? -width : 0
+    return set.map(({ items, at }) => ({ t: 'group', transform: [1, 0, 0, 1, x + dx + at, y], items }))
   }
 
   private image(el: XEl): DrawItem[] {

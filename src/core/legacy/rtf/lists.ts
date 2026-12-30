@@ -122,10 +122,12 @@ export class Numbering {
     const outline = typeof pn.lvl === 'number'
     const ilvl = outline ? Math.max(0, Math.min(8, (pn.lvl as number) - 1)) : 0
     const key = outline ? 'outline' : JSON.stringify({ ...pn, start: undefined })
-    let abs = this.pnAbstract.get(key)
+    // (lists of one definition count together: those with another start have one of their own)
+    const kind = key + (pn.start !== undefined && pn.start !== 1 ? ' start' : '')
+    let abs = this.pnAbstract.get(kind)
     if (abs === undefined) {
       abs = this.lists.length + this.pnAbstract.size
-      this.pnAbstract.set(key, abs)
+      this.pnAbstract.set(kind, abs)
       let levels = ''
       for (let k = 0; k < 9; k++) {
         const p: Pn = outline ? { ...this.pnSec[k + 1], ...(k === ilvl ? pn : {}) } : k === 0 ? pn : {}

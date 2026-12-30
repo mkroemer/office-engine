@@ -7,7 +7,8 @@
  * - `\$` is a dollar sign, and a backslash escape is skipped inside math too (`$a\$b$`)
  * - nothing inside a code span (`` `$x$` ``) is math, and a `$` whose closing `$` would be past the start of a code
  *   span is a dollar sign (the code span wins, as on GitHub)
- * - `\(…\)` and `\[…\]` are not math: in Markdown they are escaped brackets
+ * - `\(…\)` and `\[…\]` are escaped brackets in Markdown, and math only where the caller says so (`brackets`): inline
+ *   and display, as KaTeX's auto-render reads them
  */
 import type { TexMath } from '../docx/types'
 
@@ -41,32 +42,55 @@ function codeSpan(s: string, i: number): { run: number; end: number } {
   return { run: j, end: codeEnd(s, j, j - i) }
 }
 
+/** nothing closes it before the text ends: nothing closes a formula opened further on either */
+const NEVER = -2
+/** a code span is in the way (see `closer`) */
+const CODE = -3
+
 /**
- * Where the formula opened at `from` closes: the index of its closing delimiter (`$`, or `$$` when `display`), or -1.
- * Backslash escapes are skipped; a code span before the delimiter means there is no formula (the code wins).
+ * Where the formula opened at `from` closes: the index of its closing delimiter (`$`, `$$` when `display`, or with
+ * `bracket` the backslash before that character), or NEVER. Backslash escapes are skipped; a code span before the
+ * delimiter means there is no formula (the code wins): then `CODE - at`, `at` being where the span begins.
  */
-function closer(s: string, from: number, display: boolean): number {
+function closer(s: string, from: number, display: boolean, bracket?: ')' | ']'): number {
   for (let j = from; j < s.length; ) {
     const c = s[j]
-    if (c === '\\') j += 2
-    else if (c === '`') {
+    if (c === '\\') {
+      if (bracket && s[j + 1] === bracket) return j
+      j += 2
+    } else if (c === '`') {
       const code = codeSpan(s, j)
-      if (code.end >= 0) return -1
+      if (code.end >= 0) return CODE - j
       j = code.run
-    } else if (c === '$' && (!display || s[j + 1] === '$')) return j
+    } else if (!bracket && c === '$' && (!display || s[j + 1] === '$')) return j
     else j++
   }
-  return -1
+  return NEVER
 }
 
 /** the math spans of a text (a paragraph, a heading, a table cell…), in order */
-export function findMath(s: string): MathSpan[] {
+export function findMath(s: string, brackets = false): MathSpan[] {
   const out: MathSpan[] = []
-  if (!s.includes('$')) return out
+  if (!s.includes('$') && !(brackets && s.includes('\\'))) return out
   const n = s.length
+  const unclosed = new Set<string>()
+  // where the code span begins that stopped the last search for `\)` or `\]`: it stops every one that begins before it
+  // (each searched up to it again, which took the square of thousands of openings)
+  const code = { ')': 0, ']': 0 }
   for (let i = 0; i < n; ) {
     const c = s[i]
     if (c === '\\') {
+      const close = !brackets ? undefined : s[i + 1] === '(' ? ')' : s[i + 1] === '[' ? ']' : undefined
+      if (close && !unclosed.has(close) && i >= code[close]) {
+        const e = closer(s, i + 2, false, close)
+        if (e === NEVER) unclosed.add(close)
+        else if (e <= CODE) code[close] = CODE - e
+        else if (e >= 0 && s.slice(i + 2, e).trim()) {
+          out.push({ start: i, end: e + 2, tex: s.slice(i + 2, e), delim: close === ']' ? '$$' : '$' })
+          i = e + 2
+          continue
+        }
+      }
       i += 2
       continue
     }
@@ -110,14 +134,15 @@ export function mathSource(m: TexMath): string {
   return m.delim + m.tex + m.delim
 }
 
-/** `$$` lines that open a display formula the lines after them close: the block's lines are one paragraph, whatever they start with */
-export function displayEnd(lines: string[], i: number): number {
-  const line = lines[i]
-  const at = line.indexOf('$$')
-  if (at < 0 || !/^ {0,3}\$\$/.test(line) || line.indexOf('$$', at + 2) >= 0) return -1
+/** `$$` (with `brackets`, or `\[`) lines that open a display formula the lines after them close: the block's lines are one paragraph, whatever they start with */
+export function displayEnd(lines: string[], i: number, brackets = false): number {
+  const open = /^ {0,3}(\$\$|\\\[)/.exec(lines[i])
+  if (!open || (open[1] !== '$$' && !brackets)) return -1
+  const close = open[1] === '$$' ? '$$' : '\\]'
+  if (lines[i].indexOf(close, open[0].length) >= 0) return -1
   for (let j = i + 1; j < lines.length && j < i + 1000; j++) {
     if (!lines[j].trim()) return -1
-    if (lines[j].includes('$$')) return j
+    if (lines[j].includes(close)) return j
   }
   return -1
 }

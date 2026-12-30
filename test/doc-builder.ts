@@ -4,6 +4,8 @@
  * table, fonts, lists, sections, headers, notes, fields, drawings) and the Data stream (inline pictures).
  */
 
+import { writeCfb } from './cfb-writer'
+
 // ---------------------------------------------------------------- bytes
 
 class Buf {
@@ -147,8 +149,38 @@ export interface Run {
   text: string
   c?: number[]
   note?: string
-  float?: { rect: [number, number, number, number]; pib: number }
-  comment?: { text: string; author: string; initials: string; range: number }
+  float?: ShapeSpec
+  /** a further anchor (\x08) of the floating shape with this id (the first shape of a document is 1026) */
+  anchorOf?: number
+  comment?: { text: string; author: string; initials: string; range: number; date?: number; parent?: number }
+}
+
+/** a drawn shape ([MS-ODRAW]): its type, place, property tables and, for a group, its shapes */
+export interface ShapeSpec {
+  spt?: number
+  /** twips: the anchor's rectangle, or (in a group) the child anchor in the group's coordinates */
+  rect: [number, number, number, number]
+  /** shape record flags beyond 0xa00: 0x40 flipped horizontally, 0x80 vertically */
+  flags?: number
+  props?: [number, number][]
+  /** properties with data of their own (strings, arrays) */
+  complex?: [number, number[]][]
+  /** the tertiary property table */
+  tertiary?: [number, number][]
+  /** a picture of its own, in the BLIP store */
+  png?: Uint8Array
+  /** a picture of the BLIP store that its properties refer to (a fill): the property */
+  blipProp?: [number, Uint8Array]
+  /** the anchor: what the position is relative to, wrapping, behind the text */
+  bx?: number
+  by?: number
+  wr?: number
+  below?: boolean
+  /** a group: the coordinate space of its shapes, and the shapes */
+  space?: [number, number, number, number]
+  kids?: ShapeSpec[]
+  /** its place in the drawing (the stacking order), where that is not the order of the anchors */
+  z?: number
 }
 
 export interface Cell {
@@ -158,6 +190,10 @@ export interface Cell {
   /** vertical merge: 3 restart, 1 continue */
   vm?: number
   shd?: string
+  /** the text's direction (TextFlow, in the cell definition) */
+  flow?: number
+  /** the cell definition's four borders, 4 bytes each */
+  brc?: number[]
   /** nested table (written after the paragraphs) */
   table?: TableSpec
 }
@@ -168,6 +204,8 @@ export interface TableSpec {
   borders?: boolean
   header?: boolean
   rowHeight?: number
+  /** further table sprms of every row */
+  tap?: number[]
 }
 
 export interface StyleSpec {
@@ -259,14 +297,16 @@ export class DocBuilder {
   private ftn = newStory()
   private hdd = newStory()
   private atn = newStory()
-  private comments: { cp: number; text: string; author: string; initials: string; range: number }[] = []
+  private boxes = newStory()
+  private boxTexts: (string | Run[])[] = []
+  private comments: { cp: number; text: string; author: string; initials: string; range: number; date?: number; parent?: number }[] = []
   /** header stories of the (single) header set: [even hdr, odd hdr, even ftr, odd ftr, first hdr, first ftr] */
   private hdrStories: (string | Run[] | undefined)[][] = []
   private footRefs: number[] = []
   private ftnStarts: number[] = []
   private data = new Buf()
   private blips: Uint8Array[] = []
-  private floats: { cp: number; spid: number; rect: [number, number, number, number]; pib: number }[] = []
+  private floats: { story: object; cp: number; spid: number; spec: ShapeSpec; again?: boolean }[] = []
   private nextSpid = 1026
   /** write the main text as a 8-bit piece followed by a UTF-16 piece (with a piece sprm) */
   splitPieces = false
@@ -279,11 +319,19 @@ export class DocBuilder {
   /** DOP: mirrored margins; changes are being tracked */
   mirrorMargins = false
   revMarking = false
+  /** further DOP bytes: offset → bits (one past the 500 of Word 97 makes it that long) */
+  dopBits: Record<number, number> = {}
+  /** further streams in storages (ObjectPool/_1/…) */
+  storages?: Record<string, Uint8Array>
+  /** the page's background shape: its fill (a COLORREF) and fill booleans */
+  background?: { fill: number; flags?: number }
   /** with `splitPieces`: the second piece has this one sprm with its value (a Prm0: isprm, value) in place of the bold of a Prc */
   piecePrm0?: [number, number]
   /** FIB version written */
   nFib = 0xc1
   authors: string[] = []
+  /** with `splitPieces`: the sprms of the second piece's Prc (else bold) */
+  piecePrc?: number[]
   private cur: Story = this.main
   private pendingNotes: [number, string][] = []
 
@@ -308,7 +356,11 @@ export class DocBuilder {
     list.forEach((r, k) => {
       const cp = this.cp()
       if (r.note) this.pendingNotes.push([cp, r.note])
-      if (r.float) this.floats.push({ cp, spid: this.nextSpid++, rect: r.float.rect, pib: r.float.pib })
+      if (r.float) {
+        this.floats.push({ story: this.cur, cp, spid: this.nextSpid++, spec: r.float })
+        this.nextSpid += r.float.kids?.length ?? 0
+      }
+      if (r.anchorOf) this.floats.push({ story: this.cur, cp, spid: r.anchorOf, spec: { rect: [0, 0, 2880, 1440] }, again: true })
       if (r.comment) this.comments.push({ cp, ...r.comment })
       const instr = list[k + 1]?.text ?? ''
       if (r.text === '\u0013') this.cur.fields.push([cp, 0x13, /HYPERLINK/.test(instr) ? 88 : /NUMPAGES/.test(instr) ? 26 : /PAGE/.test(instr) ? 33 : /DATE/.test(instr) ? 31 : 0])
@@ -335,17 +387,20 @@ export class DocBuilder {
   }
 
   /** a comment on the `range` characters before it (0: a point) */
-  comment(text: string, author: string, initials: string, range = 0): Run {
-    return { text: '\u0005', c: C.spec(), comment: { text, author, initials, range } }
+  comment(text: string, author: string, initials: string, range = 0, extra: { date?: number; parent?: number } = {}): Run {
+    return { text: '\u0005', c: C.spec(), comment: { text, author, initials, range, ...extra } }
   }
 
   /** an inline PNG picture (size in twips) */
-  picture(png: Uint8Array, w: number, h: number): Run {
+  picture(png: Uint8Array, w: number, h: number, shape: { props?: [number, number][]; complex?: [number, number[]][]; flags?: number } = {}): Run {
     const fc = this.data.length
     const blipRec = new Buf().u16(0x6e0 << 4).u16(0xf01e).u32(17 + png.length).zeros(16).u8(0xff).bytes(png).done()
     const fbse = new Buf().u16(0x2 | (6 << 4)).u16(0xf007).u32(36 + blipRec.length).u8(6).u8(6).zeros(16).u16(0xff).u32(blipRec.length).u32(1).u32(0).u8(0).u8(0).u8(0).u8(0).bytes(blipRec).done()
-    const fopt = new Buf().u16(0x3 | (1 << 4)).u16(0xf00b).u32(6).u16(0x4104).u32(1).done()
-    const fsp = new Buf().u16(0x2 | (75 << 4)).u16(0xf00a).u32(8).u32(1025).u32(0xa00).done()
+    const complex = shape.complex ?? []
+    const all = [[0x4104, 1], ...(shape.props ?? []), ...complex.map(([id, data]) => [id | 0x8000, data.length])]
+    const body = [...all.flatMap(([id, v]) => [...le16(id), ...le32(v)]), ...complex.flatMap(([, data]) => data)]
+    const fopt = new Buf().u16(0x3 | (all.length << 4)).u16(0xf00b).u32(body.length).bytes(body).done()
+    const fsp = new Buf().u16(0x2 | (75 << 4)).u16(0xf00a).u32(8).u32(1025).u32(0xa00 | (shape.flags ?? 0)).done()
     const sp = new Buf().u16(0xf).u16(0xf004).u32(fsp.length + fopt.length).bytes(fsp).bytes(fopt).done()
     const total = 0x44 + sp.length + fbse.length
     const d = this.data
@@ -355,10 +410,67 @@ export class DocBuilder {
     return { text: '\u0001', c: [...C.spec(), ...C.pic(fc)] }
   }
 
+  /** a form field's data (FFData in the Data stream): the 0x01 character in its instruction */
+  formData(f: { type: 1 | 2; name?: string; def?: number; res?: number; items?: string[] }): Run {
+    const fc = this.data.length
+    const xstz = (b: Buf, s: string) => {
+      b.u16(s.length)
+      for (const ch of s) b.u16(ch.charCodeAt(0))
+      return b.u16(0)
+    }
+    const ff = new Buf().u32(0xffffffff).u16(f.type | ((f.res ?? 25) << 2) | (f.type === 2 ? 0x8000 : 0)).u16(0).u16(20)
+    xstz(ff, f.name ?? '')
+    ff.u16(f.def ?? 0)
+    for (let k = 0; k < 5; k++) xstz(ff, '')
+    if (f.type === 2) {
+      ff.u16(0xffff).u16(f.items!.length).u16(0)
+      for (const item of f.items!) {
+        ff.u16(item.length)
+        for (const ch of item) ff.u16(ch.charCodeAt(0))
+      }
+    }
+    const bytes = ff.done()
+    this.data.u32(0x44 + bytes.length).u16(0x44).zeros(0x44 - 6).bytes(bytes)
+    return { text: '\u0001', c: [...C.spec(), ...C.pic(fc), ...sprm(0x0806, 1)] }
+  }
+
   /** a floating PNG picture anchored at its 0x08 character (rect in twips from the column / paragraph) */
   floating(png: Uint8Array, rect: [number, number, number, number]): Run {
+    return this.shape({ spt: 75, rect, png })
+  }
+
+  /** a drawn shape anchored at its 0x08 character */
+  shape(spec: ShapeSpec): Run {
+    return { text: '\u0008', c: C.spec(), float: spec }
+  }
+
+  /** a shape that stands in the text like a character (\x01, its records in the Data stream); `size` in twips */
+  inlineShape(spec: Omit<ShapeSpec, 'rect'>, size: [number, number]): Run {
+    const fc = this.data.length
+    const sp = this.spContainer(1025, { ...spec, rect: [0, 0, 0, 0] }, false)
+    const d = this.data
+    d.u32(0x44 + sp.length).u16(0x44).u16(0x64).u16(0).u16(0).u16(0).zeros(14)
+    d.u16(size[0]).u16(size[1]).u16(1000).u16(1000).zeros(8).u8(0).u8(0).zeros(16).u16(0).u16(0).u16(0)
+    d.bytes(sp)
+    return { text: '\u0001', c: [...C.spec(), ...C.pic(fc)] }
+  }
+
+  private blip(png: Uint8Array): number {
     this.blips.push(png)
-    return { text: '\u0008', c: C.spec(), float: { rect, pib: this.blips.length } }
+    return this.blips.length
+  }
+
+  private spContainer(spid: number, s: ShapeSpec, child: boolean): number[] {
+    const simple: [number, number][] = [...(s.props ?? [])]
+    if (s.png) simple.push([0x4104, this.blip(s.png)])
+    if (s.blipProp) simple.push([0x4000 | s.blipProp[0], this.blip(s.blipProp[1])])
+    const table = (type: number, props: [number, number][], complex: [number, number[]][] = []) => {
+      const all = [...props.map(([id, v]) => ({ id, v, data: [] as number[] })), ...complex.map(([id, data]) => ({ id: id | 0x8000, v: data.length, data }))]
+      return all.length ? rec(3, all.length, type, [...all.flatMap((p) => [...le16(p.id), ...le32(p.v)]), ...all.flatMap((p) => p.data)]) : []
+    }
+    const group = s.space ? rec(1, 0, 0xf009, s.space.flatMap(le32)) : []
+    const at = child ? rec(0, 0, 0xf00f, s.rect.flatMap(le32)) : []
+    return rec(0xf, 0, 0xf004, [...group, ...rec(2, s.spt ?? (s.space ? 0 : 1), 0xf00a, [...le32(spid), ...le32(0xa00 | (child ? 2 : 0) | (s.space ? 1 : 0) | (s.flags ?? 0))]), ...table(0xf00b, simple, s.complex), ...table(0xf122, s.tertiary ?? []), ...at])
   }
 
   /** a table (nested tables in cells are written at depth + 1) */
@@ -384,7 +496,7 @@ export class DocBuilder {
       for (const cell of row) {
         const f = (cell.hm ?? 0) | ((cell.vm ?? 0) << 5)
         const b = t.borders === false ? [0, 0, 0, 0] : brc80(4)
-        tc.push(...le16(f), ...le16(0), ...b, ...b, ...b, ...b)
+        tc.push(...le16(f | ((cell.flow ?? 0) << 2)), ...le16(0), ...(cell.brc ?? [...b, ...b, ...b, ...b]))
       }
       const def = [row.length, ...centers.slice(0, row.length + 1).flatMap((x) => le16(x)), ...tc]
       let tap = [...sprm(0x9602, 108), ...sprm(0xd608, def)]
@@ -393,6 +505,7 @@ export class DocBuilder {
       if (t.rowHeight) tap.push(...sprm(0x9407, t.rowHeight))
       const shd = row.map((c) => [...cvOf('000000').slice(0, 3), 0xff, ...(c.shd ? cvOf(c.shd) : [0, 0, 0, 0xff]), 0, 0]).flat()
       if (row.some((c) => c.shd)) tap.push(...sprm(0xd612, shd))
+      tap.push(...(t.tap ?? []))
       tap = [...tableP, ...(inner ? P.innerTtp() : P.ttp()), ...tap]
       this.p('', 0, tap, inner ? '\r' : '\u0007')
     }
@@ -411,6 +524,14 @@ export class DocBuilder {
     this.chars('\u000c')
     this.cur.paras.push({ end: this.cp(), istd: 0, papx: [] })
     this.sections.push({ end: this.cp(), sepx })
+  }
+
+  /**
+   * The text of a text box; the value of the property lTxid (0x80) of the shapes that show it. (The box's place in the
+   * list gives the value, so a text may name its own box.)
+   */
+  textbox(runs: string | Run[]): number {
+    return this.boxTexts.push(runs) << 16
   }
 
   /** headers / footers of the first section: [even header, odd header, even footer, odd footer, first header, first footer] */
@@ -464,13 +585,22 @@ export class DocBuilder {
       atnStarts.push(this.cp())
       this.p('')
     }
+    // text boxes
+    this.cur = this.boxes
+    const boxStarts: number[] = []
+    for (const t of this.boxTexts) {
+      boxStarts.push(this.cp())
+      this.p(t)
+    }
+    if (this.boxTexts.length) boxStarts.push(this.cp())
     this.cur = mainRuns
 
     const ccpText = this.main.text.length
     const ccpFtn = this.ftn.text.length
     const ccpHdd = this.hdd.text.length
     const ccpAtn = this.atn.text.length
-    const all = [...this.main.text, ...this.ftn.text, ...this.hdd.text, ...this.atn.text]
+    const ccpTxbx = this.boxes.text.length
+    const all = [...this.main.text, ...this.ftn.text, ...this.hdd.text, ...this.atn.text, ...this.boxes.text]
     const offFtn = ccpText
     const offHdd = ccpText + ccpFtn
     const offAtn = offHdd + ccpHdd
@@ -478,14 +608,16 @@ export class DocBuilder {
       paras: st.paras.map((p) => ({ ...p, end: p.end + off })),
       chp: st.chp.map((r) => ({ ...r, cp0: r.cp0 + off, cp1: r.cp1 + off })),
     })
-    const subs = [shift(this.ftn, offFtn), shift(this.hdd, offHdd), shift(this.atn, offAtn)]
+    const subs = [shift(this.ftn, offFtn), shift(this.hdd, offHdd), shift(this.atn, offAtn), shift(this.boxes, offAtn + ccpAtn)]
     const paras = [...this.main.paras, ...subs.flatMap((x) => x.paras)]
     const chps = [...this.main.chp, ...subs.flatMap((x) => x.chp)]
 
     // ---- WordDocument: FIB, text, FKPs, SEPXs
     const wd = new Buf()
-    wd.zeros(1024)
-    const textAt = 1024
+    // (the FIB with its Word 2002 pairs is longer)
+    const later = this.comments.some((c) => c.date !== undefined || c.parent !== undefined)
+    const textAt = later ? 1536 : 1024
+    wd.zeros(textAt)
     // pieces: one UTF-16 piece, or an 8-bit piece then a UTF-16 one
     const pieces: { cp0: number; cp1: number; fc: number; comp: boolean; prm: number }[] = []
     const fcOf: number[] = []
@@ -591,13 +723,19 @@ export class DocBuilder {
     plcFld(16, this.main.fields, ccpText)
     plcFld(18, this.ftn.fields, ccpFtn)
     plcFld(17, this.hdd.fields, ccpHdd)
+    // text boxes: where each starts, and whose it is
+    if (boxStarts.length) {
+      const entries = this.boxTexts.flatMap((_, k) => [...le32(1), ...le32(0), ...le16(0), ...le32(0), ...le32(0x400 + k), ...le32(0)])
+      put(56, [...boxStarts.flatMap((c) => le32(c)), ...entries])
+    }
     // DOP
-    const dop = new Buf().u8(this.facingPages ? 1 : 0).zeros(4).u8(this.revMarking ? 0x80 : 0).u8(this.mirrorMargins ? 0x20 : 0).zeros(3).u16(720).zeros(488).done()
+    const dop = new Buf().u8(this.facingPages ? 1 : 0).zeros(4).u8(this.revMarking ? 0x80 : 0).u8(this.mirrorMargins ? 0x20 : 0).zeros(3).u16(720).zeros(Math.max(488, ...Object.keys(this.dopBits).map((at) => Number(at) - 11))).done()
+    for (const [at, bits] of Object.entries(this.dopBits)) dop[Number(at)] |= bits
     put(31, dop)
     // Clx: one Prc (a piece's sprm), then the piece table
     const clx = new Buf()
     if (this.splitPieces) {
-      const g = C.bold()
+      const g = this.piecePrc ?? C.bold()
       clx.u8(1).u16(g.length).bytes(g)
     }
     clx.u8(2).u32((pieces.length + 1) * 4 + pieces.length * 8)
@@ -618,6 +756,12 @@ export class DocBuilder {
       })
       put(4, ref.done())
       put(5, [...atnStarts.flatMap((c) => le32(c)), ...le32(ccpAtn)])
+      // AtrdExtra: the date, and where the comment answered is
+      if (later) {
+        const x = new Buf()
+        this.comments.forEach((c, k) => x.u32(c.date ?? 0).u16(0).u32(c.parent === undefined ? 0 : 1).u32(c.parent === undefined ? 0 : c.parent - k).u32(0))
+        put(112, x.done())
+      }
       const own = new Buf()
       for (const a of authors) own.u16(a.length).utf16(a)
       put(36, own.done())
@@ -669,15 +813,23 @@ export class DocBuilder {
       for (let k = 0; k < this.lists.length; k++) lfo.u32(0xffffffff)
       put(74, lfo.done())
     }
-    // floating pictures: anchors (PlcSpaMom) and the OfficeArt drawing with its BLIP store
+    // floating shapes: anchors (PlcSpaMom, PlcSpaHdr) and the OfficeArt drawings with the BLIP store
     if (this.floats.length) {
-      const spa = new Buf()
-      for (const f of this.floats) spa.u32(f.cp)
-      spa.u32(ccpText)
-      for (const f of this.floats) spa.u32(f.spid).u32(f.rect[0]).u32(f.rect[1]).u32(f.rect[2]).u32(f.rect[3]).u16((2 << 1) | (2 << 3) | (2 << 5)).u32(0)
-      put(40, spa.done())
-      put(50, this.officeArt())
+      const plc = (story: Story, end: number) => {
+        const list = this.floats.filter((f) => f.story === story)
+        const spa = new Buf()
+        for (const f of list) spa.u32(f.cp)
+        spa.u32(end)
+        for (const { spid, spec: f } of list)
+          spa.u32(spid).u32(f.rect[0]).u32(f.rect[1]).u32(f.rect[2]).u32(f.rect[3]).u16(((f.bx ?? 2) << 1) | ((f.by ?? 2) << 3) | ((f.wr ?? 2) << 5) | (f.below ? 0x4000 : 0)).u32(0)
+        return list.length ? spa.done() : undefined
+      }
+      const main = plc(this.main, ccpText)
+      if (main) put(40, main)
+      const hdr = plc(this.hdd, ccpHdd)
+      if (hdr) put(41, hdr)
     }
+    if (this.floats.length || this.background) put(50, this.officeArt())
 
     // ---- FIB
     const fib = new Buf()
@@ -685,10 +837,11 @@ export class DocBuilder {
     fib.u16(0xa5ec).u16(this.nFib).u16(0).u16(0x409).u16(0).u16(flags).u16(0xbf).u32(0).u8(0).u8(0).u16(0).u16(0).u32(0).u32(0)
     fib.u16(14).zeros(28)
     fib.u16(22)
-    const lw = [wd.length, 0, 0, ccpText, ccpFtn, ccpHdd, 0, ccpAtn, 0, 0, 0]
+    const lw = [wd.length, 0, 0, ccpText, ccpFtn, ccpHdd, 0, ccpAtn, 0, ccpTxbx, 0]
     for (let k = 0; k < 22; k++) fib.u32(lw[k] ?? 0)
-    fib.u16(93)
-    for (let k = 0; k < 93; k++) fib.u32(fc[k]?.[0] ?? 0).u32(fc[k]?.[1] ?? 0)
+    const pairs = later ? 136 : 93
+    fib.u16(pairs)
+    for (let k = 0; k < pairs; k++) fib.u32(fc[k]?.[0] ?? 0).u32(fc[k]?.[1] ?? 0)
     fib.u16(0)
     for (let k = 0; k < fib.length; k++) wd.b[k] = fib.b[k]
 
@@ -697,7 +850,7 @@ export class DocBuilder {
       ['1Table', tb.done()],
     ]
     if (this.data.length > 16) streams.push(['Data', this.data.done()])
-    return cfb(streams)
+    return this.storages ? writeCfb({ ...Object.fromEntries(streams), ...this.storages }) : cfb(streams)
   }
 
   /** moves the notes attached to runs into the footnote list (and records the reference CPs) */
@@ -778,20 +931,44 @@ export class DocBuilder {
     return out.b
   }
 
-  /** OfficeArtContent: the DggContainer (with the BLIP store) and the main text's drawing */
+  private backgroundShape(rec: (ver: number, inst: number, type: number, body: number[]) => number[]): number[] {
+    const b = this.background
+    if (!b) return []
+    const props = [...le16(0x181), ...le32(b.fill), ...(b.flags === undefined ? [] : [...le16(0x1bf), ...le32(b.flags)])]
+    return rec(0xf, 0, 0xf004, [...rec(2, 1, 0xf00a, [...le32(1025), ...le32(0xc00)]), ...rec(3, props.length / 6, 0xf00b, props)])
+  }
+
+  /** OfficeArtContent: the DggContainer (with the BLIP store), then the drawings of the main text and the headers */
   private officeArt(): number[] {
-    const rec = (ver: number, inst: number, type: number, body: number[]) => [...le16(ver | (inst << 4)), ...le16(type), ...le32(body.length), ...body]
+    const drawing = (story: Story) =>
+      this.floats
+        .filter((f) => f.story === story)
+        .sort((a, b) => (a.spec.z ?? 0) - (b.spec.z ?? 0))
+        .flatMap(({ spid, spec, again }) =>
+          again
+            ? []
+            :
+          spec.kids
+            ? rec(0xf, 0, 0xf003, [...this.spContainer(spid, spec, false), ...spec.kids.flatMap((k, i) => this.spContainer(spid + 1 + i, k, true))])
+            : this.spContainer(spid, spec, false),
+        )
+    const patriarch = rec(0xf, 0, 0xf004, [...rec(1, 0, 0xf009, new Array(16).fill(0)), ...rec(2, 0, 0xf00a, [...le32(1024), ...le32(5)])])
+    const dg = (story: Story) => rec(0xf, 1, 0xf002, [...rec(0, 1, 0xf008, [...le32(this.floats.length + 1), ...le32(this.nextSpid - 1)]), ...rec(0xf, 0, 0xf003, [...patriarch, ...drawing(story)]), ...(story === this.main ? this.backgroundShape(rec) : [])])
+    const main = dg(this.main)
+    const hdr = this.floats.some((f) => f.story === this.hdd) ? [1, ...dg(this.hdd)] : []
+    // (after the drawings, which put the pictures into the store)
     const fbse = this.blips.map((png) => {
-      const blip = rec(0, 0x6e0, 0xf01e, [...new Array(16).fill(0), 0xff, ...png])
+      // (bytes that begin with a BITMAPINFOHEADER are stored as a device-independent bitmap)
+      const dib = png[0] === 40
+      const blip = rec(0, dib ? 0x7a8 : 0x6e0, dib ? 0xf01f : 0xf01e, [...new Array(16).fill(0), 0xff, ...png])
       return rec(2, 6, 0xf007, [6, 6, ...new Array(16).fill(0), ...le16(0xff), ...le32(blip.length), ...le32(1), ...le32(0), 0, 0, 0, 0, ...blip])
     })
     const dgg = rec(0xf, 0, 0xf000, [...rec(0, 0, 0xf006, [...le32(this.nextSpid), ...le32(2), ...le32(this.floats.length + 1), ...le32(1), ...le32(1), ...le32(this.floats.length + 1)]), ...rec(0xf, this.blips.length, 0xf001, fbse.flat())])
-    const patriarch = rec(0xf, 0, 0xf004, [...rec(1, 0, 0xf009, new Array(16).fill(0)), ...rec(2, 0, 0xf00a, [...le32(1024), ...le32(5)])])
-    const shapes = this.floats.map((f) => rec(0xf, 0, 0xf004, [...rec(2, 75, 0xf00a, [...le32(f.spid), ...le32(0xa00)]), ...rec(3, 1, 0xf00b, [...le16(0x4104), ...le32(f.pib)])]))
-    const dg = rec(0xf, 1, 0xf002, [...rec(0, 1, 0xf008, [...le32(this.floats.length + 1), ...le32(this.nextSpid - 1)]), ...rec(0xf, 0, 0xf003, [...patriarch, ...shapes.flat()])])
-    return [...dgg, 0, ...dg]
+    return [...dgg, 0, ...main, ...hdr]
   }
 }
+
+const rec = (ver: number, inst: number, type: number, body: number[]) => [...le16(ver | (inst << 4)), ...le16(type), ...le32(body.length), ...body]
 
 /** PapxInFkp bytes of istd + grpprl: cb, then the data (cb 0 and a second count byte for even sizes) */
 function papxBytes(g: number[]): number[] {

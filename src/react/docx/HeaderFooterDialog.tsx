@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
-import type { Block, DocxMeta, HFKind, HFLine, HFSet } from '../../core/docx/types'
+import { wholeLook } from '../../core/docx/scripts'
+import type { Block, DocxMeta, HFKind, HFLine, HFSet, Inline } from '../../core/docx/types'
+import { FIELD_TOKEN } from '../../core/docx/hf-lines'
 import { useStrings, type Strings } from '../strings'
 import { numberText, parseNumber } from '../../core/number-input'
 import { useLocale } from '../common/locale'
@@ -19,33 +21,62 @@ const numbers = (t: Strings): { label: string; k: HFKind; line: HFLine }[] => [
 
 interface Part {
   text: string
-  align: 'left' | 'center' | 'right'
-  b: boolean
+  /** of the alignment, bold and size: undefined ('' for a size) where the lines differ, or have one that is not offered */
+  align?: 'left' | 'center' | 'right'
+  b?: boolean
   sz: string
-  /** holds pictures, tables or shapes the dialog can't show: saving replaces them */
+  /** the alignment goes to every line, also where it is the one shown (a preset's) */
+  aligned?: boolean
+  /** holds pictures, tables, shapes or equations the dialog can't show: they stay */
   rich: boolean
+  /** the fields of the part, as its text shows them */
+  tokens: string[]
 }
+
+/**
+ * The tokens typed in `text` that stand for no field of the part, so that they are written as text. `{PAGE}` and
+ * `{NUMPAGES}` add a page number whatever the part had.
+ */
+export const strayTokens = (text: string, tokens: string[]): string[] =>
+  [...new Set(text.match(new RegExp(FIELD_TOKEN, 'g')) ?? [])].filter((x) => x !== '{PAGE}' && x !== '{NUMPAGES}' && !tokens.includes(x))
+
+/** what all of `xs` are, if they are the same */
+const common = <T,>(xs: T[]): T | undefined => (xs.every((x) => x === xs[0]) ? xs[0] : undefined)
 
 /** the editable form of a header / footer as converted for display; its size as typed in `locale` */
 export function partOf(blocks: Block[] | undefined, locale?: string): Part {
   const paras = (blocks ?? []).filter((b) => b.t === 'p')
-  const rich = (blocks ?? []).some((b) => b.t !== 'p' || b.runs.some((r) => r.t !== 'text' && r.t !== 'field'))
-  const lines = paras.map((p) => (p.t === 'p' ? p.runs.map((r) => (r.t === 'text' ? r.text.replace(/\n/g, ' ') : r.t === 'field' ? `{${r.kind}}` : '')).join('') : ''))
-  const p0 = paras.find((p) => p.t === 'p' && p.runs.length) ?? paras[0]
-  const runs = p0?.t === 'p' ? p0.runs.filter((r) => r.t === 'text' || r.t === 'field') : []
-  const align = p0?.t === 'p' && (p0.ps.align === 'center' || p0.ps.align === 'right') ? p0.ps.align : 'left'
-  const first = runs[0] as { s?: { b?: boolean; sz?: number } } | undefined
+  const rich = (blocks ?? []).some((b) => b.t !== 'p' || b.runs.some((r) => r.t !== 'text' && r.t !== 'field' && !(r.t === 'ref' && r.ptab) && !r.fi))
+  // (the text is what the part's reading found, a page break makes no line; each field is a token it gave: see `partLines`)
+  const lines = paras.flatMap((p) => (p.line === undefined ? [] : [p.line]))
+  const tokens = [...new Set(paras.flatMap((p) => p.runs.flatMap((r: Inline) => (r.fi?.[1] ? [r.fi[1]] : []))))]
+  // the look is that of the lines with text, or of an empty part's first
+  const looks = (p: (typeof paras)[number]) => p.runs.flatMap((r) => ((r.t === 'text' && r.text.trim()) || r.t === 'field' ? [wholeLook(r.s)] : []))
+  const written = paras.filter((p) => looks(p).length)
+  const all = written.flatMap(looks)
+  const align = common(
+    (written.length ? written : paras.slice(0, 1)).map((p) => {
+      // (a right-to-left paragraph of no alignment of its own begins at the right)
+      const side = p.ps.align ?? (p.ps.bidi ? 'right' : 'left')
+      return side === 'left' || side === 'center' || side === 'right' ? side : undefined
+    }),
+  )
+  const sz = common(all.map((s) => s.sz))
   // trailing empty lines carry nothing
   while (lines.length && !lines[lines.length - 1].trim()) lines.pop()
-  return { text: lines.join('\n'), align, b: runs.length > 0 && runs.every((r) => (r as { s?: { b?: boolean } }).s?.b), sz: first?.s?.sz ? numberText(first.s.sz, locale) : '', rich }
+  return { text: lines.join('\n'), align: paras.length ? align : 'left', b: all.length ? common(all.map((s) => !!s.b)) : false, sz: sz ? numberText(sz, locale) : '', rich, tokens }
 }
 
-/** the lines of a part; its size read in `locale` (one that is not a number from 4 up: the size of the text around, as before) */
-const linesOf = (p: Part, locale?: string): HFLine[] => {
-  const sz = parseNumber(p.sz, locale)
-  return p.text.split('\n').length === 1 && !p.text.trim()
-    ? []
-    : p.text.split('\n').map((text) => ({ text, align: p.align, ...(p.b ? { b: true } : {}), ...(sz !== null && sz >= 4 ? { sz } : {}) }))
+/**
+ * The lines of a part, with what of their look was changed from `was`, and nothing of the rest. The size is read in
+ * `locale`; an empty one takes the size away, one that is not a number from 4 up changes nothing
+ */
+const linesOf = (p: Part, was: Part, locale?: string): HFLine[] => {
+  const n = parseNumber(p.sz, locale)
+  const sz = p.sz === was.sz ? undefined : !p.sz.trim() ? 0 : n !== null && n >= 4 ? n : undefined
+  const look = { ...(p.align && (p.aligned || p.align !== was.align) ? { align: p.align } : {}), ...(p.b !== was.b ? { b: !!p.b } : {}), ...(sz !== undefined ? { sz } : {}) }
+  // (all of the text deleted empties the part, what the dialog does not show too: there is no other way to take that out)
+  return p.text.trim() || !was.text.trim() ? p.text.split('\n').map((text) => ({ text, ...look })) : []
 }
 
 /**
@@ -83,7 +114,9 @@ export function HeaderFooterDialog({ meta, focus, done, onOk, onClose }: { meta:
     for (const { k } of KINDS) {
       const a = parts[k]
       const b = init.current[k]
-      if (a.text !== b.text || a.align !== b.align || a.b !== b.b || a.sz !== b.sz) (set.parts ??= {})[k] = linesOf(a, locale)
+      const lines = linesOf(a, b, locale)
+      // (a size that is no number changes nothing)
+      if (a.text !== b.text || (a.align !== b.align && a.align) || a.b !== b.b || lines[0]?.sz !== undefined) (set.parts ??= {})[k] = lines
     }
     if (first !== !!meta.titlePg) set.titlePg = first
     return set.parts || set.titlePg !== undefined ? set : null
@@ -120,6 +153,7 @@ export function HeaderFooterDialog({ meta, focus, done, onOk, onClose }: { meta:
       </div>
       <textarea
         ref={area}
+        lang=""
         rows={3}
         aria-label={t.headerFooter.text(t.headerFooter.kinds[active])}
         placeholder={t.headerFooter.placeholder}
@@ -128,14 +162,19 @@ export function HeaderFooterDialog({ meta, focus, done, onOk, onClose }: { meta:
         onChange={(e) => put({ text: e.target.value })}
       />
       {cur.rich && <div className="de-dialog-note de-ps-bad">{t.headerFooter.rich}</div>}
+      {strayTokens(cur.text, cur.tokens).length > 0 && (
+        <div className="de-dialog-note de-ps-bad" role="status">
+          {t.headerFooter.stray(strayTokens(cur.text, cur.tokens).join(' '))}
+        </div>
+      )}
       <div className="de-ps-row">
         {(['left', 'center', 'right'] as const).map((a) => (
           <label key={a} className="de-ps-radio">
-            <input type="radio" name="de-hfd-align" checked={cur.align === a} onChange={() => put({ align: a })} /> {t.headerFooter.aligns[a]}
+            <input type="radio" name="de-hfd-align" checked={cur.align === a} onChange={() => put({ align: a, aligned: false })} /> {t.headerFooter.aligns[a]}
           </label>
         ))}
         <label className="de-ps-radio">
-          <input type="checkbox" checked={cur.b} onChange={(e) => put({ b: e.target.checked })} /> {t.headerFooter.bold}
+          <input type="checkbox" checked={!!cur.b} ref={(el) => void (el && (el.indeterminate = cur.b === undefined))} onChange={(e) => put({ b: e.target.checked })} /> {t.headerFooter.bold}
         </label>
         <label className="de-ps-field">
           <span>{t.headerFooter.size}</span>
@@ -156,7 +195,7 @@ export function HeaderFooterDialog({ meta, focus, done, onOk, onClose }: { meta:
           onChange={(e) => {
             const n = NUMBERS[Number(e.target.value)]
             if (!n) return
-            put({ text: n.line.text, align: n.line.align ?? 'left' }, n.k)
+            put({ text: n.line.text, align: n.line.align, aligned: true }, n.k)
             setActive(n.k)
           }}
         >

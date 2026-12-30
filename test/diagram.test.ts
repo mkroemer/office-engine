@@ -8,7 +8,7 @@ import { parseDate, parseMermaid } from '../src/core/diagram/mermaid'
 import type { Model } from '../src/core/diagram/model'
 import { parsePlantUml } from '../src/core/diagram/plantuml'
 import { color, textWidth } from '../src/core/diagram/svg'
-import { plainFormat } from '../src/core/plain'
+import { markdownParas, plainFormat } from '../src/core/plain'
 import { Engine } from '../src/core/worker/engine'
 
 const enc = (s: string) => new TextEncoder().encode(s)
@@ -341,6 +341,24 @@ describe('PlantUML', () => {
     for (const p of ['start>a', 'a>c?', 'c?>b(y)', 'c?>d?', 'd?>e(z)', 'd?>f(n)', 'b>more?', 'e>more?', 'f>more?', 'more?>g', 'g>more?', 'h>again?', 'i>bar', 'j>bar', 'bar>end']) expect(pairs).toContain(p)
   })
 
+  test('an actor can link directly to a shorthand use case, component or actor', () => {
+    for (const [target, name, shape] of [['(Start)', 'Start', 'ellipse'], ['[Web app]', 'Web app', 'component'], [':Guest:', 'Guest', 'actor']]) {
+      const g = graphOf(parsePlantUml(`@startuml\nactor User\nUser -> ${target}\n@enduml`)[0])
+      expect(g.nodes.map((n) => [n.id, n.shape])).toEqual([['User', 'actor'], [name, shape]])
+      expect(g.edges[0]).toMatchObject({ from: 'User', to: name, head: 'arrow' })
+      const reverse = graphOf(parsePlantUml(`@startuml\nactor User\n${target} <- User\n@enduml`)[0])
+      expect(reverse.edges[0]).toMatchObject({ from: name, to: 'User', tail: 'arrow' })
+    }
+    const g = graphOf(parsePlantUml('@startuml\nactor User\nUser --> (Start) : begins\n@enduml')[0])
+    expect(g.edges[0]).toMatchObject({ from: 'User', to: 'Start', label: 'begins', head: 'arrow' })
+  })
+
+  test('shorthand in the text of a message does not change a sequence into a graph', () => {
+    const [m] = parsePlantUml('@startuml\nactor User\nUser -> App : call (x)\nApp --> User : reply [ok] -> (next)\n@enduml')
+    if (m.t !== 'sequence') throw new Error(m.t)
+    expect(m.seq.events.flatMap((e) => e.t === 'msg' ? [e.text] : [])).toEqual(['call (x)', 'reply [ok] -> (next)'])
+  })
+
   test('use case and component elements', () => {
     const g = graphOf(parsePlantUml('@startuml\nactor :Shopper: as S\nusecase "Pay now" as UC\nS --> UC\n[Front end] -up-> [API]\nnode "Box" as N\ncloud Net\nN --> Net\n@enduml')[0])
     const n = Object.fromEntries(g.nodes.map((x) => [x.id, x]))
@@ -628,5 +646,629 @@ describe('diagram files open as documents', () => {
     expect(info.imported).toBe('html')
     expect(imgs(paras)).toHaveLength(3)
     expect(textOf(paras).filter(Boolean)).toEqual(['Page', 'Intro', 'let a = 1', 'End'])
+  })
+})
+
+describe('Graphviz forms drawn as Graphviz draws them (#282)', () => {
+  const dot = (body: string) => parseDot(`digraph { ${body} }`)[0]
+  const drawn = (body: string) => renderDiagrams('graphviz', `digraph { ${body} }`)[0]
+  /** where the text `t` is drawn, and how it is anchored */
+  const place = (svg: string, t: string) => {
+    const m = new RegExp(`<text x="([\\d.]+)" y="([\\d.]+)"([^>]*)>${t.replace(/[+()|]/g, '\\$&')}</text>`).exec(svg)
+    if (!m) throw new Error(`not drawn: ${t}`)
+    return { x: Number(m[1]), y: Number(m[2]), anchor: /text-anchor="(\w+)"/.exec(m[3])?.[1] ?? 'start' }
+  }
+
+  test('record labels: \\l and \\r put their line to a side, and a break at the end of a field adds no line', () => {
+    const g = dot('node [shape=record]; U [label="{User|+ id : int\\l+ name : str\\l|+ save()\\l}"]')
+    const [n] = g.nodes
+    expect(n.sections!.map((s) => s.rows)).toEqual([[['User']], [['+ id : int'], ['+ name : str']], [['+ save()']]])
+    const { svg } = drawn('node [shape=record]; U [label="{User|+ id : int\\l+ name : str\\l|+ save()\\l|r\\r}"]')
+    expect(place(svg, '+ id : int')).toMatchObject({ anchor: 'start', x: place(svg, '+ name : str').x })
+    expect(place(svg, '+ save()').x).toBe(place(svg, '+ id : int').x)
+    expect(place(svg, 'User').anchor).toBe('middle')
+    expect(place(svg, 'r').anchor).toBe('end')
+    // side by side, too
+    const two = drawn('node [shape=record]; a [label="one\\r|a longer line\\lb\\l"]').svg
+    expect(place(two, 'one').anchor).toBe('end')
+    expect(place(two, 'b').x).toBe(place(two, 'a longer line').x)
+  })
+
+  test('a plain label keeps the side of each line; edge labels stay centered', () => {
+    const { svg } = drawn('a [shape=box, label="a long first line that is not wrapped at all, however long it is\\ltwo\\rthree"]; a -> b [label="x\\ly\\l"]')
+    expect(place(svg, 'two').anchor).toBe('end')
+    expect(place(svg, 'three').anchor).toBe('middle')
+    expect(place(svg, 'a long first line that is not wrapped at all, however long it is').anchor).toBe('start')
+    expect(svg).not.toMatch(/[\u0001\u0002]/)
+    expect(dot('a -> b [label="x\\ly\\l"]').edges[0].label).toBe('x\ny')
+    expect(dot('a [label="C:\\\\lib"]').nodes[0].label).toBe('C:\\lib')
+  })
+
+  test('constraint=false ranks nothing; weight=0 and minlen=0', () => {
+    const rankOf = (body: string) => {
+      const { svg } = drawn(body)
+      return (t: string) => place(svg, t).y
+    }
+    let y = rankOf('a->b; a->c; b->c [constraint=false]')
+    expect(y('b')).toBe(y('c'))
+    // against the ranks, and in a cycle with it
+    y = rankOf('a->b->c; c->a [constraint=false]')
+    expect(y('a')).toBeLessThan(y('b'))
+    expect(y('b')).toBeLessThan(y('c'))
+    y = rankOf('c->a [constraint=false]; a->b->c')
+    expect(y('a')).toBeLessThan(y('c'))
+    y = rankOf('a->b [minlen=0]; a->c')
+    expect(y('a')).toBe(y('b'))
+    expect(dot('a->b [weight=0]').edges[0].weight).toBe(0)
+    const head = drawn('a->b; a->c; c->b [constraint=false]').svg
+    expect(head.match(/<polygon /g)).toHaveLength(3)
+  })
+
+  test('node lists on either side of an edge, and in a node statement', () => {
+    expect(edgeList(dot('a->b,c'))).toEqual(['a>b', 'a>c'])
+    expect(edgeList(dot('a, b -> c'))).toEqual(['a>c', 'b>c'])
+    // ports, quoted names; a subgraph is one end of its own
+    expect(edgeList(dot('a:p, "b c":q:n -> d -> {e f}'))).toEqual(['a>d', 'b c>d', 'd>e', 'd>f'])
+    expect(edgeList(dot('{a b} -> c, d'))).toEqual(['a>c', 'a>d', 'b>c', 'b>d'])
+    expect(edgeList(dot('a -> b,\r\n\tc; d'))).toEqual(['a>b', 'a>c'])
+    const g = dot('a, b [shape=box]; c, rankdir=LR')
+    expect(g.nodes.map((n) => [n.id, n.shape])).toEqual([['a', 'rect'], ['b', 'rect'], ['c', 'ellipse']])
+    expect(g.dir).toBe('LR')
+  })
+
+  test('a node’s xlabel is drawn beside it, and is text', () => {
+    for (const dir of ['TB', 'LR']) {
+      const r = drawn(`rankdir=${dir}; c [xlabel="hi <b> & there, a long way past the node"]; c -> d; c -> c`)
+      checkSvg(r.svg, r.w, r.h)
+      expect(texts(r.svg)).toContain('hi <b> & there, a long way past the node')
+      const at = place(r.svg, 'hi &lt;b&gt; &amp; there, a long way past the node')
+      const wide = textWidth('hi <b> & there, a long way past the node', 13)
+      expect(at.anchor === 'start' ? at.x + wide : at.x + wide / 2).toBeLessThanOrEqual(r.w)
+      expect(at.y).toBeLessThan(r.h)
+    }
+  })
+
+  test('numbered X11 shades', () => {
+    const fill = (c: string) => dot(`a [fillcolor="${c}"]`).nodes[0].style!.fill
+    expect([fill('steelblue4'), fill('palegreen3'), fill('LightBlue2'), fill('/x11/red1'), fill('steelblue'), fill('gray50')]).toEqual(['#36648b', '#7ccd7c', '#b2dfee', '#ff0000', 'steelblue', '#808080'])
+  })
+})
+
+describe('Mermaid: every line is read, left out on purpose, or an error (#280)', () => {
+  const graph = (src: string) => graphOf(parseMermaid(src))
+  const classes = (body: string) => graph(`classDiagram\n${body}`)
+  const node = (g: Graph, id: string) => g.nodes.find((n) => n.id === id)!
+  const rows = (g: Graph, id: string) => node(g, id).sections!.flatMap((s) => s.rows.map((r) => r.join(' ')))
+  const seq = (body: string) => {
+    const m = parseMermaid(`sequenceDiagram\n${body}`)
+    if (m.t !== 'sequence') throw new Error(m.t)
+    return m.seq
+  }
+  const messages = (body: string) => seq(body).events.flatMap((e) => (e.t === 'msg' ? [`${e.from}>${e.to}: ${e.text}`] : []))
+  const er = (body: string) => graph(`erDiagram\n${body}`)
+  const state = (body: string) => graph(`stateDiagram-v2\n${body}`)
+  const gantt = (body: string) => {
+    const m = parseMermaid(`gantt\ndateFormat YYYY-MM-DD\n${body}`)
+    if (m.t !== 'gantt') throw new Error(m.t)
+    return m.gantt
+  }
+  const day = (at: number) => new Date(at).toISOString().slice(0, 10)
+
+  test('class: names in backticks, nested generics, a body or an annotation on the line', () => {
+    const g = classes('class `My Class`\n`My Class` --> B')
+    expect(g.nodes.map((n) => n.id)).toEqual(['My Class', 'B'])
+    expect(edgeList(g)).toEqual(['My Class>B'])
+    expect(rows(classes('class A {\n  +Map~String, List~int~~ items\n  +List~List~T~~ grid\n  ~hidden\n}'), 'A')).toEqual(['A', '+Map<String, List<int>> items', '+List<List<T>> grid', '~hidden', ...[]])
+    expect(rows(classes('class Duck { +quack() }\nDuck : +swim()'), 'Duck')).toEqual(['Duck', '+quack()', '+swim()'])
+    expect(rows(classes('class Zed <<abstract>> {\n  +run()\n}'), 'Zed')).toEqual(['«abstract»', 'Zed', '+run()'])
+    expect(classes('class Empty {}\nclass B:::styled\nclass C["A label"]').nodes.map((n) => n.id)).toEqual(['Empty', 'B', 'C'])
+    expect(classes('namespace N["Shown"] {\n  class A\n}').clusters.map((c) => c.label)).toEqual(['Shown'])
+  })
+
+  test('ER: quoted names, no space around the relation, either cardinality on either side', () => {
+    expect(edgeList(er('"Order Item" ||--|| X : has'))).toEqual(['Order Item>X'])
+    expect(edgeList(er('CUSTOMER||--o{ORDER : places'))).toEqual(['CUSTOMER>ORDER'])
+    expect(edgeList(er('LINE-ITEM }o..o{ Überweisung : "a b"'))).toEqual(['LINE-ITEM>Überweisung'])
+    expect(er('PERSON o{--|| HOUSE:::big : has').edges[0]).toMatchObject({ from: 'PERSON', to: 'HOUSE', tail: 'zero-many', head: 'one' })
+    expect(edgeList(er('A one or more to zero or more B : x\nA many(1) optionally to 1 C : y'))).toEqual(['A>B', 'A>C'])
+    expect(rows(er('p[Person] { string name PK, FK "who" }'), 'p')).toEqual(['Person', 'string name PK, FK who'])
+    const g = er('subgraph one [The first]\n  A\nend\nA ||--|| B : x')
+    expect(g.clusters.map((c) => c.label)).toEqual(['The first'])
+    expect(g.nodes.map((n) => n.id)).toEqual(['A', 'B'])
+  })
+
+  test('sequence: a name that begins with a keyword is a name; autonumber counts as it is told', () => {
+    expect(messages('link->>API: resolve\ndetails-service->>DB: q\nopt-api->>DB: q\npar-svc->>B: x')).toEqual(['link>API: resolve', 'details-service>DB: q', 'opt-api>DB: q', 'par-svc>B: x'])
+    expect(seq('opt-api->>DB: q').events.map((e) => e.t)).toEqual(['msg'])
+    expect(messages('A ->> + B : wrap:hi: there;\nB-->>-A: #59;')).toEqual(['A>B: hi: there', 'B>A: ;'])
+    expect(seq('link Alice: Dashboard @ https://example.org\nlinks Bob: {"a":"b"}\nA->>B: x').participants.map((p) => p.id)).toEqual(['A', 'B'])
+    const nums = (body: string) => seq(body).events.flatMap((e) => (e.t === 'msg' ? [e.num] : []))
+    expect(nums('autonumber 10 5\nA->>B: x\nB->>A: y')).toEqual(['10', '15'])
+    expect(nums('A->>B: x\nautonumber\nA->>B: x\nautonumber off\nA->>B: x')).toEqual([undefined, '1', undefined])
+    expect(texts(renderDiagrams('mermaid', 'sequenceDiagram\nautonumber 10 5\nA->>B: x\nB->>A: y')[0].svg)).toEqual(expect.arrayContaining(['10', '15']))
+  })
+
+  test('state: a class on a state, regions of a composite state, its description', () => {
+    const g = state('classDef still fill:#ff0000\n[*] --> Still:::still\nStill --> Moving: go: now')
+    expect(g.nodes.map((n) => n.label)).not.toContain('::still')
+    expect(node(g, 'Still').style?.fill).toBe('#ff0000')
+    expect(g.edges[1].label).toBe('go: now')
+    const r = state('state Active {\n  [*] --> A\n  --\n  [*] --> B\n}')
+    const [active, ...regions] = r.clusters
+    expect(active.id).toBe('Active')
+    expect(regions.map((c) => c.parent)).toEqual(['Active', 'Active'])
+    expect(node(r, 'A').cluster).toBe(regions[0].id)
+    expect(node(r, 'B').cluster).toBe(regions[1].id)
+    // one start in each region
+    expect(r.nodes.filter((n) => n.shape === 'start')).toHaveLength(2)
+    const { svg, w, h } = renderDiagrams('mermaid', 'stateDiagram-v2\nstate Active {\n  A\n  --\n  B\n}')[0]
+    checkSvg(svg, w, h)
+    expect(state('N: Another Composite\nstate N {\n  A\n}').clusters[0].label).toBe('Another Composite')
+    expect(state('accTitle: t\naccDescr {\n  two\n  lines\n}\nhide empty description\nA').nodes.map((n) => n.id)).toEqual(['A'])
+  })
+
+  test('Gantt: excluded days are stepped over, and a plan of a few days has days on its axis', () => {
+    const [task, next] = gantt('excludes weekends\nTask : t, 2024-01-05, 3d\nNext : after t, 1d').sections[0].tasks
+    expect([day(task.start), day(task.end), day(next.start)]).toEqual(['2024-01-05', '2024-01-10', '2024-01-10'])
+    const sat = gantt('excludes monday, 2024-01-03\nweekend friday\nTask : 2024-01-01, 2d').sections[0].tasks[0]
+    expect(day(sat.end)).toBe('2024-01-04')
+    // as mermaid: the bar of a day before a weekend stops there, what comes after it starts on Monday
+    const [fri, mon] = gantt('excludes weekends\nTask : t, 2024-01-05, 1d\nNext : after t, 1d').sections[0].tasks
+    expect([day(fri.shown!), day(fri.end), day(mon.start)]).toEqual(['2024-01-06', '2024-01-08', '2024-01-08'])
+    // an end that is a date in another form than YYYY-MM-DD is counted too
+    expect(day(gantt('dateFormat DD/MM/YYYY\nexcludes weekends\nTask : 05/01/2024, 08/01/2024').sections[0].tasks[0].end)).toBe('2024-01-10')
+    // an end that is a date stands
+    expect(day(gantt('excludes weekends\nTask : 2024-01-05, 2024-01-07').sections[0].tasks[0].end)).toBe('2024-01-07')
+    expect(() => gantt('excludes monday tuesday wednesday thursday friday saturday sunday\nTask : 2024-01-01, 2d')).toThrow(DiagramError)
+    const axis = (body: string) => texts(renderDiagrams('mermaid', `gantt\ndateFormat YYYY-MM-DD\n${body}`)[0].svg).filter((t) => /\d\d:\d\d|\d{4}-/.test(t))
+    expect(axis('Task : 2024-01-05, 3d')).toEqual(['2024-01-05', '2024-01-06', '2024-01-07', '2024-01-08'])
+    expect(axis('Task : 2024-01-05, 12h')[0]).toBe('2024-01-05')
+    expect(texts(renderDiagrams('mermaid', 'gantt\ndateFormat HH:mm\nTask : 09:00, 3h')[0].svg)).toContain('10:00')
+  })
+
+  test('a line that is not read is named under the drawing with its number and text, in every kind', () => {
+    for (const [header, kind, drawable] of [
+      ['sequenceDiagram', 'sequence diagram', 'A->>B: x'],
+      ['classDiagram', 'class diagram', 'A --> B'],
+      ['stateDiagram-v2', 'state diagram', 'A --> B'],
+      ['erDiagram', 'ER diagram', 'A ||--o{ B : x'],
+      ['pie', 'pie chart', '"a" : 1'],
+      ['gantt', 'Gantt chart', 't : 1d'],
+    ]) {
+      const [img] = renderDiagrams('mermaid', `${header}\n%% note\n  what is this ??\n${drawable}`)
+      expect(img.note).toBe('Not drawn: line 3 “what is this ??”')
+      expect(img.svg).toContain('<desc>Not drawn: line 3 “what is this ??”</desc>')
+      expect(img.svg).toContain('>Not drawn: line 3 “what is this ??”</text>')
+      // with nothing else to draw, it is the error
+      expect(() => renderDiagrams('mermaid', `${header}\n%% note\n  what is this ??`)).toThrow(`Mermaid ${kind}, line 3: cannot read “what is this ??”`)
+      // and what describes the diagram is none
+      expect(renderDiagrams('mermaid', `${header}\naccTitle: a\naccDescr: b\n${drawable}`)[0].note).toBeUndefined()
+    }
+  })
+
+  test('a link with thousands of spaces and no end is read at once', () => {
+    for (const begin of ['--', '==', '-.']) {
+      const t = performance.now()
+      try {
+        parseMermaid(`graph TD\nA ${begin}${' '.repeat(3900)}x`)
+      } catch (e) {
+        expect(e).toBeInstanceOf(DiagramError)
+      }
+      expect(performance.now() - t).toBeLessThan(2000)
+    }
+    expect(graph('graph TD\nA --   a  b   --> B\nB -- --> C').edges.map((e) => e.label ?? '')).toEqual(['a  b', ''])
+  })
+})
+
+describe('PlantUML: the forms of #281, and no line dropped', () => {
+  const model = (body: string) => parsePlantUml(`@startuml\n${body}\n@enduml`)[0]
+  const graph = (body: string) => graphOf(model(body))
+  const seq = (body: string) => {
+    const m = model(body)
+    if (m.t !== 'sequence') throw new Error(m.t)
+    return m.seq
+  }
+  const nums = (body: string) => seq(body).events.flatMap((e) => (e.t === 'msg' ? [e.num] : []))
+  const draw = (body: string) => {
+    const [{ svg, w, h }] = renderDiagrams('plantuml', `@startuml\n${body}\n@enduml`)
+    checkSvg(svg, w, h)
+    return svg
+  }
+  const node = (g: Graph, id: string) => g.nodes.find((n) => n.id === id)!
+  const labels = (g: Graph) => g.edges.map((e) => e.label ?? '')
+
+  test('entities with attributes or crow’s feet make an ER diagram', () => {
+    const g = graph('entity User {\n  * id : number\n  --\n  name\n}\nentity Order {\n}\nUser ||--o{ Order')
+    expect(g.nodes.map((n) => n.id)).toEqual(['User', 'Order'])
+    expect(g.edges[0]).toMatchObject({ from: 'User', to: 'Order', tail: 'one', head: 'zero-many' })
+    expect(edgeList(graph('entity A\nentity B\nA }o..|| B'))).toEqual(['A>B'])
+    // an entity that only takes part in messages is a participant still
+    expect(seq('entity A\nactor B\nB -> A : x || y').participants.map((p) => p.kind)).toEqual(['entity', 'actor'])
+  })
+
+  test('extends and implements are the arrows they stand for', () => {
+    const g = graph('class H extends I implements J, K {\n}')
+    expect(g.edges.map((e) => `${e.from} ${e.line} ${e.tail} ${e.to}`)).toEqual(['I solid triangle H', 'J dashed triangle H', 'K dashed triangle H'])
+    expect(node(g, 'J').sections![0].rows[0]).toEqual(['«interface»'])
+    expect(graph('class "A extends B"\nclass Foo<? extends Element>\nFoo --> X').edges).toHaveLength(1)
+  })
+
+  test('Class::member ends link the classes and name the members', () => {
+    const g = graph('class A {\n  x\n}\nclass B {\n  y\n}\nA::x --> B::y : uses')
+    expect(g.edges[0]).toMatchObject({ from: 'A', to: 'B', tailLabel: 'x', headLabel: 'y', label: 'uses' })
+    const names = graph('set separator ::\nclass X1::X2::foo\nX1::X2::foo --> Y')
+    expect(names.nodes.map((n) => n.label)).toEqual(['X1::X2::foo', 'Y'])
+    expect(names.edges).toHaveLength(1)
+  })
+
+  test('if (…) is / equals (…) names the branch', () => {
+    for (const word of ['is', 'equals']) {
+      const g = graph(`start\nif (a?) ${word} (yes) then\n:x;\nelseif (b) ${word} (ok) then\n:y;\nendif`)
+      expect(g.nodes.filter((n) => n.shape === 'diamond').map((n) => n.label)).toEqual(['a?', 'b'])
+      expect(labels(g)).toEqual(expect.arrayContaining(['yes', 'ok']))
+    }
+  })
+
+  test('autonumber: start, step, format, stop, resume, levels', () => {
+    expect(nums('autonumber 10 10\nA -> B\nB -> A')).toEqual(['10', '20'])
+    expect(nums('autonumber\nA -> B\nautonumber stop\nA -> B\nautonumber resume\nA -> B')).toEqual(['1', undefined, '2'])
+    expect(nums('autonumber "<b>[000]"\nA -> B\nautonumber 15 "<b>(<u>##</u>)"\nA -> B\nautonumber 40 10 "<font color=red>Message 0"\nA -> B')).toEqual(['[001]', '(15)', 'Message 40'])
+    expect(nums('autonumber 1.1.1\nA -> B\nautonumber inc A\nA -> B')).toEqual(['1.1.1', '2.1.2'])
+  })
+
+  test('groups take the colour of their ground', () => {
+    const s = seq('A -> B\nalt#Gold #LightBlue success\nB -> A\nelse #Pink failure\nB -> A\nend')
+    expect(s.events.filter((e) => e.t === 'block' || e.t === 'else')).toEqual([
+      { t: 'block', kind: 'alt', label: 'success', fill: 'lightblue' },
+      { t: 'else', label: 'failure', fill: 'pink' },
+    ])
+    const svg = draw('A -> B\nalt #LightBlue success\nB -> A\nend')
+    expect(svg).toContain('fill="lightblue"')
+    expect(texts(svg)).toContain('[success]')
+  })
+
+  test('forms that used to be dropped are read', () => {
+    expect(edgeList(graph('[*] --> Closed\nClosed <-- Opened : close\nstate H <<history*>>'))).toEqual(['__start>Closed', 'Opened>Closed'])
+    expect(node(graph('[*] --> A\nA --> [H]'), '[H]').label).toBe('H')
+    expect(node(graph('component c [\ntwo\nlines\n]'), 'c').label).toBe('two\nlines')
+    expect(node(graph('folder f {\n}'), 'f').shape).toBe('folder')
+    expect(labels(graph('class A\nA --> B : go\nnote on link: why'))).toEqual(['go\nwhy'])
+    expect(edgeList(graph('cloud a\ncloud b\na -(0)- b'))).toEqual(['a>b'])
+    expect(edgeList(graph(':User: --> (Use)\nfoo --> bar #green;line.dashed : #x'))).toEqual(['User>Use', 'foo>bar'])
+    expect(seq('participant A\nalice -> bob --++ #gold: hi\ncreate Other\n& bob -> Other').participants.map((p) => p.id)).toEqual(['A', 'alice', 'bob', 'Other'])
+    const [tree] = parsePlantUml('@startmindmap\n* r\n** a\nleft side\n** b\n@endmindmap')
+    expect(tree.t === 'tree' && tree.root.children.map((c) => c.side)).toEqual(['right', 'left'])
+  })
+
+  test('what only tunes the look or writes around the diagram is left out', () => {
+    const g = graph('skinparam class {\n  BackgroundColor red\n}\n<style>\nclassDiagram {\n}\n</style>\nhide <<x>> circle\nremove *\nheader\n  text\nendheader\nclass A\nA --> B')
+    expect(edgeList(g)).toEqual(['A>B'])
+    // lost and found messages have an end outside the picture
+    expect(seq('A -> B\n[-> A: in\nB ->] : out\n?o-> B').events).toHaveLength(1)
+    expect(seq('A -> B : is it ->?').events).toHaveLength(1)
+  })
+
+  test('a line that is not read is named under the drawing with its number in the file, in every kind', () => {
+    const note = (src: string) => renderDiagrams('plantuml', src)[0].note
+    const of = (body: string) => note(`@startuml\n${body}\n@enduml`)
+    expect(of("' note\nA -> B : x\nwhat is this ??")).toBe('Not drawn: line 4 “what is this ??”')
+    expect(of('!define X y\nclass A\nwhat is this ??')).toBe('Not drawn: line 4 “what is this ??”')
+    expect(of('[*] --> A\nwhat is this ??')).toBe('Not drawn: line 3 “what is this ??”')
+    expect(of('start\n:a;\nwhat is this ??')).toBe('Not drawn: line 4 “what is this ??”')
+    expect(note('text\n@startmindmap\n* r\nwhat\n@endmindmap')).toBe('Not drawn: line 4 “what”')
+  })
+
+  test('with nothing else to draw, a line that is not read is the error', () => {
+    for (const [body, message] of [
+      ['A -> B : x', ''],
+      ['class A {\n}\n', ''],
+    ])
+      expect(renderDiagrams('plantuml', `@startuml\n${body}${message}\n@enduml`)[0].note).toBeUndefined()
+    expect(() => renderDiagrams('plantuml', '@startuml\nwhat is this ??\n@enduml')).toThrow('PlantUML diagram, line 2: cannot read “what is this ??”')
+    expect(() => renderDiagrams('plantuml', '@startmindmap\nwhat\n@endmindmap')).toThrow('PlantUML mind map, line 2: cannot read “what”')
+  })
+
+  test('the text of a source is text in the picture', () => {
+    const svg = draw('class "<script>x</script>" as A\nA::"<img onerror=1>" --> B\nB [q"<i] --> C')
+    expect(svg).not.toMatch(/<script|<img/)
+    expect(draw('A -> B\nalt #url(x) a<b\nB -> A\nend')).not.toContain('url(')
+  })
+})
+
+describe('the note under a diagram that lacks lines', () => {
+  const draw = (body: string) => renderDiagrams('mermaid', `sequenceDiagram\nA->>B: x\n${body}`)[0]
+
+  test('names three lines in their order and counts the rest, each cut at 60 characters', () => {
+    const img = draw(`??1\n??2\n??${'é'.repeat(80)}\n??4\n??5`)
+    expect(img.note).toBe(`Not drawn: line 3 “??1”; Not drawn: line 4 “??2”; Not drawn: line 5 “??${'é'.repeat(58)}…”; and 2 more`)
+    checkSvg(img.svg, img.w, img.h)
+  })
+
+  test('is part of the size of the picture and is text in it', () => {
+    const plain = draw('')
+    const img = draw('?? <img onerror=1> url(#x) & more words that make the line wider than the drawing')
+    expect(img.h).toBeGreaterThan(plain.h)
+    expect(img.w).toBeGreaterThan(plain.w)
+    expect(img.svg).toContain(`width="${img.w}" height="${img.h}" viewBox="0 0 ${img.w} ${img.h}"><rect x="0" y="0" width="${img.w}" height="${img.h}" fill="#ffffff"/>`)
+    expect(img.svg).toContain('&lt;img onerror=1&gt;')
+    expect(img.svg).not.toContain('<img')
+  })
+
+  test('says what closes nothing and what is never closed', () => {
+    expect(draw('end').note).toBe('Not drawn: line 3 “end”')
+    expect(draw('loop x\nA->>B: y').note).toBe('Never closed: line 3 “loop x”')
+    const of = (lang: DiagramLang, src: string) => renderDiagrams(lang, src)[0].note
+    expect(of('mermaid', 'classDiagram\nclass A {\n+x')).toBe('Never closed: line 2 “class A {”')
+    expect(of('mermaid', 'classDiagram\nclass A\n}')).toBe('Not drawn: line 3 “}”')
+    expect(of('mermaid', 'stateDiagram-v2\nstate S {\nA --> B')).toBe('Never closed: line 2 “state S {”')
+    expect(of('mermaid', 'stateDiagram-v2\nA --> B\nnote right of A\nlost')).toBe('Never closed: line 3 “note right of A”')
+    expect(of('mermaid', 'erDiagram\nA {\nint id')).toBe('Never closed: line 2 “A {”')
+    expect(of('plantuml', '@startuml\nA -> B : x\nnote over A\nlost\n@enduml')).toBe('Never closed: line 3 “note over A”')
+    expect(of('plantuml', '@startuml\nA -> B : x\nend\n@enduml')).toBe('Not drawn: line 3 “end”')
+    expect(of('plantuml', '@startuml\nclass A\n}\n@enduml')).toBe('Not drawn: line 3 “}”')
+    expect(of('plantuml', '@startuml\n[*] --> A\n}\n@enduml')).toBe('Not drawn: line 3 “}”')
+    expect(of('plantuml', '@startuml\nstart\n:a;\n}\n@enduml')).toBe('Not drawn: line 4 “}”')
+  })
+
+  test('stands in the words of the picture, in an imported file too', () => {
+    const paras = markdownParas('```mermaid\nsequenceDiagram\nA->>B: x\n??\n```\n')
+    expect(JSON.stringify(paras)).toContain('Mermaid diagram. Not drawn: line 3 “??”')
+  })
+})
+
+describe('Mermaid Gantt: the lines that are no tasks', () => {
+  const tasks = (body: string) => {
+    const m = parseMermaid(`gantt\ndateFormat YYYY-MM-DD\n${body}\nTask :a1, 2024-01-01, 2d`)
+    if (m.t !== 'gantt') throw new Error(m.t)
+    return m.gantt.sections.flatMap((s) => s.tasks.map((t) => t.name))
+  }
+
+  test('a directive is none, whatever colons it holds', () => {
+    for (const line of [
+      'todayMarker stroke-width:5px,stroke:#0f0,opacity:0.5',
+      'todayMarker off',
+      'axisFormat %H:%M',
+      'tickInterval 1week',
+      'weekday monday',
+      'topAxis',
+      'click a1 href "https://example.com/a:b"',
+      'click a1 call done("a:b")',
+    ])
+      expect([line, tasks(line)]).toEqual([line, ['Task']])
+  })
+
+  test('a task whose name begins like one is a task', () => {
+    for (const name of ['vert', 'click through', 'topAxis work', 'weekday cover']) expect(tasks(`${name} : 2024-01-01, 1d`)).toEqual([name, 'Task'])
+  })
+})
+
+describe('PlantUML sequence: how a frame ends', () => {
+  const events = (body: string) => {
+    const m = parsePlantUml(`@startuml\n${body}\n@enduml`)[0]
+    if (m.t !== 'sequence') throw new Error(m.t)
+    return { types: m.seq.events.map((e) => e.t), note: renderDiagrams('plantuml', `@startuml\n${body}\n@enduml`)[0].note }
+  }
+
+  test('`end` with a comment ends it, as `also` and `par2` are read', () => {
+    for (const end of ['end alt', 'end loop', 'end group', 'end the first try', 'end // done'])
+      expect(events(`group g\nA -> B : x\n${end}`)).toEqual({ types: ['block', 'msg', 'end'], note: undefined })
+    expect(events('par2 p\nA -> B : x\nalso q\nA -> B : y\nend par')).toEqual({ types: ['block', 'msg', 'else', 'msg', 'end'], note: undefined })
+  })
+
+  test('a participant called `end` still sends, and `end box` ends no frame', () => {
+    expect(events('participant end\nend -> A : x')).toEqual({ types: ['msg'], note: undefined })
+    expect(events('box b\nparticipant A\nend box\nA -> A : x')).toEqual({ types: ['msg'], note: undefined })
+  })
+})
+
+describe('PlantUML activity: words that end with a `;`', () => {
+  test('are read as without it', () => {
+    const body = (s: string) => `start${s}\nfork${s}\n:a;\nfork again${s}\n:b;\ndetach${s}\nend fork${s}\nif (x?) then\n:c;\nkill${s}\nendif${s}\nsplit${s}\n:d;\nsplit again${s}\nend${s}\nend split${s}\nstop${s}`
+    const [without, ended] = [body(''), body(';')].map((b) => renderDiagrams('plantuml', `@startuml\n${b}\n@enduml`)[0])
+    expect(ended.note).toBeUndefined()
+    expect(ended.svg).toBe(without.svg)
+    expect(renderDiagrams('plantuml', '@startuml\nstart;\nstop;\n@enduml')[0].note).toBeUndefined()
+    const loops = (end: string) => renderDiagrams('plantuml', `@startuml\nstart\nwhile (x?) is (yes)${end}\n:a;\nendwhile (no)${end}\nrepeat${end}\n:b;\nrepeat while (y?)${end}\nif (z?) then (yes)${end}\n:c;\nelse (no)${end}\n:d;\nendif${end}\nstop\n@enduml`)[0]
+    expect(loops(';')).toEqual(loops(''))
+    expect(renderDiagrams('plantuml', '@startuml\nA -> B\n|||\nA <- B\n@enduml')[0].note).toBeUndefined()
+  })
+})
+
+describe('PlantUML: what any diagram may hold and draws nothing', () => {
+  const draw = (body: string) => renderDiagrams('plantuml', `@startuml\n${body}\n@enduml`)[0]
+
+  test('skins, sizes, paper and addresses change nothing, in every kind', () => {
+    const lines = ['skin rose', 'skinparamlocked monochrome true', 'minwidth 300', 'rotate', 'footbox', 'url of A is [[https://example.com]]', 'url for A [[https://example.com{tip}]]', 'url "B" [[x]]']
+    for (const body of ['A -> B : x', 'class A\nA --> B', '[*] --> A', 'start\n:a;\nstop']) {
+      const plain = draw(body)
+      const img = draw(`${lines.join('\n')}\n${body}`)
+      expect([body, img.note]).toEqual([body, undefined])
+      expect(img.svg).toBe(plain.svg)
+    }
+  })
+
+  test('the address at an element or a link is taken off, and what it stands at is drawn', () => {
+    for (const [written, plain] of [
+      ['A -> B [[http://example.com]] : hello', 'A -> B : hello'],
+      ['participant A [[http://example.com{tip}]]\nA -> A : x', 'participant A\nA -> A : x'],
+      ['class A [[http://example.com]]\nA --> B', 'class A\nA --> B'],
+      ['A --> B [[http://example.com]]', 'A --> B'],
+      ['state S [[http://example.com]]\n[*] --> S', 'state S\n[*] --> S'],
+    ]) {
+      expect([written, draw(written).note]).toEqual([written, undefined])
+      expect(draw(written).svg).toBe(draw(plain).svg)
+    }
+    expect(draw('A -> B : see [[http://example.com here]]').svg).toContain('[[http://example.com here]]')
+  })
+})
+
+describe('Mermaid ER: keys of an attribute', () => {
+  test('need no space after their comma', () => {
+    for (const keys of ['PK,FK', 'PK, FK', 'PK ,FK']) {
+      const img = renderDiagrams('mermaid', `erDiagram\nBOOK {\n  string isbn ${keys} "c"\n}`)[0]
+      expect([keys, img.note]).toEqual([keys, undefined])
+      expect(img.svg).toContain('>PK, FK</text>')
+    }
+  })
+})
+
+describe('forms that were not read', () => {
+  const draw = (lang: DiagramLang, src: string) => {
+    const img = renderDiagrams(lang, src)[0]
+    return { note: img.note, texts: [...img.svg.matchAll(/>([^<>]+)<\/text>/g)].map((m) => m[1]) }
+  }
+
+  test('a class body parted by `== sep ==` is a class diagram', () => {
+    const got = draw('plantuml', '@startuml\nclass A {\n  == sep ==\n  x\n  ...\n}\nclass B\nA --> B\n@enduml')
+    expect(got.note).toBeUndefined()
+    expect(got.texts).toContain('x')
+  })
+
+  test('`state A : text`, and a pie label in single quotes', () => {
+    expect(draw('mermaid', 'stateDiagram-v2\nstate A : desc\nA --> B')).toEqual({ note: undefined, texts: expect.arrayContaining(['A', 'desc', 'B']) })
+    expect(draw('mermaid', "pie\n'a' : 1\n\"b\" : 1")).toEqual({ note: undefined, texts: expect.arrayContaining(['a', 'b']) })
+  })
+
+  test('a message with a half head and a ring, and a name that ends like a ring', () => {
+    expect(draw('plantuml', '@startuml\nparticipant A\nA o\\\\-- B : y\n@enduml')).toEqual({ note: undefined, texts: expect.arrayContaining(['A', 'B', 'y']) })
+    const names = draw('plantuml', '@startuml\nparticipant Hugo\nHugo->B : y\n@enduml').texts
+    expect(names).toContain('Hugo')
+    expect(names).not.toContain('Hug')
+  })
+})
+
+describe('Mermaid keywords in any case', () => {
+  const same = (written: string, plain: string) => {
+    const [a, b] = [written, plain].map((s) => renderDiagrams('mermaid', s)[0])
+    expect([written, a.note]).toEqual([written, undefined])
+    expect(a.svg).toBe(b.svg)
+  }
+
+  test('are read as Mermaid reads them, and names that look like one stay names', () => {
+    same('sequenceDiagram\nParticipant C\nLoop x\nA->>C: q\nEnd\nNote over A: n', 'sequenceDiagram\nparticipant C\nloop x\nA->>C: q\nend\nnote over A: n')
+    same('stateDiagram-v2\nState S {\nDirection LR\nA --> B\n}', 'stateDiagram-v2\nstate S {\ndirection LR\nA --> B\n}')
+    same('erDiagram\nSubgraph g\nA ||--o{ B : x\nEnd', 'erDiagram\nsubgraph g\nA ||--o{ B : x\nend')
+    same('gantt\nDateFormat YYYY-MM-DD\nSection S\nt : 2024-01-01, 1d', 'gantt\ndateFormat YYYY-MM-DD\nsection S\nt : 2024-01-01, 1d')
+    expect(renderDiagrams('mermaid', 'sequenceDiagram\nAlt->>End: x')[0].svg).toContain('>End</text>')
+    expect(renderDiagrams('mermaid', 'erDiagram\nEnd')[0].svg).toContain('>End</text>')
+  })
+})
+
+describe('a group with nothing in it', () => {
+  const names = (lang: DiagramLang, src: string) => [...renderDiagrams(lang, src)[0].svg.matchAll(/>([^<>]+)<\/text>/g)].map((m) => m[1])
+
+  test('a composite state with nothing in it is drawn as a state, and linked', () => {
+    expect(names('plantuml', '@startuml\nstate Dashed #red|green ##[dashed]blue {\n}\nstate E {\n}\nE --> A\n@enduml').sort()).toEqual(['A', 'Dashed', 'E'])
+    expect(renderDiagrams('plantuml', '@startuml\nstate Dashed #red|green {\n}\n@enduml')[0].svg).toContain('fill="red"')
+    expect(names('mermaid', 'stateDiagram-v2\nstate E {\n}\nE --> A').sort()).toEqual(['A', 'E'])
+  })
+
+  test('empty containers stand where they were declared', () => {
+    const g = graphOf(parsePlantUml('@startuml\nnode a {\n}\ncloud b {\n}\nframe c\nfolder d {\n}\n@enduml')[0])
+    expect(g.nodes.map((n) => n.id)).toEqual(['a', 'b', 'c', 'd'])
+  })
+})
+
+describe('an opener that is never closed takes nothing with it', () => {
+  const note = (lang: DiagramLang, src: string) => renderDiagrams(lang, src)[0].note
+  const uml = (body: string) => note('plantuml', `@startuml\n${body}\n@enduml`)
+  const texts = (lang: DiagramLang, src: string) => [...renderDiagrams(lang, src)[0].svg.matchAll(/>([^<>]+)<\/text>/g)].map((m) => m[1])
+
+  test('it is named, and the lines after it are read', () => {
+    for (const opener of ['<style>', 'sprite $x {', 'title', 'header', 'footer', 'legend right', 'skinparam sequence {', "/' open"]) {
+      const src = `@startuml\nA -> B : one\n${opener}\nA -> B : two\nA -> B : three\n@enduml`
+      expect([opener, note('plantuml', src)]).toEqual([opener, `Never closed: line 3 “${opener}”`])
+      expect(texts('plantuml', src)).toEqual(expect.arrayContaining(['one', 'two', 'three']))
+    }
+    for (const opener of ['!if 0', '!ifdef NOPE']) {
+      const src = `@startuml\nA -> B : one\n${opener}\nA -> B : two\n!else\nA -> B : three\n@enduml`
+      expect(note('plantuml', src)).toBe(`Never closed: line 3 “${opener}” (what follows it is read)`)
+      expect(texts('plantuml', src)).toEqual(expect.arrayContaining(['one', 'two', 'three']))
+    }
+    for (const [header, a, b] of [['stateDiagram-v2', 'A --> B', 'B --> C'], ['sequenceDiagram', 'A->>B: x', 'B->>C: y'], ['flowchart LR', 'A --> B', 'B --> C']]) {
+      const src = `${header}\n${a}\naccDescr {\n${b}`
+      expect(note('mermaid', src)).toBe('Never closed: line 3 “accDescr {”')
+      expect(texts('mermaid', src)).toContain('C')
+    }
+  })
+
+  test('what is closed is left out as before, and an opener after a block that is closed is read', () => {
+    expect(uml('skinparam a {\nskinparam b {\n}\nA -> B : one')).toBe('Never closed: line 2 “skinparam a {”')
+    for (const body of ['<style>\nq\n</style>', 'legend\nq\nend legend', "/'\nq\n'/", '!if 0\nq\n!endif', 'skinparam a {\nskinparam b {\n}\n}'])
+      expect([body, uml(`${body}\nA -> B : one`)]).toEqual([body, undefined])
+  })
+
+  test('tens of thousands of them are read in time', () => {
+    for (const opener of ['<style>', 'skinparam a {', 'title', 'legend', '!if 0']) {
+      const t = performance.now()
+      try {
+        renderDiagrams('plantuml', `@startuml\n${`${opener}\n`.repeat(30_000)}A -> B : one\n@enduml`)
+      } catch (e) {
+        expect(e).toBeInstanceOf(DiagramError)
+      }
+      expect(performance.now() - t).toBeLessThan(3000)
+    }
+  })
+})
+
+describe('PlantUML activity: a block never closed, a label nothing carries', () => {
+  const note = (lang: DiagramLang, src: string) => renderDiagrams(lang, src)[0].note
+  const uml = (body: string) => note('plantuml', `@startuml\n${body}\n@enduml`)
+
+  test('each is named', () => {
+    for (const opener of ['if (a?) then', 'while (a?)', 'fork', 'split', 'repeat', 'switch (a?)', 'partition p {', 'group g'])
+      expect([opener, uml(`start\n${opener}\n${opener.startsWith('switch') ? 'case (x)\n' : ''}:x;`)]).toEqual([opener, `Never closed: line 3 “${opener}”`])
+    expect(uml('start\n:a;\n-> lost;')).toBe('Not drawn: line 4 “-> lost;”')
+    expect(uml('start\n:a;\n-> lost;\n-> kept;\n:b;\nstop')).toBe('Not drawn: line 4 “-> lost;”')
+    expect(uml('start\n:a;\nif (q?) then (y)\n:b;\nendif\n-> kept;\n:c;\nstop')).toBeUndefined()
+  })
+})
+
+describe('sequence: an `else` outside a block', () => {
+  const note = (lang: DiagramLang, src: string) => renderDiagrams(lang, src)[0].note
+  const uml = (body: string) => note('plantuml', `@startuml\n${body}\n@enduml`)
+
+  test('is named', () => {
+    for (const word of ['else', 'and', 'option']) expect(note('mermaid', `sequenceDiagram\nA->>B: x\n${word} q`)).toBe(`Not drawn: line 3 “${word} q”`)
+    for (const word of ['else', 'also']) expect(uml(`A -> B : x\n${word} q`)).toBe(`Not drawn: line 3 “${word} q”`)
+    expect(note('mermaid', 'sequenceDiagram\nalt a\nbox b\nA->>B: x\nelse c\nend\nend')).toBeUndefined()
+  })
+})
+
+describe('PlantUML: `url` and thousands of spaces', () => {
+  const note = (lang: DiagramLang, src: string) => renderDiagrams(lang, src)[0].note
+  const uml = (body: string) => note('plantuml', `@startuml\n${body}\n@enduml`)
+
+  test('is given up at once', () => {
+    const t = performance.now()
+    renderDiagrams('plantuml', `@startuml\nA -> B : x\n${`url${' '.repeat(3800)}x\n`.repeat(100)}@enduml`)
+    expect(performance.now() - t).toBeLessThan(1000)
+    expect(uml('A -> B : x\nurl of A is [[http://example.com]]\nurlfor B [[x]]')).toBeUndefined()
+  })
+})
+
+describe('the note quotes the line of the file', () => {
+  const note = (lang: DiagramLang, src: string) => renderDiagrams(lang, src)[0].note
+  const uml = (body: string) => note('plantuml', `@startuml\n${body}\n@enduml`)
+
+  test('not what the reader made of it', () => {
+    expect(uml('participant A\nA -> A : x\ncomponent c [\nlong\n]')).toBe('Not drawn: line 4 “component c [”')
+    expect(uml('!define X zz\nA -> B : x\nX ??')).toBe('Not drawn: line 4 “X ??”')
+  })
+})
+
+describe('PlantUML state: concurrent regions', () => {
+  const note = (lang: DiagramLang, src: string) => renderDiagrams(lang, src)[0].note
+  const uml = (body: string) => note('plantuml', `@startuml\n${body}\n@enduml`)
+
+  test('are boxes of their own in the composite state', () => {
+    for (const mark of ['--', '||']) {
+      const g = graphOf(parsePlantUml(`@startuml\nstate S {\n[*] --> A\n${mark}\n[*] --> B\n}\n@enduml`)[0])
+      const regions = g.clusters.filter((c) => c.parent === 'S')
+      expect(regions.length).toBe(2)
+      expect([g.nodes.find((n) => n.id === 'A')!.cluster, g.nodes.find((n) => n.id === 'B')!.cluster]).toEqual(regions.map((c) => c.id))
+      expect(g.nodes.filter((n) => n.shape === 'start').length).toBe(2)
+    }
+    expect(uml('[*] --> A\n--\n[*] --> B')).toBe('Not drawn: line 3 “--”')
   })
 })

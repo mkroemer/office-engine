@@ -80,9 +80,10 @@ describe('P1-025: TODAY, NOW and RAND are of the moment the file is read', () =>
   })
 })
 
-describe('what is typed (P1-027, N1-007, N1-022)', () => {
-  const STYLES = (fmts: string[]) =>
+const STYLES = (fmts: string[]) =>
     `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="${fmts.length}">${fmts.map((f, i) => `<numFmt numFmtId="${164 + i}" formatCode="${f}"/>`).join('')}</numFmts><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="${fmts.length + 1}"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>${fmts.map((_, i) => `<xf numFmtId="${164 + i}" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>`).join('')}</cellXfs></styleSheet>`
+
+describe('what is typed (P1-027, N1-007, N1-022)', () => {
   const cell = async (o: Opened, ref: string) => (await o.engine.call('xlsx.cell', [0, at(ref).r, at(ref).c])) as any
 
   test('"+A1+B1", "-A1" and "@SUM(…)" are formulas; "-5", "- item" and a phone number are not', async () => {
@@ -415,5 +416,38 @@ describe('a formula with a mistake in it when it is entered', () => {
     expect([await o.shown(0, 2, 0), await o.formula(0, 2, 0), await o.shown(0, 2, 1)]).toEqual(['6', '=SUM(A1:C1)', '=1+'])
     const saved = await (await o.save()).text('xl/worksheets/sheet1.xml')
     expect([...saved.matchAll(/<f>([^<]*)<\/f>/g)].map((m) => m[1])).toEqual(['SUM(A1:C1)'])
+  })
+})
+
+// https://github.com/p10node/office-engine/issues/368
+describe('the format a formula takes from what it computes with', () => {
+  const START = [[{ s: 1, v: 1234.5 }, { s: 2, v: 0.1 }, 3, { s: 3, v: 'note' }, { s: 4, v: 45292 }]]
+  const open = async () => openBook(await book({ sheets: [{ name: 'S', rows: rows(START) }], styles: STYLES(['$#,##0.00', '0%', '@', 'dd/mm/yyyy']) }))
+  const typed = async (input: string, locale?: string) => {
+    const o = await open()
+    await o.engine.call('xlsx.set', [0, [{ r: 1, c: 0, input }], locale ? { locale } : {}])
+    return o.shown(0, 1, 0)
+  }
+
+  test('an amount times, plus or totalled is an amount', async () => {
+    const cases = ['=A1*2', '=2*A1', '=C1*A1', '=A1/3', '=-A1', '=A1+C1', '=(A1+A1)/2', '=SUM(A1:A1)', '=AVERAGE(A1,C1)', '=MIN(A1:B1)', '=MAX(C1,A1)', '=SUMIF(C1:C1,3,A1:A1)', '=SUBTOTAL(9,A1:A1)', '=SUM(A1:A1)*1.1']
+    const shown = []
+    for (const c of cases) shown.push(await typed(c))
+    expect(shown).toEqual(['$2,469.00', '$2,469.00', '$3,703.50', '$411.50', '-$1,234.50', '$1,237.50', '$1,234.50', '$1,234.50', '$618.75', '$0.10', '$1,234.50', '$1,234.50', '$1,234.50', '$1,357.95'])
+  })
+
+  test('a percentage goes with + and totals, not with * and /; a count, a comparison and a Text cell give none', async () => {
+    const shown = []
+    for (const c of ['=B1+B1', '=SUM(B1:B1)', '=B1*2', '=C1*B1', '=A1*B1', '=COUNT(A1:A1)', '=A1>0', '=SUBTOTAL(2,A1:A1)', '=SUM(D1:D1)', '=E1*2', '=E1-E1']) shown.push(await typed(c))
+    expect(shown).toEqual(['20%', '10%', '0.2', '0.3', '$123.45', '1', 'TRUE', '1', '0', '90584', '0'])
+  })
+
+  test('a date a formula computes is the short date of the locale', async () => {
+    expect(await typed('=DATE(2025,3,1)', 'en-US')).toBe('3/1/2025')
+    expect(await typed('=DATE(2025,3,1)', 'de-DE')).toBe('01.03.2025')
+    expect(await typed('=DATE(2025,3,1)+1', 'en-US')).toBe('3/2/2025')
+    expect(await typed('=DATE(2025,3,1)')).toBe('01/03/2025')
+    expect(await typed('=TODAY()', 'en-US')).toMatch(/^\d{1,2}\/\d{1,2}\/20\d\d$/)
+    expect(await typed('=NOW()', 'en-US')).toMatch(/^\d{1,2}\/\d{1,2}\/20\d\d \d{1,2}:\d\d$/)
   })
 })

@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { PictureTooLarge } from '../src/core/diagram/svg'
 import { DEFAULT_THEME } from '../src/core/theme'
 import { parseXml } from '../src/core/xml'
-import { MAX_CHART_POINTS, MAX_READ_POINTS, pointBudget, readChart, type ChartModel, type PointBudget, type RangeReader } from '../src/core/xlsx/chart'
+import { MAX_CHART_POINTS, MAX_READ_POINTS, pointBudget, readChart, showable, type ChartModel, type PointBudget, type RangeReader } from '../src/core/xlsx/chart'
 import { MAX_3D_MARKS } from '../src/core/xlsx/chart-3d'
 import { MAX_CHART_SVG, MAX_LABELS, MAX_LEGEND, MAX_MARKERS, renderChart } from '../src/core/xlsx/chart-svg'
 import { chartPicturesHeld, chartUrl, MAX_CHART_PICTURES, MIN_CHART_SVG, releaseChart } from '../src/react/common/chart'
@@ -157,6 +157,34 @@ describe('chart limits: the points read', () => {
 
   test('without a shared budget a chart has its own alone', async () => {
     for (let k = 0; k < 7; k++) expect((await model(big)).groups[0].series[0].values.length).toBe(100_000)
+  })
+})
+
+describe('chart limits: what a chart can be drawn without', () => {
+  const n = 100_000
+  const lvl = `<c:lvl><c:pt idx="0"><c:v>g</c:v></c:pt></c:lvl>`
+  const cats = `<c:cat><c:multiLvlStrRef><c:f>a</c:f><c:multiLvlStrCache><c:ptCount val="${n}"/>${lvl}${lvl}${lvl}</c:multiLvlStrCache></c:multiLvlStrRef></c:cat>`
+  const amounts = (tag: string) => `<c:${tag}><c:numLit><c:ptCount val="${n}"/></c:numLit></c:${tag}>`
+  const errors = `<c:errBars><c:errBarType val="both"/><c:errValType val="cust"/>${amounts('plus')}${amounts('minus')}</c:errBars>`
+  const heavy = chartXml(`<c:lineChart><c:grouping val="standard"/><c:ser>${cats}${errors}<c:val><c:numLit><c:ptCount val="${n}"/></c:numLit></c:val></c:ser>${AX_IDS}</c:lineChart>${AXES()}`)
+
+  test('outer category levels and custom error amounts past the budget are left out, never the chart', async () => {
+    const s = (await model(heavy)).groups[0].series[0]
+    expect([s.values.length, s.cats.length]).toEqual([n, n])
+    // two outer levels fit the budget for them; the error amounts after them do not
+    expect(s.catLevels?.length).toBe(2)
+    expect(s.errors?.[0].plus).toBeUndefined()
+  })
+
+  test('the places a chart is shown at are counted by what it is drawn from; past the rest, a place shows it without', async () => {
+    const m = await model(heavy)
+    const budget = pointBudget()
+    const places = Array.from({ length: 6 }, () => showable(budget, m))
+    expect(places.map((x) => (x ? (x.groups[0].series[0].catLevels ? 'whole' : 'bare') : 'none'))).toEqual(['whole', 'whole', 'whole', 'whole', 'whole', 'none'])
+    budget.left = MAX_READ_POINTS
+    budget.spare = 0
+    const bare = showable(budget, m)!
+    expect([bare.groups[0].series[0].catLevels, bare.groups[0].series[0].values.length]).toEqual([undefined, n])
   })
 })
 

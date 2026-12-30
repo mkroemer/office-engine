@@ -1,7 +1,9 @@
+import type { PlatformMeasurer } from './platform'
 import { familyKey, fontFamilies, type FontSource } from '../fonts'
 import { FontError } from './container'
 import { Font } from './font'
 import { composedAt, isHidden, layoutText, type GlyphRun, type Inexact, type RunOptions, type Shaper } from './text'
+import { around, type Around } from './joining'
 
 /**
  * The font files a host declares (`FontSource`, the list DocViewer's `fonts` takes), read to measure text: which
@@ -34,6 +36,10 @@ export interface TextSpec {
   ligatures?: boolean
   /** added after every character, in the unit of `size` */
   letterSpacing?: number
+  /** the text stands right to left (see `RunOptions.rtl`) */
+  rtl?: boolean
+  /** what stands next to the text in other runs (see `RunOptions.around`) */
+  around?: Around
 }
 
 /** a piece of measured text that one font file serves */
@@ -129,6 +135,10 @@ export class FontBook {
   private stacks = new Map<string, Promise<{ family: string; font: Font; face: Face }[]>>()
   /** the families text asked for (the first of each list) when no declared file could serve it */
   readonly missing = new Set<string>()
+  /** measures the text no file serves, for pages the platform paints (`forPlatform`) */
+  readonly platform?: PlatformMeasurer
+  /** text was measured that needs a shaping engine there is none of: its glyphs in a file are not what it reads as */
+  unshaped = false
 
   constructor(
     sources: readonly FontSource[],
@@ -232,9 +242,10 @@ export class FontBook {
         pieces.push({ from, to, family: '', font: null, run: null, width: 0 })
       } else {
         const scale = spec.size / f.font.unitsPerEm
-        const opts: RunOptions = { kerning: spec.kerning, ligatures: spec.ligatures, letterSpacing: spec.letterSpacing ? spec.letterSpacing / scale : 0, shaper: this.opts.shaper }
+        const opts: RunOptions = { kerning: spec.kerning, ligatures: spec.ligatures, letterSpacing: spec.letterSpacing ? spec.letterSpacing / scale : 0, shaper: this.opts.shaper, rtl: spec.rtl, around: around(text, from, to, spec.around) }
         const run = layoutText(f.font, text.slice(from, to), opts)
         for (const r of run.inexact) unsure.add(r)
+        if (run.inexact.includes('shaping')) this.unshaped = true
         if ((weight >= 600 && f.face.max < 600) || (italic && f.face.style === 'normal')) unsure.add('synthetic')
         // a variable font's tables give the widths of one weight, its own: a browser sets the text at the weight asked
         // for, kept within the weights the file is declared for (one weight: that one, whatever is asked for)
@@ -283,5 +294,10 @@ export class FontBook {
       unsure: [...unsure],
       pieces,
     }
+  }
+
+  /** This book for one request of pages that the platform paints: the same faces and caches, and `platform` with them. */
+  forPlatform(platform: PlatformMeasurer | undefined): FontBook {
+    return Object.assign(Object.create(FontBook.prototype) as FontBook, this, { platform, unshaped: false })
   }
 }

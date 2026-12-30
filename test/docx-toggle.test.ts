@@ -52,8 +52,8 @@ test('a selection that starts bold gets bold whole, then loses it; the button sa
   expect(bold()).toEqual(['[BoldPart plainend]'])
 })
 
-test('of several paragraphs, all of them; an empty one, an object and a paragraph only reached do not count', async () => {
-  const sym = '<w:r><w:sym w:font="Wingdings" w:char="F0E0"/></w:r>'
+test('of several paragraphs, all of them; an empty one and a paragraph only reached do not count, a symbol does as text', async () => {
+  const sym = '<w:r><w:rPr><w:b/></w:rPr><w:sym w:font="Wingdings" w:char="F0E0"/></w:r>'
   const { ed, select, bold } = await editor(await bareDocx(p(run('one', '<w:b/>')) + para('') + p(run('two', '<w:b/>'), sym) + p(run('plain'))))
   // (the whole of the first three, up to the start of the fourth)
   expect(select(['0', 0], ['3', 0])).toMatchObject({ b: true })

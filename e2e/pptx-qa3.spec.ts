@@ -107,7 +107,8 @@ const looks = (v: Viewer) =>
       const bullet = p.querySelector('.de-bul')
       const text = [...p.children].filter((c) => c !== bullet)
       return {
-        bullet: bullet?.textContent ?? '',
+        // (a box being edited says its mark on the paragraph, see `EditPara`)
+        bullet: bullet?.textContent ?? p.getAttribute('data-bul') ?? '',
         text: text.map((c) => c.textContent).join(''),
         size: text[0] ? getComputedStyle(text[0]).fontSize : '',
         x: text[0] ? Math.round(text[0].getBoundingClientRect().left - left) : 0,
@@ -118,7 +119,7 @@ const waitLooks = (v: Viewer, want: string[]) =>
   v.page.waitForFunction(
     (want) => {
       const ps = [...document.querySelectorAll('.de-slide-frame [data-top="900"] .de-txt-edit > div')]
-      return JSON.stringify(ps.map((p) => [p.querySelector('.de-bul')?.textContent ?? '', getComputedStyle(p.querySelector('[data-o]')!).fontSize].join(' '))) === want
+      return JSON.stringify(ps.map((p) => [p.getAttribute('data-bul') ?? '', getComputedStyle(p.querySelector('[data-o]')!).fontSize].join(' '))) === want
     },
     JSON.stringify(want),
     { timeout: 10_000 },
@@ -227,8 +228,10 @@ describe('text being typed on a slide looks as the slide shows it', () => {
 
   test('two runs that look alike at one level stay two, each with its own size', async () => {
     const v = await levels('<a:buChar char="–"/>', [run('Note: ', ' sz="1800"') + run('details')], 'details')
+    await v.page.keyboard.press(process.platform === 'darwin' ? 'Meta+ArrowLeft' : 'Home')
     await v.page.keyboard.press('Tab')
     await written(v, 'details', '24px', true)
+    await v.page.keyboard.press(process.platform === 'darwin' ? 'Meta+ArrowRight' : 'End')
     await v.page.keyboard.type('.')
     await written(v, 'details.', '24px', true)
     await v.page.keyboard.press('Shift+Tab')
@@ -239,6 +242,7 @@ describe('text being typed on a slide looks as the slide shows it', () => {
 
   test('at a level with no bullet, Shift+Tab goes back and Tab types no tab', async () => {
     const v = await levels('<a:buNone/>', [run('one'), run('two')], 'two')
+    await v.page.keyboard.press(process.platform === 'darwin' ? 'Meta+ArrowLeft' : 'Home')
     await v.page.keyboard.press('Tab')
     await written(v, 'two', '24px', false)
     await v.page.keyboard.press('Shift+Tab')
@@ -255,6 +259,7 @@ describe('text being typed on a slide looks as the slide shows it', () => {
     const v = await levels('<a:buChar char="–"/>', [run('one')], 'one')
     const box = (size: string) => v.page.waitForFunction((s) => document.querySelector<HTMLInputElement>('.de-ebar .de-size-input')?.value === s, size)
     await box('32')
+    await v.page.keyboard.press(process.platform === 'darwin' ? 'Meta+ArrowLeft' : 'Home')
     await v.page.keyboard.press('Tab')
     await box('18')
     await v.page.keyboard.press('Shift+Tab')

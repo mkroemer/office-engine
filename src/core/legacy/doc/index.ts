@@ -5,6 +5,9 @@
 import { escAttr } from '../../raw'
 import { OoxmlPack, Part, WML_CT as WML, wmlDocumentXml, wmlNotesXml, XML_HEAD } from '../../ooxml'
 import type { Cfb } from '../cfb'
+import { addDocProps, oleProps } from '../props'
+import { COMMENTS_EX_REL, commentsXml, noteProps, settingsXml, withBackground, type NoteProps } from '../word'
+import { dttm } from './fields'
 import { imageBytes } from './art'
 import { DocModel } from './model'
 import { applyChp, DEFAULT_PAP, type Chp } from './props'
@@ -80,7 +83,8 @@ class Packager {
     })
 
     const body = w.story(0, m.fib.ccpText, 'main', sectPrs)
-    const documentXml = wmlDocumentXml(body, finalSect, NS)
+    const xml = wmlDocumentXml(body, finalSect, NS)
+    const documentXml = m.background ? withBackground(xml, m.background) : xml
 
     // notes and comments
     for (const [kind, notes] of [['footnote', m.footnotes], ['endnote', m.endnotes]] as const) {
@@ -96,13 +100,20 @@ class Packager {
     }
     if (m.comments.length) {
       const part = new Part('word/comments.xml')
-      let xml = ''
-      m.comments.forEach((c, k) => {
-        const story = this.inPart(part, () => w.story(c.cp0, c.cp1, 'atn'))
-        xml += `<w:comment w:id="${k}" w:author="${escAttr(c.author || 'Unknown')}"${c.initials ? ` w:initials="${escAttr(c.initials)}"` : ''}>${endPara(story)}</w:comment>`
-      })
-      this.add('word/comments.xml', `${XML_HEAD}<w:comments ${NS}>${xml}</w:comments>`, `${WML}.comments+xml`, part)
+      const list = m.comments.map((c) => ({
+        author: c.author,
+        initials: c.initials,
+        date: dttm(c.date),
+        parent: c.parent,
+        blocks: endPara(this.inPart(part, () => w.story(c.cp0, c.cp1, 'atn'))),
+      }))
+      const { comments, extended } = commentsXml(NS, list)
+      this.add('word/comments.xml', comments, `${WML}.comments+xml`, part)
       this.doc.rel('comments', 'comments.xml')
+      if (extended) {
+        this.add('word/commentsExtended.xml', extended, `${WML}.commentsExtended+xml`)
+        this.doc.rel(COMMENTS_EX_REL, 'commentsExtended.xml')
+      }
     }
 
     this.add('word/styles.xml', this.stylesXml(), `${WML}.styles+xml`)
@@ -118,9 +129,11 @@ class Packager {
     this.doc.rel('fontTable', 'fontTable.xml')
 
     // media
+    for (const f of w.embeddings.files) this.out.addMedia(f.path, f.bytes, f.contentType)
     for (const f of w.pics.media) this.out.addMedia('word/media/' + f.name, await imageBytes(f.blip))
 
     this.out.addMain(this.doc, documentXml)
+    addDocProps(this.out, oleProps(this.m.cfb))
     return this.out.pack()
   }
 
@@ -208,15 +221,23 @@ class Packager {
 
   private settingsXml(): string {
     const { m } = this
-    let x = ''
-    if (m.mirrorMargins) x += '<w:mirrorMargins/>'
-    x += `<w:defaultTabStop w:val="${m.defaultTab}"/>`
-    if (m.facingPages) x += '<w:evenAndOddHeaders/>'
-    x += '<w:characterSpacingControl w:val="doNotCompress"/>'
-    if (m.footnotes.length) x += '<w:footnotePr><w:footnote w:id="-1"/><w:footnote w:id="0"/></w:footnotePr>'
-    if (m.endnotes.length) x += '<w:endnotePr><w:endnote w:id="-1"/><w:endnote w:id="0"/></w:endnotePr>'
-    x += '<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>'
-    return `${XML_HEAD}<w:settings ${NS}>${x}</w:settings>`
+    // (of all sections' notes the document says what the last one has, as Word does)
+    const sep = m.sections[m.sections.length - 1].sep
+    const going = (p: NoteProps) => (p.restart && p.restart !== 'continuous' ? { ...p, start: undefined } : p)
+    const refs = (tag: string) => `<w:${tag} w:id="-1"/><w:${tag} w:id="0"/>`
+    return settingsXml(NS, {
+      background: !!m.background,
+      mirrorMargins: m.mirrorMargins,
+      trackRevisions: m.trackRevisions,
+      protection: m.protection && { edit: m.protection, enforced: true },
+      autoHyphenation: m.autoHyphenation,
+      defaultTab: m.defaultTab,
+      evenAndOddHeaders: m.facingPages,
+      addSpace: m.addSpace,
+      notePr:
+        noteProps('footnotePr', going(sep.ftn), 'decimal', m.footnotes.length ? refs('footnote') : '') +
+        noteProps('endnotePr', going(sep.aftn), 'lowerRoman', m.endnotes.length ? refs('endnote') : ''),
+    })
   }
 
   private fontsXml(): string {

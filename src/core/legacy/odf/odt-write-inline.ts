@@ -4,6 +4,7 @@
  * opened again around it as the source has them, and what the text looks like beyond them goes into automatic text
  * styles. Objects, fields, notes, bookmarks and comments are written as the source has them.
  */
+import { TARGET_BOOKMARK } from './odt-record'
 import { escAttr, escText, getAttr, isNode, kidOf, kidsOf, local, parseRaw, rootEl, serialize, setAttr, type RNode } from '../../raw'
 import { decodeEntities } from '../../xml'
 import { children, type ONode } from './common'
@@ -121,6 +122,12 @@ export function atomsOf(p: RNode): Atom[] {
           else walk(c, link)
           break
         }
+        case 'oMath':
+        case 'oMathPara':
+          // an equation that stands for a formula object of the file: the frame stays as it is
+          if (!id) throw new CannotSave(`The document has content that cannot be written to an OpenDocument file (${local(c.q)})`)
+          out.push({ t: 'point', id, link })
+          break
         case 'permStart':
         case 'permEnd':
           out.push({ t: 'point', id, link })
@@ -412,7 +419,7 @@ export function writeInline(host: InlineHost, atoms: Atom[], ctx: ParaCtx): Piec
         const n = a.id ? rec.nodes[a.id] : undefined
         if ((n?.name === 'text:bookmark' && a.end) || host.written.has(a.id)) break
         if (n) raw(host.widowed(a.id) ? collapsed(n) : element(a.id), false)
-        else if (a.name && !a.end) raw(`<text:bookmark text:name="${escAttr(a.name)}"/>`, false)
+        else if (a.name && !a.end && !a.name.startsWith(TARGET_BOOKMARK)) raw(`<text:bookmark text:name="${escAttr(a.name)}"/>`, false)
         break
       }
       case 'comment':

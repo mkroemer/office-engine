@@ -99,4 +99,79 @@ describe('collab pptx', () => {
       }
     }, 30_000)
   }
+
+  test('undo in a table cell reverts that cell after someone else wrote in another cell (#1178)', async () => {
+    const { readFileSync } = await import('node:fs')
+    const { strFromU8, strToU8, unzipSync, zipSync } = await import('fflate')
+    const z = { ...unzipSync(new Uint8Array(readFileSync(S('sample.pptx')))) }
+    const tc = (t: string) => `<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"/><a:t>${t}</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc>`
+    const tbl = `<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="901" name="T"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="0" y="0"/><a:ext cx="6000000" cy="1500000"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblPr/><a:tblGrid><a:gridCol w="3000000"/><a:gridCol w="3000000"/></a:tblGrid><a:tr h="750000">${tc('first')}${tc('second')}</a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>`
+    z['ppt/slides/slide1.xml'] = strToU8(strFromU8(z['ppt/slides/slide1.xml']).replace('</p:spTree>', tbl + '</p:spTree>'))
+    const src = new Blob([zipSync(z) as BlobPart])
+
+    const hub = new CollabHub()
+    const join = async (name: string) => {
+      const client = await DocumentClient.open(src, { worker: false })
+      const collab = startCollab(client, { transport: new MemoryTransport(hub, () => 0), room: 'tbl', user: { name } })
+      return { client, collab }
+    }
+    const cells = async (client: DocumentClient) => {
+      const m = (await client.call('pptx.slide', 0)) as SlideModel
+      const el = m.els.find((e) => e.t === 'table' && e.sid === 901)
+      if (el?.t !== 'table') throw new Error('table missing')
+      return el.rows[0].cells.map((c) => c.text?.paras.map((p) => p.runs.map((r) => r.text ?? '').join('')).join('\n') ?? '')
+    }
+    const a = await join('Ann')
+    const b = await join('Bob')
+    try {
+      await settle([a.collab, b.collab])
+      expect(await cells(a.client)).toEqual(['first', 'second'])
+
+      // Ann writes in cell (0,0), Bob writes in cell (0,1)
+      const stamp = (await a.client.call('pptx.stamp')) as number
+      await a.client.call('pptx.setText', 0, 901, [{ k: 0, runs: [{ text: 'Ann' }] }], [0, 0], true)
+      await settle([a.collab, b.collab])
+      await b.client.call('pptx.setText', 0, 901, [{ k: 0, runs: [{ text: 'Bob' }] }], [0, 1], true)
+      await settle([a.collab, b.collab])
+      expect(await cells(a.client)).toEqual(['Ann', 'Bob'])
+      expect(await cells(b.client)).toEqual(['Ann', 'Bob'])
+
+      // Bob writing in cell (0,1) should not make Ann think her cell (0,0) was overwritten
+      await a.client.call('pptx.setText', 0, 901, [{ k: 0, runs: [{ text: 'Ann2' }] }], [0, 0], true)
+      await settle([a.collab, b.collab])
+      expect((await a.client.call('pptx.entered', stamp)) as number).toBeGreaterThan(0)
+
+      // Ann undoes twice -> cell (0,0) returns to 'Ann', then 'first'; Bob's cell (0,1) stays 'Bob'
+      await a.client.call('pptx.undo', false)
+      await settle([a.collab, b.collab])
+      expect(await cells(a.client)).toEqual(['Ann', 'Bob'])
+      expect(await cells(b.client)).toEqual(['Ann', 'Bob'])
+
+      await a.client.call('pptx.undo', false)
+      await settle([a.collab, b.collab])
+      expect(await cells(a.client)).toEqual(['first', 'Bob'])
+      expect(await cells(b.client)).toEqual(['first', 'Bob'])
+      expect(await dump(a.client)).toEqual(await dump(b.client))
+
+      // Ann redoes -> cell (0,0) returns to 'Ann'; Bob's cell (0,1) stays 'Bob'
+      await a.client.call('pptx.undo', true)
+      await settle([a.collab, b.collab])
+      expect(await cells(a.client)).toEqual(['Ann', 'Bob'])
+      expect(await cells(b.client)).toEqual(['Ann', 'Bob'])
+
+      // Same-cell overwrite by Bob is not clobbered by Ann's undo
+      await b.client.call('pptx.setText', 0, 901, [{ k: 0, runs: [{ text: 'BobOver' }] }], [0, 0], true)
+      await settle([a.collab, b.collab])
+      await a.client.call('pptx.undo', false)
+      await settle([a.collab, b.collab])
+      expect(await cells(a.client)).toEqual(['BobOver', 'Bob'])
+      expect(await cells(b.client)).toEqual(['BobOver', 'Bob'])
+    } finally {
+      a.collab.close()
+      b.collab.close()
+      a.client.destroy()
+      b.client.destroy()
+    }
+  })
 })
+

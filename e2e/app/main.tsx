@@ -3,7 +3,9 @@
  *   ?src=samples/sample.docx&editable=1&allowSave=0&onSave=1&items=1&close=1&collab=ws://…&room=r
  *   comments: &me=Ann&meId=u1 (author), &people=1 (mentions: Ann, Bob Stone, Cid), &comments=0 (hidden), &cmOpen=1
  *   &icons=1: every icon from a host resolver, as `<svg data-host-icon={name}>`
+ *   &autoFormat=links,typography: what a document changes as it is typed (none of them: nothing)
  *   &locale=de-DE: the tag numbers typed are read in
+ *   &newFile={…}: the DocViewer prop, as JSON
  *   &fonts=[{"family":"Carlito","src":"/fonts/carlito.ttf"}]: the host's fonts (JSON)
  *   &texts=de: the optional German table; &fileLabel=… overrides the File label
  *   &components=1: the host's own Button, Separator, Dialog and Toast (`data-host-*` markers)
@@ -35,6 +37,7 @@ declare global {
 }
 window.__events = []
 window.__ctl = createViewerController()
+window.__german = de
 // a host reading the state, as the tests do through snapshot(): views read slide titles only for one
 window.__ctl.subscribe(() => {})
 const log = (e: Ev) => window.__events.push(e)
@@ -119,12 +122,15 @@ const initial: DocViewerProps = {
   allowDownload: flag('allowDownload'),
   fileMenu: flag('fileMenu'),
   allowOpen: flag('allowOpen'),
+  about: flag('about'),
   nativeOdf: flag('nativeOdf'),
+  autoFormat: q.has('autoFormat') ? { links: q.get('autoFormat')!.includes('links'), typography: q.get('autoFormat')!.includes('typography') } : undefined,
   thumbnails: flag('thumbnails'),
   captureSelectAll: flag('captureSelectAll'),
   theme: (q.get('theme') as DocViewerProps['theme']) ?? undefined,
   injectStyles: flag('injectStyles'),
   locale: q.get('locale') ?? undefined,
+  newFile: q.get('newFile') ? JSON.parse(q.get('newFile')!) : undefined,
   strings: q.has('fileLabel') ? { ...texts, file: { ...(texts?.file ?? {}), menu: q.get('fileLabel')! } } : texts,
   headless: flag('headless'),
   controller: flag('controller') ? window.__ctl : undefined,

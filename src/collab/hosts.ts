@@ -49,6 +49,8 @@ interface Channel {
   peers: PeerView[]
   peerFns: Set<() => void>
   localFns: Set<(data: unknown) => void>
+  /** what was published last: a session that starts later is told */
+  local?: unknown
 }
 
 const channels = new WeakMap<object, Channel>()
@@ -81,12 +83,16 @@ export function subscribePeers(client: object, fn: () => void): () => void {
 
 /** views → session: the local user's position (selection, active slide…) */
 export function publishLocal(client: object, data: unknown) {
-  for (const fn of channels.get(client)?.localFns ?? []) fn(data)
+  const c = channel(client)
+  c.local = data
+  for (const fn of c.localFns) fn(data)
 }
 
 export function onLocal(client: object, fn: (data: unknown) => void): () => void {
   const c = channel(client)
   c.localFns.add(fn)
+  // (after the caller is done with setting itself up)
+  if (c.local !== undefined) queueMicrotask(() => c.localFns.has(fn) && fn(c.local))
   return () => c.localFns.delete(fn)
 }
 

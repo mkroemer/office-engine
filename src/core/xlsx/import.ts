@@ -8,17 +8,27 @@
  * counting rows, and a page is read again when its rows are shown, edited, searched or saved, the least recently
  * used pages making room (`RowPages`). A sheet under the budget is not affected: all its rows are in memory.
  */
-import { detectSeparator, fieldValue } from '../convert'
+import { FIELD_FORMATS, SIGNS_SAMPLE, detectSeparator, fieldForm, fieldSigns, separatorBefore107, sepDirective, type FieldSigns } from '../convert'
 import { composes, isMostlyUtf8, isWindows1258, knownEncoding, UTF8_REPLACEMENT_WARNING, utf8Stats } from '../encoding'
+import { fileBase } from '../names'
 import type { ByteSource } from '../source'
-import type { ColInfo } from './types'
-import { joinCols } from './layout'
-import { MAX_COL, T_BOOL, T_NUM, T_STR, type SheetData } from './workbook'
+import type { CellInput, ColInfo } from './types'
+import { joinCols, saysNothing } from './layout'
+import { DEFAULT_COL_W, MAX_CELL_TEXT } from './limits'
+import type { CellXtra } from './cellxtra'
+import { FormReader } from './dialect'
+import { followColumns, colName, MAX_COL, MAX_ROWS, SheetData, T_BOOL, T_NUM, T_STR } from './workbook'
 
 export interface DelimitedImport {
+  /** the workbook's style of each of `FIELD_FORMATS`; left out in a workbook made for the file, which has them in that order */
+  styles?: number[]
+  /** makes the style of one of `FIELD_FORMATS` not in `styles` yet, as the first cell takes it */
+  styleOf?: (format: number) => number
+  /** only to tell which of `FIELD_FORMATS` (from 1) the file's cells take, in the order they first do: no rows are kept */
+  formats?: Set<number>
   /** the text's bytes (a File, a buffer, a URL) */
   source: ByteSource
-  /** field separator: a tab, a semicolon or a comma; detected from the first line when missing */
+  /** field separator; told from the start of the file when missing (`detectSeparator`) */
   sep?: string
   /** cells kept in memory at a time (RESIDENT_CELLS); past it the rows are read from the file as they are needed */
   budget?: number
@@ -46,8 +56,14 @@ export type SheetLoader = (d: SheetData, report: LoadReport) => Promise<void>
 export const RESIDENT_CELLS = 12_000_000
 /** rows per page read from the file */
 export const PAGE_ROWS = 1024
+/** pages that can always be read, whatever the pages with edits hold: what a view, a save or an export take at a time */
+const FREE_PAGES = 4
+/** how many times the cells it may hold a sheet read by pages takes when an operation of a room needs all of it (`RowPages.all`) */
+const WHOLE_TIMES = 4
 /** rows read before the header (column widths) is reported, when the file has that many */
 const HEADER_ROWS = 5000
+/** the widest a column is made for its text, in characters */
+const MAX_WIDTH_CHARS = 60
 /** texts this short are shared between the cells holding the same one */
 const INTERN_MAX = 40
 const POOL_MAX = 100_000
@@ -96,20 +112,58 @@ function encodingOf(head: Uint8Array, type?: string, explicit?: string): Encodin
   return { label: 'utf-8', skip: 0, strict: true, unit: 1, le: true }
 }
 
+/** the rows of a page as the file has them, and what their cells hold besides (by cell key in the page) */
+interface PageRows {
+  rows: (unknown[] | undefined)[]
+  xtra: Map<number, CellXtra>
+}
+
 /** where parsed rows go: the sheet, or a page of it */
 export interface RowSink {
   rows: (unknown[] | undefined)[]
   maxRow: number
   maxCol: number
+  /** how the fields are read; `styles`: the workbook's style of each of `FIELD_FORMATS` (left out: its place + 1); `used`: told which of them cells take */
+  read?: FieldSigns & { styles?: number[]; styleOf?: (format: number) => number; used?: Set<number> }
+}
+
+/** the separator of a file whose start reads `sample`, and the characters of its `sep=` line that are no row */
+function separatorOf(imp: DelimitedImport, sample: string, cut: boolean): { sep: string; skipped: number; eol?: string } {
+  const directive = sepDirective(sample)
+  const sep = imp.sep ?? directive?.sep ?? detectSeparator(sample, cut)
+  return directive && sep === directive.sep ? { sep, skipped: directive.next, eol: directive.eol } : { sep, skipped: 0 }
+}
+
+/**
+ * Whether the file opens as another table than before revision 107: with another separator, or without its `sep=` line.
+ * The history of a room made on the table of before does not fit it (see `CSV_REV`). From the start of the file alone,
+ * before its rows are read.
+ */
+export async function readAnew(imp: DelimitedImport): Promise<boolean> {
+  const src = imp.source
+  const enc = encodingOf(src.size ? await src.read(0, Math.min(src.size, 3)) : new Uint8Array(0), src.type, imp.encoding)
+  const total = await textEnd(src, enc)
+  const bytes = await src.read(enc.skip, Math.min(total - enc.skip, SIGNS_SAMPLE))
+  let sample: string
+  try {
+    // (`stream`: the sample may end in the middle of a letter)
+    sample = new TextDecoder(enc.label, { fatal: enc.strict }).decode(bytes, { stream: true })
+  } catch {
+    sample = new TextDecoder('windows-1252').decode(bytes)
+  }
+  const { sep, skipped } = separatorOf(imp, sample, total - enc.skip > SIGNS_SAMPLE)
+  return skipped > 0 || sep !== (imp.sep ?? separatorBefore107(sample))
 }
 
 /** Streams a delimited text file into `d`; the rows are reported as they come. */
 export async function loadDelimited(d: SheetData, imp: DelimitedImport, report: LoadReport): Promise<void> {
   const src = imp.source
+  d.fromText = true
   let enc = encodingOf(src.size ? await src.read(0, Math.min(src.size, 3)) : new Uint8Array(0), src.type, imp.encoding)
+  const notes: string[] = []
   for (;;) {
     try {
-      await parseStream(d, imp, enc, report)
+      await parseStream(d, imp, enc, report, notes)
       return
     } catch (e) {
       if (!(e instanceof BadEncoding)) throw e
@@ -119,6 +173,8 @@ export async function loadDelimited(d: SheetData, imp: DelimitedImport, report: 
       d.maxCol = -1
       d.colInfo = []
       d.pages = undefined
+      d.read = undefined
+      d.xtra.clear()
       report.reset()
       const size = Math.min(src.size, 1 << 22)
       let sample = await src.read(0, size)
@@ -130,6 +186,7 @@ export async function loadDelimited(d: SheetData, imp: DelimitedImport, report: 
         }
       }
       if (isMostlyUtf8(sample)) {
+        notes.push(UTF8_REPLACEMENT_WARNING)
         imp.onWarning?.(UTF8_REPLACEMENT_WARNING)
         enc = { label: 'utf-8', skip: 0, strict: false, unit: 1, le: true }
       } else {
@@ -140,79 +197,166 @@ export async function loadDelimited(d: SheetData, imp: DelimitedImport, report: 
   }
 }
 
-async function parseStream(d: SheetData, imp: DelimitedImport, enc: Encoding, report: LoadReport): Promise<void> {
+/** what a cell holds of a longer text (never half a character) */
+const cellText = (v: string) => v.slice(0, /[\ud800-\udbff]/.test(v[MAX_CELL_TEXT - 1]) ? MAX_CELL_TEXT - 1 : MAX_CELL_TEXT)
+
+/** where the text ends: the Ctrl+Z an old DOS program ends a file with, or fills up its last block with, is no row */
+async function textEnd(src: ByteSource, enc: Encoding): Promise<number> {
+  let end = src.size
+  while (enc.unit === 1 && end > enc.skip) {
+    const from = Math.max(enc.skip, end - 4096)
+    const tail = await src.read(from, end - from)
+    let n = tail.length
+    while (n && tail[n - 1] === 0x1a) n--
+    end = from + n
+    if (n) break
+  }
+  return end
+}
+
+/** the name of the sheet a file is imported in: the one given, as it is, else the file's without its extension */
+export const importName = (source: ByteSource, name?: string): string => (name ?? fileBase(source.name)).trim()
+
+/** what a delimited text file puts in a sheet, as a shared session sends it (see `readFields`) */
+export interface FileFields {
+  /** the sheet's name */
+  name: string
+  /** the cells that hold something, each with what it is (`CellInput.read`), in parts that fit a message */
+  parts: CellInput[][]
+  cols: ColInfo[]
+}
+
+/** what the cells of a part take up in a message, at most about (a hub refuses messages past 16 MiB, or less) */
+const PART_BYTES = 4 << 20
+
+/**
+ * The cells `loadDelimited` makes of a file, for a shared session: the others have no file to stream, they are sent
+ * what this copy read in it. A file that fits no sheet is refused.
+ */
+export async function readFields(imp: DelimitedImport, name?: string): Promise<FileFields> {
+  const d = new SheetData()
+  // (all of them at once: there is no sheet to read the rest for later)
+  await loadDelimited(d, { ...imp, budget: Infinity }, { chunk: async () => {}, reset: () => {} })
+  if (d.maxRow >= MAX_ROWS) throw new Error(`The file has ${(d.maxRow + 1).toLocaleString('en-US')} rows: a sheet holds at most ${MAX_ROWS.toLocaleString('en-US')}, so it cannot be imported in a shared document. Nothing was added.`)
+  const parts: CellInput[][] = []
+  let size = Infinity
+  for (let r = 0; r <= d.maxRow; r++) {
+    const row = d.rows[r]
+    if (!row) continue
+    for (let k = 0; k < row.length; k += 4) {
+      const [c, t, v, st] = [row[k] as number, row[k + 1], row[k + 2], row[k + 3] as number]
+      // (-0 is 0 to everybody, as it is once sent)
+      const cell: CellInput =
+        // (read into a sheet of its own here, a cell's style is the place of its format in `FIELD_FORMATS`)
+        t === T_NUM ? { r, c, input: String(v), read: ['n', (v as number) + 0, st ? FIELD_FORMATS[st - 1] : ''] } : t === T_BOOL ? { r, c, input: v ? 'TRUE' : 'FALSE', read: ['b', !!v] } : { r, c, input: v as string, read: ['s'] }
+      // (its keys and numbers, and three bytes for a letter)
+      const bytes = 64 + cell.input.length * 3
+      if (size + bytes > PART_BYTES) {
+        parts.push([])
+        size = 0
+      }
+      parts[parts.length - 1].push(cell)
+      size += bytes
+    }
+  }
+  // (the widths are sent as set ones: what is there for a view to measure only is none, and nothing of it goes along)
+  return { name: importName(imp.source, name), parts, cols: d.colInfo.filter((c) => !saysNothing(c)).map(({ fit: _, ...c }) => c) }
+}
+
+async function parseStream(d: SheetData, imp: DelimitedImport, enc: Encoding, report: LoadReport, notes: string[]): Promise<void> {
   const src = imp.source
-  const total = src.size
-  const budget = imp.budget ?? RESIDENT_CELLS
+  const total = await textEnd(src, enc)
+  // (the start of the file says which decimal mark a `;` file has: read ahead, the same for every page of it)
+  const sample = new TextDecoder(enc.label).decode(await src.read(enc.skip, Math.min(total - enc.skip, SIGNS_SAMPLE)))
+  const budget = imp.formats ? Infinity : (imp.budget ?? RESIDENT_CELLS)
   const page = imp.pageRows ?? PAGE_ROWS
   const decoder = new TextDecoder(enc.label, { fatal: enc.strict })
   const decode = (b: Uint8Array, offset: number): string => {
     try {
       const t = decoder.decode(b)
+      // (in UTF-8 any other letter takes more bytes than it has characters)
+      if (t.length !== b.length) form.ascii = false
       return enc.compose ? t.normalize('NFC') : t
     } catch {
       throw new BadEncoding(offset)
     }
   }
-  const reader = src.stream(enc.skip, total - enc.skip).getReader()
+  /** a guessed encoding is checked against every byte, also those of the rows that stay in the file */
+  const check = (b: Uint8Array, offset: number, more = true): void => {
+    // (whether it holds more than ASCII is not looked for in the rows that stay in the file)
+    if (!enc.strict) {
+      form.ascii = false
+      return
+    }
+    try {
+      if (decoder.decode(b, { stream: more }).length !== b.length) form.ascii = false
+    } catch {
+      throw new BadEncoding(offset)
+    }
+  }
   const pool = new Map<string, string>()
+  /** said once, whenever the row is read: the rows that stay in the file are cut as they are read */
+  let toldCut = false
+  const noteCut = (cut: Parser['cut'], first = 0): boolean => {
+    if (!cut || toldCut) return false
+    toldCut = true
+    notes.push(cutWarning(colName(cut.c) + (first + cut.r + 1), cut.length))
+    return true
+  }
+  /** everything said of the file so far, in one message: a view shows the last one it was given */
+  const tell = () => imp.onWarning?.(notes.join(' '))
+  const { sep, skipped, eol } = separatorOf(imp, sample, total - enc.skip > SIGNS_SAMPLE)
+  const start = enc.skip + skipped * enc.unit
+  d.read = { ...fieldSigns(sep, sample, total - enc.skip > SIGNS_SAMPLE), styles: imp.styles, styleOf: imp.styleOf, used: imp.formats }
+  const form = (d.form = new FormReader(sep, new TextDecoder(enc.label).encoding, enc.skip > 0, d.xtra, d.read.pointGroups ? ',' : '.', !!skipped))
   /** bytes scanned but not yet parsed (parsing stops at row ends, and at the first page that stays in the file) */
-  const queue = new ByteQueue(enc.skip)
-  let scanner: RowScanner | null = null
-  let parser: Parser | null = null
-  let sep = ','
-  let loaded = enc.skip
+  const queue = new ByteQueue(start)
+  const scanner = new RowScanner(sep.charCodeAt(0), enc.unit, enc.le, page, start)
+  const parser = new Parser(d, sep, pool, true, form)
+  const reader = src.stream(start, total - start).getReader()
+  let loaded = start
   let header = false
   /** the first page whose rows stay in the file (-1: every row so far is in memory) */
   let stop = -1
   /** rows of pages from `stop` on, read from the file when needed */
-  const readPage = async (p: number): Promise<(unknown[] | undefined)[]> => {
-    const a = scanner!.starts[p]
-    const b = scanner!.starts[p + 1]
-    const sink: RowSink = { rows: [], maxRow: -1, maxCol: -1 }
-    const ps = new Parser(sink, sep, pool, false)
+  const readPage = async (p: number): Promise<PageRows> => {
+    const a = scanner.starts[p]
+    const b = scanner.starts[p + 1]
+    const sink: RowSink = { rows: [], maxRow: -1, maxCol: -1, read: d.read }
+    const xtra = new Map<number, CellXtra>()
+    const ps = new Parser(sink, sep, pool, false, form.again(xtra))
     const t = new TextDecoder(enc.label).decode(await src.read(a, b - a))
     ps.push(enc.compose ? t.normalize('NFC') : t)
     ps.end()
-    return sink.rows
+    if (noteCut(ps.cut, p * page)) tell()
+    return { rows: sink.rows, xtra }
   }
-  let head: Uint8Array[] = []
-  let headLen = 0
   for (;;) {
     const { done, value } = await reader.read()
     if (value) {
       loaded += value.length
-      if (!scanner) {
-        // the separator comes from the first line
-        head.push(value)
-        headLen += value.length
-        if (!done && value.indexOf(10) < 0 && value.indexOf(13) < 0 && headLen < 1 << 16) continue
-      }
-    }
-    if (!scanner) {
-      const bytes = concat(head)
-      head = []
-      sep = imp.sep ?? detectSeparator(new TextDecoder(enc.label).decode(bytes))
-      scanner = new RowScanner(sep.charCodeAt(0), enc.unit, enc.le, page, enc.skip)
-      parser = new Parser(d, sep, pool, true)
-      scanner.scan(bytes, enc.skip)
-      queue.push(bytes)
-    } else if (value) {
       scanner.scan(value, loaded - value.length)
       if (!d.pages) queue.push(value)
+      else check(value, loaded - value.length)
     }
-    if (done) scanner.end(total)
+    if (done) {
+      scanner.end(total)
+      // The scanner starts after the directive, which may itself be the last line.
+      form.open = scanner.open || eol === ''
+    }
     if (!d.pages) {
       // the complete rows so far, up to the page that stays in the file (its start, once the scan reached it)
       const limit = stop >= 0 && scanner.starts.length > stop ? scanner.starts[stop] : Infinity
       const to = Math.min(scanner.cut, limit)
       if (to > queue.start) {
         const at = queue.start
-        parser!.push(decode(queue.take(to), at))
+        parser.push(decode(queue.take(to), at))
       }
-      if (stop < 0 && parser!.cells > budget) stop = Math.ceil(parser!.r / page)
+      if (stop < 0 && parser.cells > budget) stop = Math.ceil(parser.r / page)
       if (stop >= 0 && queue.start >= limit && !(done && scanner.starts.length <= stop + 1)) {
         // from here on the rows stay in the file: the pages read so far are the first ones in memory
+        const at = queue.start
+        check(queue.take(loaded), at)
         queue.clear()
         d.pages = new RowPages(d, page, budget, scanner.starts, readPage)
         d.pages.adopt(stop)
@@ -222,42 +366,47 @@ async function parseStream(d: SheetData, imp: DelimitedImport, enc: Encoding, re
       if (scanner.lastContent > d.maxRow) d.maxRow = scanner.lastContent
       if (Math.min(scanner.maxFields, MAX_COL) - 1 > d.maxCol) d.maxCol = Math.min(scanner.maxFields, MAX_COL) - 1
     }
+    if (imp.formats) d.rows = []
     if (done) break
     report.bytes?.(loaded, total)
-    if (header || parser!.r >= HEADER_ROWS) {
+    if (header || parser.r >= HEADER_ROWS) {
       if (!header) {
-        d.colInfo = joinCols(parser!.header())
+        d.colInfo = joinCols(parser.header())
         header = true
       }
       await report.chunk()
     }
   }
-  parser!.end()
-  if (parser!.widest) imp.onWarning?.(columnsWarning(parser!.widest))
-  else if (d.pages && scanner!.maxFields > MAX_COL) imp.onWarning?.(columnsWarning(scanner!.maxFields))
-  if (!header) d.colInfo = joinCols(parser!.header())
+  // (a character the file ends in the middle of)
+  if (d.pages) check(new Uint8Array(0), total, false)
+  parser.end()
+  // (of a file with no line break but that of its `sep=` line)
+  if (eol) form.eol ??= eol
+  const before = notes.length
+  if (scanner.unclosed) notes.push(quoteWarning(scanner.unclosed + (skipped ? 1 : 0)))
+  if (parser.widest) notes.push(columnsWarning(parser.widest))
+  else if (d.pages && scanner.maxFields > MAX_COL) notes.push(columnsWarning(scanner.maxFields))
+  noteCut(parser.cut)
+  if (notes.length > before) tell()
+  if (!header) d.colInfo = joinCols(parser.header())
   d.pages?.finish()
   // no XML to patch: saving writes every row (and the column widths) from the model
   d.structural = true
   d.dirtyCols = true
 }
 
+/** said when the text ends inside quotes: everything from the quote on is one field, and that row is the one to correct */
+const quoteWarning = (row: number) =>
+  `A quote in row ${row.toLocaleString('en-US')} of the file is never closed: everything after it is in one cell. Correct that row and open the file again.`
+
+/** said when a field holds more than a cell does */
+const cutWarning = (cell: string, length: number) =>
+  `Cell ${cell} of the file holds ${length.toLocaleString('en-US')} characters: a cell holds at most ${MAX_CELL_TEXT.toLocaleString('en-US')}, so it was cut, as is every longer one. What is saved from here holds the cut text; the file itself is unchanged.`
+
 /** said when a file has more columns than a sheet can hold: the rest are not in the document (and not in what is saved) */
 const columnsWarning = (n: number) =>
   `The file has ${n.toLocaleString('en-US')} columns: a sheet holds at most ${MAX_COL.toLocaleString('en-US')} (up to column XFD), so the columns after it were not loaded.`
 
-function concat(parts: Uint8Array[]): Uint8Array {
-  if (parts.length === 1) return parts[0]
-  let n = 0
-  for (const p of parts) n += p.length
-  const out = new Uint8Array(n)
-  let o = 0
-  for (const p of parts) {
-    out.set(p, o)
-    o += p.length
-  }
-  return out
-}
 
 /** bytes held from offset `start` on, handed out up to an offset */
 class ByteQueue {
@@ -306,6 +455,10 @@ class RowScanner {
   /** the last row with something in it */
   lastContent = -1
   maxFields = 0
+  /** the row (from 1) holding a quote the text ends inside of; 0: every quote is closed */
+  unclosed = 0
+  /** the last line has no line break */
+  open = false
   /** byte offset of each page's first row; one more, the end, once the scan is done */
   readonly starts: number[] = []
   /** the start of the row after the last complete one: parsing can go this far */
@@ -419,7 +572,11 @@ class RowScanner {
       this.pendingQuote = false
       this.quoted = false
     }
-    if (this.inRow && (this.fields > 1 || !this.fieldEmpty)) this.endRow(at)
+    if (this.quoted) this.unclosed = this.rows + 1
+    if (this.inRow && (this.fields > 1 || !this.fieldEmpty)) {
+      this.endRow(at)
+      this.open = true
+    }
     else if (this.startedPage) this.starts.pop()
     this.inRow = false
     this.cut = at
@@ -427,12 +584,17 @@ class RowScanner {
   }
 }
 
+/** the length of the longest line of a text (a loop: a field can have more lines than a call takes arguments) */
+export const longestLine = (text: string): number => text.split('\n').reduce((n, l) => Math.max(n, l.length), 0)
+
 /** RFC 4180 state machine fed the text in pieces (a quote or CR ending a piece waits for the next one) */
 class Parser {
   private readonly sepCode: number
   private readonly decimalComma: boolean
   private field = ''
   private quoted = false
+  /** the field was opened with a quote */
+  private wasQuoted = false
   /** a quote ended the piece: an escaped quote if the next piece starts with one, else the closing quote */
   private pendingQuote = false
   /** a CR ended the piece: a LF starting the next one belongs to it */
@@ -445,14 +607,19 @@ class Parser {
   cells = 0
   /** longest text per column, until the header is reported */
   private widths: number[] | null
+  /** the longest text of each column so far, for a view to measure (`ColInfo.fit`) */
+  private longest: string[] = []
   /** columns of the widest row that had text past the last column a sheet has (0: none did) */
   widest = 0
+  /** the first field that was cut to what a cell holds: where it is in the text parsed, and how long it was */
+  cut?: { r: number; c: number; length: number }
 
   constructor(
     private sink: RowSink,
     sep: string,
     private pool: Map<string, string>,
     widths: boolean,
+    private readonly form: FormReader,
   ) {
     this.sepCode = sep.charCodeAt(0)
     this.decimalComma = sep === ';'
@@ -466,6 +633,7 @@ class Parser {
     if (this.skipLF) {
       this.skipLF = false
       if (s.charCodeAt(0) === 10) i = 1
+      this.form.eol ??= i ? '\r\n' : '\r'
     }
     if (this.pendingQuote) {
       this.pendingQuote = false
@@ -499,7 +667,7 @@ class Parser {
       let ch = s.charCodeAt(i)
       // a quote opens a quoted field only at the field's start (parseCsv does the same)
       if (ch === 34 && this.field === '') {
-        this.quoted = true
+        this.quoted = this.wasQuoted = true
         i++
         continue
       }
@@ -512,45 +680,67 @@ class Parser {
       if (j > i) this.field += s.slice(i, j)
       if (j >= n) return
       i = j + 1
-      if (ch === sep) this.pushField()
+      if (ch === sep) this.pushField(true)
       else {
         this.endRow()
         if (ch === 13) {
           if (i < n) {
             if (s.charCodeAt(i) === 10) i++
+            this.form.eol ??= s.charCodeAt(i - 1) === 10 ? '\r\n' : '\r'
           } else this.skipLF = true
-        }
+        } else this.form.eol ??= '\n'
       }
     }
   }
 
-  private pushField(): void {
+  private pushField(sep = false): void {
     const v = this.field
     this.field = ''
+    const quoted = this.wasQuoted
+    this.wasQuoted = false
     const c = this.c++
-    if (v === '') return
+    if (v === '') {
+      // (an empty line has no field)
+      if (c || quoted || sep) this.form.field('blanks', quoted, v)
+      return
+    }
     if (c >= MAX_COL) {
       if (c + 1 > this.widest) this.widest = c + 1
       return
     }
-    const k = fieldValue(v, this.decimalComma)
+    const { k, fmt } = fieldForm(v, this.sink.read ?? { decimalComma: this.decimalComma, pointGroups: this.decimalComma })
     if (k === null) {
       let text = v
+      if (v.length > MAX_CELL_TEXT) {
+        this.cut ??= { r: this.r, c, length: v.length }
+        text = cellText(v)
+      }
       if (v.length <= INTERN_MAX) {
         const shared = this.pool.get(v)
         if (shared !== undefined) text = shared
         else if (this.pool.size < POOL_MAX) this.pool.set(v, v)
       }
+      this.form.field('texts', quoted, v)
       this.row.push(c, T_STR, text, 0)
     } else if (typeof k === 'boolean') this.row.push(c, T_BOOL, k ? 1 : 0, 0)
-    else this.row.push(c, T_NUM, k, 0)
+    else {
+      const read = this.sink.read
+      if (fmt) read?.used?.add(fmt)
+      this.form.field('numbers', quoted, v)
+      if (this.decimalComma) this.form.number(this.r * MAX_COL + c, k, v, fmt ? FIELD_FORMATS[fmt - 1] : undefined)
+      this.row.push(c, T_NUM, k, fmt && (read?.styles ? (read.styles[fmt - 1] ??= read.styleOf?.(fmt) ?? 0) : fmt))
+    }
     this.cells++
     if (c > this.sink.maxCol) this.sink.maxCol = c
     const w = this.widths
     if (w && v.length > (w[c] ?? 0)) {
       // a multi-line text is as wide as its longest line
-      const len = v.includes('\n') ? Math.max(...v.split('\n').map((l) => l.length)) : v.length
-      if (len > (w[c] ?? 0)) w[c] = len
+      const len = v.includes('\n') ? longestLine(v) : v.length
+      if (len > (w[c] ?? 0)) {
+        w[c] = len
+        // (of a multi-line text, the longest line)
+        if (len <= MAX_WIDTH_CHARS - 2) this.longest[c] = v.length === len ? v : v.split('\n').find((l) => l.length >= len)!
+      }
     }
   }
 
@@ -580,16 +770,36 @@ class Parser {
     this.widths = null
     const info: ColInfo[] = []
     w?.forEach((len, c) => {
-      if (len > 9) info.push({ min: c, max: c, w: Math.round(Math.min(60, len + 2) * 7) })
+      // (the width is a guess from the digits of Calibri: the view measures the text in the font it draws with. A column
+      // of 8 or 9 characters keeps the default width here, and may want more there. One cut off at the cap stays.)
+      if (len > 7) info.push({ min: c, max: c, w: len > 9 ? Math.round(Math.min(MAX_WIDTH_CHARS, len + 2) * 7) : DEFAULT_COL_W, ...(len <= MAX_WIDTH_CHARS - 2 ? { fit: this.longest[c] } : {}) })
     })
+    this.longest = []
     return info
+  }
+}
+
+/**
+ * The pages that work under way has brought into memory: they stay there until it is done (`release`), whatever is
+ * read meanwhile. An edit makes several calls before it writes, and a view reads rows between any two of them.
+ */
+export class PageLease {
+  private kept: (() => void)[] = []
+
+  add(release: () => void): void {
+    this.kept.push(release)
+  }
+
+  release(): void {
+    for (const release of this.kept.splice(0)) release()
   }
 }
 
 /**
  * The rows of a sheet too large for memory, by pages: the pages in memory are in `d.rows` like any row, the others
  * are read from the file when `ensure`d, the least recently used ones leaving when the cells in memory pass the budget.
- * Pages with edits are pinned: they never leave (the file does not have their rows).
+ * Pages with edits are pinned: they never leave (the file does not have their rows). An edit that would pin so much
+ * that the rest could not be read is refused before it is made; `FREE_PAGES` pages can always be read besides.
  */
 export class RowPages {
   /** cells in memory, over the pages here */
@@ -599,9 +809,13 @@ export class RowPages {
   /** page → its cells, in order of use (the first is the least recently used) */
   private resident = new Map<number, number>()
   private pinned = new Set<number>()
+  /** pages wanted by work under way (page → by how many): they do not leave */
+  private held = new Map<number, number>()
   private loading = new Map<number, Promise<void>>()
   private readPages = 0
   private readCells = 0
+  /** the rows the file has something in: a page that starts past them holds edits only, and is in memory */
+  private fileRows = Infinity
 
   constructor(
     private d: SheetData,
@@ -611,7 +825,7 @@ export class RowPages {
     readonly budget: number,
     /** byte offset of each page's first row; one more, the end, once the file is scanned */
     readonly starts: number[],
-    private read: (p: number) => Promise<(unknown[] | undefined)[]>,
+    private read: (p: number) => Promise<PageRows>,
   ) {}
 
   pageOf(r: number): number {
@@ -630,16 +844,23 @@ export class RowPages {
 
   finish(): void {
     this.complete = true
+    this.fileRows = this.d.maxRow + 1
   }
 
-  /** row `r` is in memory (rows past the file's are: they are only ever edits) */
+  /** whether the file has rows of page `p`, to be read from it when the page is not in memory */
+  private inFile(p: number): boolean {
+    return p * this.size < (this.complete ? this.fileRows : this.d.maxRow + 1)
+  }
+
+  /** row `r` is in memory (rows of pages past the file's are: they are only ever edits) */
   has(r: number): boolean {
-    return r > this.d.maxRow || this.resident.has(this.pageOf(r))
+    const p = this.pageOf(r)
+    return this.resident.has(p) || !this.inFile(p)
   }
 
-  /** the row's page never leaves memory (an edit went in) */
+  /** the row's page never leaves memory (an edit went in, in a row of the file or one added past them) */
   pin(r: number): void {
-    if (r <= this.d.maxRow) this.pinned.add(this.pageOf(r))
+    this.pinned.add(this.pageOf(r))
   }
 
   /** the first `n` pages, read while the file streamed in, are in memory */
@@ -668,40 +889,119 @@ export class RowPages {
     return this.readPages ? Math.max(1, this.readCells / this.readPages) : (this.d.maxCol + 1) * this.size
   }
 
-  /**
-   * Rows [r0, r1] in memory (r1 clipped to what can be read), the least recently used other pages leaving once the
-   * cells pass the budget. Throws when the rows cannot all be held.
-   */
-  async ensure(r0: number, r1: number): Promise<void> {
-    const last = Math.min(r1, this.scanned - 1)
-    if (last < r0) return
-    const p0 = this.pageOf(Math.max(0, r0))
-    const p1 = this.pageOf(last)
-    const need: number[] = []
-    let keep = 0
-    for (let p = p0; p <= p1; p++) {
-      const c = this.resident.get(p)
-      if (c === undefined) need.push(p)
-      else keep += c
+  /** `ensureAll` of one run of rows */
+  ensure(r0: number, r1: number): Promise<void> {
+    return this.ensureAll([[r0, r1]])
+  }
+
+  private hold(pages: Set<number>, by: 1 | -1): void {
+    for (const p of pages) {
+      const n = (this.held.get(p) ?? 0) + by
+      if (n) this.held.set(p, n)
+      else this.held.delete(p)
     }
+  }
+
+  /**
+   * The rows of all the runs `spans` ([first, last]) in memory at once, the least recently used other pages leaving
+   * once the cells pass the budget. `edited`: the runs an edit is about to write, whose pages will be pinned. Throws,
+   * before anything is read, when the rows cannot all be held, or the edit would leave no room to read the rest.
+   * None of them leaves while the others are read, nor after that for as long as `lease` is held.
+   */
+  async ensureAll(spans: [number, number][], edited: [number, number][] = [], lease?: PageLease): Promise<void> {
+    const per = this.perPage()
+    const fit = (cells: number) => Math.max(this.size, Math.floor(Math.max(0, cells) / per) * this.size).toLocaleString()
+    const rows = () => (this.d.maxRow + 1).toLocaleString()
+    const cost = (p: number) => this.resident.get(p) ?? per
+    const fresh = new Set<number>()
+    for (const [r0, r1] of edited) for (let p = this.pageOf(Math.max(0, r0)); p <= this.pageOf(r1); p++) if (!this.pinned.has(p)) fresh.add(p)
+    if (fresh.size) {
+      let held = 0
+      for (const p of this.pinned) held += cost(p)
+      const room = this.budget - Math.min(FREE_PAGES * per, this.budget / 4)
+      let after = held
+      for (const p of fresh) after += cost(p)
+      if (after > room) throw new Error(`Edited rows stay in memory, and a sheet of ${rows()} rows has no room for this many more (about ${fit(room - held)} more rows)`)
+    }
+    const want = this.wanted([...spans, ...edited])
+    // (from here on, before anything is waited for: those in memory must not leave while the others are read)
+    this.hold(want, 1)
+    try {
+      await this.bring(want)
+    } catch (e) {
+      this.hold(want, -1)
+      throw e
+    }
+    if (lease) lease.add(() => this.hold(want, -1))
+    else this.hold(want, -1)
+  }
+
+  /** the pages of the rows `spans`: those the file has, of the rows that can be read now (those past them are in memory as they are) */
+  private wanted(spans: [number, number][]): Set<number> {
+    const end = this.complete ? Math.ceil(this.fileRows / this.size) : this.starts.length - 1
+    const want = new Set<number>()
+    for (const [r0, r1] of spans) for (let p = this.pageOf(Math.max(0, r0)); p < end && p <= this.pageOf(r1); p++) want.add(p)
+    return want
+  }
+
+  /** the cells the pages `want` would take, with the pinned ones beside them; `need`: those of them to be read */
+  private taking(want: Set<number>): { need: number[]; cells: number; pinned: number } {
+    const per = this.perPage()
+    const need = [...want].filter((p) => !this.resident.has(p))
+    let pinned = 0
+    for (const p of this.pinned) if (!want.has(p)) pinned += this.resident.get(p) ?? per
+    let cells = pinned + need.length * per
+    for (const p of want) cells += this.resident.get(p) ?? 0
+    return { need, cells, pinned }
+  }
+
+  /** whether the rows of all the runs `spans` can be in memory at once (what `ensureAll` refuses) */
+  fits(spans: [number, number][]): boolean {
+    const want = this.wanted(spans)
+    const { need, cells } = this.taking(want)
+    return !need.length || want.size <= FREE_PAGES || cells <= this.budget
+  }
+
+  /**
+   * Every row in memory, past what the pages may hold: they are not needed any more then, and whoever asks takes them
+   * off the sheet (none leaves before that). Refused for a sheet of many times that: it is somebody else's operation
+   * that asks for it, and a page that runs out of memory loses all.
+   */
+  async all(): Promise<void> {
+    const want = this.wanted([[0, this.d.maxRow]])
+    const { need, cells } = this.taking(want)
+    if (need.length && cells > WHOLE_TIMES * this.budget) throw new Error(`A sheet of ${(this.d.maxRow + 1).toLocaleString()} rows cannot be held in memory as a whole`)
+    this.hold(want, 1)
+    try {
+      await this.read4(need)
+    } catch (e) {
+      this.hold(want, -1)
+      throw e
+    }
+  }
+
+  private async read4(need: number[]): Promise<void> {
+    for (let i = 0; i < need.length; i += 4) await Promise.all(need.slice(i, i + 4).map((p) => this.load(p)))
+  }
+
+  /** the pages `want`, which are held, in memory */
+  private async bring(want: Set<number>): Promise<void> {
+    const { need, cells, pinned } = this.taking(want)
     if (need.length) {
-      let pinnedOutside = 0
-      for (const p of this.pinned) if (p < p0 || p > p1) pinnedOutside += this.resident.get(p) ?? 0
-      const per = this.perPage()
-      if (keep + pinnedOutside + need.length * per > this.budget) {
-        const fit = Math.max(this.size, Math.floor(((this.budget - pinnedOutside) / per) * this.size))
+      if (want.size > FREE_PAGES && cells > this.budget) {
+        const fit = Math.max(this.size, Math.floor(Math.max(0, this.budget - pinned) / this.perPage()) * this.size)
         throw new Error(`More rows at once than a sheet of ${(this.d.maxRow + 1).toLocaleString()} rows can hold in memory (about ${fit.toLocaleString()} rows)`)
       }
-      for (let i = 0; i < need.length; i += 4) await Promise.all(need.slice(i, i + 4).map((p) => this.load(p)))
+      await this.read4(need)
     }
-    for (let p = p0; p <= p1; p++) this.touch(p)
-    this.evict(p0, p1)
+    for (const p of want) this.touch(p)
+    this.evict(want)
   }
 
   private load(p: number): Promise<void> {
     let job = this.loading.get(p)
     if (!job) {
-      job = this.read(p)
+      job = this.fromFile(p)
         .then((rows) => this.install(p, rows))
         .finally(() => this.loading.delete(p))
       this.loading.set(p, job)
@@ -709,7 +1009,7 @@ export class RowPages {
     return job
   }
 
-  private install(p: number, rows: (unknown[] | undefined)[]): void {
+  private install(p: number, { rows, xtra }: PageRows): void {
     if (this.resident.has(p)) return
     let cells = 0
     const base = p * this.size
@@ -719,6 +1019,7 @@ export class RowPages {
       this.d.rows[base + k] = row
       cells += row.length >> 2
     }
+    for (const [key, x] of xtra) this.d.xtra.set(base * MAX_COL + key, x)
     this.resident.set(p, cells)
     this.cells += cells
     this.readPages++
@@ -732,13 +1033,19 @@ export class RowPages {
     this.resident.set(p, c)
   }
 
-  /** the least recently used pages outside [keep0, keep1] leave until the cells are within the budget */
-  private evict(keep0: number, keep1: number): void {
+  /** the least recently used pages not in `keep` leave until the cells are within the budget */
+  private evict(keep: Set<number>): void {
     if (this.cells <= this.budget) return
     for (const [p, c] of this.resident) {
-      if (this.pinned.has(p) || (p >= keep0 && p <= keep1)) continue
+      if (this.pinned.has(p) || keep.has(p) || this.held.has(p)) continue
       const end = (p + 1) * this.size
-      for (let r = p * this.size; r < end; r++) if (this.d.rows[r] !== undefined) delete this.d.rows[r]
+      const { rows, xtra } = this.d
+      for (let r = p * this.size; r < end; r++) {
+        const row = rows[r]
+        if (row === undefined) continue
+        if (xtra.size) for (let k = 0; k < row.length; k += 4) if (row[k + 1] === T_NUM) xtra.delete(r * MAX_COL + (row[k] as number))
+        delete rows[r]
+      }
       this.resident.delete(p)
       this.cells -= c
       if (this.cells <= this.budget) return
@@ -747,12 +1054,19 @@ export class RowPages {
 
   /** the rows of page `p` for a look (a search, the save) without keeping them: those in memory, else read */
   async peek(p: number): Promise<(unknown[] | undefined)[]> {
-    if (this.resident.has(p) || p * this.size > this.d.maxRow) {
+    if (this.resident.has(p) || !this.inFile(p)) {
       const base = p * this.size
       const out: (unknown[] | undefined)[] = []
       for (let k = 0; k < this.size; k++) out.push(this.d.rows[base + k])
       return out
     }
-    return this.read(p)
+    return (await this.fromFile(p)).rows
+  }
+
+  /** the rows of page `p` as the file has them, in their columns' formats */
+  private async fromFile(p: number): Promise<PageRows> {
+    const page = await this.read(p)
+    followColumns(page.rows, [], this.d.colInfo)
+    return page
   }
 }

@@ -3,6 +3,7 @@
  * replacement images of embedded objects), text frames (draw:text-box) and simple shapes with text, inline (anchored
  * as a character) or floating (anchored to a paragraph, character or the page).
  */
+import { svgBlipExt } from '../../ooxml'
 import { escAttr } from '../../raw'
 import type { Part } from '../../ooxml'
 import { child, children, isEl, type ONode, textContent, toHex, toPt } from './common'
@@ -83,6 +84,8 @@ export interface DrawHost {
   readonly columnWidth: number
   /** the target of a link (relationship id or bookmark) */
   link(href: string): { rid?: string; anchor?: string }
+  /** the equation a frame's formula object is (or its text); undefined for a frame that is no formula */
+  formula(frame: ONode, rPr: string): string | undefined
 }
 
 const SHAPES = new Set(['draw:custom-shape', 'draw:rect', 'draw:ellipse', 'draw:circle', 'draw:polygon', 'draw:regular-polygon'])
@@ -188,6 +191,8 @@ export class OdtDraw {
   private frame(fr: ONode, rPr: string, href?: string): string {
     const box = child(fr, 'draw:text-box')
     if (box) return this.textBox(fr, box, rPr)
+    const formula = this.host.formula(fr, rPr)
+    if (formula !== undefined) return formula
     // the picture: the frame's images (several: an SVG with a PNG fallback), else an object's replacement image
     const images = children(fr, 'draw:image')
     let pick: { bytes: Uint8Array; name: string; ext: string } | undefined
@@ -215,7 +220,7 @@ export class OdtDraw {
     const rid = part.rel('image', 'media/' + pick.name)
     const svgExt =
       svg && svg.name !== pick.name
-        ? `<a:extLst><a:ext uri="{96DAC541-7B7A-43D3-8B79-37D633B846F1}"><asvg:svgBlip xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main" r:embed="${part.rel('image', 'media/' + svg.name)}"/></a:ext></a:extLst>`
+        ? svgBlipExt(part.rel('image', 'media/' + svg.name))
         : ''
     const n = ++this.id
     const title = textContent(child(fr, 'svg:title') ?? '').trim()

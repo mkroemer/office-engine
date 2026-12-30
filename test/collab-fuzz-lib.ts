@@ -242,6 +242,9 @@ export interface GenState {
   /** a slide was deleted (it may have held a sentinel shape): the sentinels of shapes are not checkable */
   slideStructure: boolean
   seed: number
+  /** the file the run started from (`FuzzOptions.base`), and whether an action deleted text */
+  variant?: string
+  deleted?: number[]
   /** sentinel shapes generated per replica (PPTX) */
   sentMade: number[]
   /** sentinels generated (XLSX: their number places them) */
@@ -251,6 +254,8 @@ export interface GenState {
    * model): the main stream draws what it drew before.
    */
   more?: Rng
+  /** the file is the one with links (`FuzzOptions.base` `links`): links are put in, typed and taken off among the rest */
+  links?: Rng
 }
 
 export interface Sentinel {
@@ -264,7 +269,7 @@ export interface Sentinel {
 }
 
 /** what `loss` sees of the generator */
-export type GenLog = Pick<GenState, 'sentinels' | 'slideStructure'>
+export type GenLog = Pick<GenState, 'sentinels' | 'slideStructure' | 'variant' | 'deleted'>
 
 // ------------------------------------------------------------------------------------------------ XLSX driver
 
@@ -304,6 +309,14 @@ const excelRows = (xml: string) => xml.replace(/<v>(-?\d+(?:\.\d+)?)<\/v>/g, (_,
  */
 const xBase = (variant?: string) => {
   const excel = variant === 'excel'
+  // (`links`: a cell with a web link, and one link over three cells to a place in the workbook)
+  const links =
+    variant === 'links'
+      ? {
+          tail: `<hyperlinks><hyperlink ref="A2" r:id="rId1" tooltip="tip"/><hyperlink ref="E3:E5" location="${SHEETS[1]}!A1"/></hyperlinks>`,
+          rels: { 'xl/worksheets/_rels/sheet1.xml.rels': '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://file.test/" TargetMode="External"/></Relationships>' },
+        }
+      : undefined
   const price = excel ? [1.1, 2.2, 0.7, 9.3, 1.9, 0.3, 2.6, 0.1] : [1.5, 2.25, 0.5, 9, 1, 0.75, 2, 0.25]
   const qty = [3, 2, 7, 1, 5, 4, 9, 6]
   const items: [string, string][] = [['apple', 'a'], ['pear', 'b'], ['plum', 'c'], ['fig', 'd'], ['kiwi', 'e'], ['lime', 'f'], ['date', 'g'], ['pea', 'h']]
@@ -311,9 +324,11 @@ const xBase = (variant?: string) => {
   const spelled = excel ? excelRows : (xml: string) => xml
   return book({
     styles: STYLES,
+    ...(links ? { parts: links.rels } : {}),
     sheets: [
       {
         name: SHEETS[0],
+        tail: links?.tail,
         rows: spelled(
           rows([
             ['Item', 'Qty', 'Price', 'Total', 'Note', 'Flag'],
@@ -355,6 +370,7 @@ function area(rng: Rng, maxH = 4, maxW = 3): Range {
 
 const COLORS = ['#ff0000', '#00ff00', '#0000ff', '#ffff00', '#ff00ff']
 const NUMFMTS = ['0.00', '0%', '#,##0', 'yyyy-mm-dd', '"$"#,##0.00']
+const ADDRESSES = ['www.site.test', 'ann@mail.test', 'https://b.test/x?a=1&b=2']
 const WORDS = ['red', 'green', 'blue', 'x', 'y', 'z', 'q1', 'q2']
 
 /** the worksheet parts: sheet index → saved path (the sheets are never added, removed or moved) */
@@ -362,6 +378,12 @@ const sheetPath = (i: number) => `xl/worksheets/sheet${i + 1}.xml`
 
 function xlsxGen(rng: Rng, g: GenState): Action | null {
   const who = g.who
+  if (g.links?.chance(0.35)) {
+    const r = g.links
+    const at = { sheet: r.int(2), r: r.int(R_MAX + 1), c: r.int(C_MAX + 1) }
+    if (r.chance(0.35)) return { fam: 'typedLink', ...at, input: r.pick(ADDRESSES) }
+    return { fam: 'link', sheet: at.sheet, range: r.chance(0.6) ? rect(at.r, at.c, at.r, at.c) : area(r), to: r.int(5), other: 1 - at.sheet }
+  }
   const sheet = rng.int(2)
   // weights: [family name, weight]
   const fams: [string, number][] = [
@@ -486,6 +508,15 @@ async function xlsxRun(ctx: Ctx, rep: Replica, a: Action): Promise<string> {
     case 'cell':
       await c.call('xlsx.set', s, [{ r: a.r as number, c: a.c as number, input: a.input as string }])
       return `${meta()[s].name}!${cellName(a.r as number, a.c as number)} = ${JSON.stringify(a.input)}`
+    case 'typedLink':
+      await c.call('xlsx.set', s, [{ r: a.r as number, c: a.c as number, input: a.input as string, link: true }])
+      return `${meta()[s].name}!${cellName(a.r as number, a.c as number)} = ${a.input} (typed)`
+    case 'link': {
+      const to = a.to as number
+      const link = to === 0 ? null : to === 1 ? { at: `${quote(meta()[a.other as number].name)}!B2` } : { to: ['https://a.test', 'mailto:bo@mail.test', 'docs/a.pdf'][to - 2] }
+      await op({ op: 'link', range: a.range as Range, link })
+      return `link ${meta()[s].name} ${JSON.stringify(a.range)} ${JSON.stringify(link)}`
+    }
     case 'formula': {
       const o = meta()[a.other as number].name
       const A = a.a as Range
@@ -665,6 +696,7 @@ async function pBase(): Promise<Blob> {
 }
 
 function pptxGen(rng: Rng, g: GenState): Action | null {
+  if (g.links?.chance(0.35)) return { fam: 'linkText', slide: g.links.int(3), pick: g.links.int(1000), seed: g.links.int(1 << 30) }
   const fams: [string, number][] = [
     ['text', 14],
     ['move', 8],
@@ -808,6 +840,19 @@ async function pptxRun(ctx: Ctx, rep: Replica, a: Action): Promise<string> {
     return els.length ? els[(a.pick as number) % els.length] : undefined
   }
   switch (a.fam) {
+    case 'linkText': {
+      const e = await pickEl()
+      if (!e || e.t !== 'shape' || e.sid === undefined || !e.text) return `link: no shape on slide ${slide}`
+      const r = new Rng(a.seed as number)
+      const spec = specOf(e.text)
+      const runs = spec.flatMap((p) => p.runs).filter((x) => !x.fld && x.text.trim())
+      if (!runs.length) return `link: no text in shape ${e.top}`
+      const link = r.pick(['https://a.test', 'mailto:bo@mail.test', null, null])
+      const run = r.pick(runs)
+      run.set = { ...run.set, link }
+      await c.call('pptx.setText', slide, e.sid, spec)
+      return `slide ${slide} shape ${e.top} link ${link} on ${JSON.stringify(run.text)}`
+    }
     case 'text': {
       const e = await pickEl()
       if (!e || e.t !== 'shape' || e.sid === undefined || !e.text) return `text: no shape on slide ${slide}`
@@ -981,7 +1026,8 @@ export interface FuzzOptions {
   /**
    * Another file of the driver's to start from. XLSX `excel`: the workbook with its numbers written as Excel writes
    * them, which is not how this engine does: what one replica writes again and another leaves as the file has it
-   * shows in the bytes.
+   * shows in the bytes. `links` (XLSX and PPTX): a file with links, and actions that put links in, type addresses and
+   * take links off among the others.
    */
   base?: string
 }
@@ -1291,13 +1337,14 @@ async function check(ctx: Ctx, d: Driver, base: Blob, g: GenLog, quiet: boolean)
 
 const ROOM = 'room'
 
-function mkState(known: ReadonlySet<KnownBug>, n: number, seed: number): GenState {
-  return { known, who: 0, n: Array(n).fill(0), uid: 0, sentinels: [], slideStructure: false, seed, sentMade: Array(n).fill(0), sentN: 0 }
+function mkState(known: ReadonlySet<KnownBug>, n: number, seed: number, variant?: string): GenState {
+  return { known, variant, who: 0, n: Array(n).fill(0), uid: 0, sentinels: [], slideStructure: false, seed, sentMade: Array(n).fill(0), sentN: 0 }
 }
 
 /** keeps the generator state in step with an action that was generated */
 function track(g: GenState, who: number, a: Action) {
   g.n[who]++
+  if (a.fam === 'del') (g.deleted ??= []).push(who)
   // (sentinels that may be gone by right: a slide deleted with one on it; changes rejected, a DOCX sentinel typed as one)
   if (a.fam === 'slideDelete' || (a.fam === 'review' && !a.accept)) g.slideStructure = true
   if (a.fam === 'sentShape') g.sentMade[who]++
@@ -1319,8 +1366,9 @@ async function setup(format: Format, nClients: number, known: ReadonlySet<KnownB
   if (!d) throw new Error(`no fuzz driver for ${format} (import its module)`)
   const hub = new CollabHub()
   const base = await d.base(variant)
-  const g = mkState(known, nClients, seed)
-  const ctx: Ctx = { format, hub, base, reps: [], notes: [], errors: [], data: { sent: g.sentinels } }
+  const g = mkState(known, nClients, seed, variant)
+  if (variant === 'links') g.links = new Rng(seed * 3571 + 5)
+  const ctx: Ctx = { format, hub, base, reps: [], notes: [], errors: [], data: { sent: g.sentinels, plain: variant === 'plain' } }
   for (let i = 0; i < nClients; i++) ctx.reps.push(await openReplica(d, i, base, hub, ROOM))
   await bringLive(ctx, ctx.reps)
   await pump(ctx)

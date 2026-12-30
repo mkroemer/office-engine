@@ -59,7 +59,7 @@ describe('QA 3: a presentation shared in a room', () => {
     await a.page.keyboard.type('Two')
     // written, and read back into the text she is in: the second item is numbered
     await shows(b, 'Two')
-    await a.page.waitForFunction(() => [...document.querySelectorAll('.de-txt-edit .de-bul')].map((x) => x.textContent).join() === '1.,2.')
+    await a.page.waitForFunction(() => [...document.querySelectorAll('.de-txt-edit [data-bul]')].map((x) => x.getAttribute('data-bul')).join() === '1.,2.')
     await edit(b, 'Two')
     await b.page.keyboard.press('ControlOrMeta+a')
     await b.page.keyboard.type('Bob was here')

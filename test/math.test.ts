@@ -1,15 +1,18 @@
 /** TeX math → MathML (and OMML): the constructs people write in Markdown, and what it does with what it cannot read */
 import { describe, expect, test } from 'bun:test'
+import { readFileSync } from 'node:fs'
+import { findMath } from '../src/core/math/scan'
 import { mathOmml, mathOf } from '../src/core/math/omml'
 import { MAX_TEX, mathmlString, texMathml, texToMathml, type MNode } from '../src/core/math/tex'
 import { ommlText } from '../src/core/math/linear'
+import { ommlMathml } from '../src/core/math/omml-mathml'
 import { parseXml } from '../src/core/xml'
 
-/** the drawing of a formula as markup (without the math / semantics wrapper and the annotation) */
+/** the drawing of a formula as markup (without the math / semantics wrapper and the annotation, and the classes beside its styles) */
 const body = (tex: string, display = false) => {
   const r = texToMathml(tex, display)
   const sem = r.node.k![0]
-  return mathmlString(sem.k![0])
+  return mathmlString(sem.k![0]).replace(/ class="tex-[^"]*"/g, '')
 }
 const errorOf = (tex: string, display = false) => texToMathml(tex, display).error
 /** the invisible function application after a function name */
@@ -199,7 +202,7 @@ describe('TeX → MathML: text, fonts, spaces, color, environments', () => {
   test('styles, phantoms, boxes, modulo', () => {
     expect(body('\\displaystyle \\sum_k')).toBe('<mstyle displaystyle="true" scriptlevel="0"><munder><mo>∑</mo><mi>k</mi></munder></mstyle>')
     expect(body('\\phantom{x}')).toBe('<mphantom><mi>x</mi></mphantom>')
-    expect(body('\\boxed{x}')).toBe('<menclose notation="box"><mi>x</mi></menclose>')
+    expect(body('\\boxed{x}')).toBe('<mrow style="border:0.06em solid;padding:0.15em"><mi>x</mi></mrow>')
     expect(body('a \\bmod b')).toContain('<mi>mod</mi>')
     expect(body('a \\equiv b \\pmod{n}')).toContain('<mo>(</mo><mi>mod</mi><mspace width="0.3333em"/><mi>n</mi><mo>)</mo>')
   })
@@ -215,21 +218,24 @@ describe('TeX → MathML: text, fonts, spaces, color, environments', () => {
   })
 
   test('cases, aligned, gathered, array', () => {
+    const L = 'columnalign="left" style="text-align:left"'
+    const L2 = 'columnalign="left" style="text-align:left;padding-left:1em"'
+    const pair = (side: string, left = '0') => `columnalign="${side}" style="text-align:${side};padding-left:${left};padding-right:0"`
     expect(body('\\begin{cases} 1 & x > 0 \\\\ 0 & \\text{else} \\end{cases}')).toBe(
       '<mrow><mo fence="true" stretchy="true" symmetric="true">{</mo><mtable columnalign="left left" columnspacing="1em">' +
-        '<mtr><mtd columnalign="left"><mn>1</mn></mtd><mtd columnalign="left"><mrow><mi>x</mi><mo>&gt;</mo><mn>0</mn></mrow></mtd></mtr>' +
-        '<mtr><mtd columnalign="left"><mn>0</mn></mtd><mtd columnalign="left"><mtext>else</mtext></mtd></mtr></mtable></mrow>',
+        `<mtr><mtd ${L}><mn>1</mn></mtd><mtd ${L2}><mrow><mi>x</mi><mo>&gt;</mo><mn>0</mn></mrow></mtd></mtr>` +
+        `<mtr><mtd ${L}><mn>0</mn></mtd><mtd ${L2}><mtext>else</mtext></mtd></mtr></mtable></mrow>`,
     )
     // aligned: right / left pairs, the relation after & spaced as a relation, display style inside
     expect(body('\\begin{aligned} a &= b \\\\ &= c \\end{aligned}')).toBe(
       '<mtable displaystyle="true" columnalign="right left" columnspacing="0em 2em">' +
-        '<mtr><mtd columnalign="right"><mi>a</mi></mtd><mtd columnalign="left"><mrow><mi></mi><mo>=</mo><mi>b</mi></mrow></mtd></mtr>' +
-        '<mtr><mtd columnalign="right"><mrow></mrow></mtd><mtd columnalign="left"><mrow><mi></mi><mo>=</mo><mi>c</mi></mrow></mtd></mtr></mtable>',
+        `<mtr><mtd ${pair('right')}><mi>a</mi></mtd><mtd ${pair('left')}><mrow><mi></mi><mo>=</mo><mi>b</mi></mrow></mtd></mtr>` +
+        `<mtr><mtd ${pair('right')}><mrow></mrow></mtd><mtd ${pair('left')}><mrow><mi></mi><mo>=</mo><mi>c</mi></mrow></mtd></mtr></mtable>`,
     )
     expect(body('\\begin{align*} x &= 1 \\end{align*}')).toContain('columnalign="right left"')
     expect(body('\\begin{gathered} a \\\\ b \\end{gathered}')).toBe('<mtable displaystyle="true"><mtr><mtd><mi>a</mi></mtd></mtr><mtr><mtd><mi>b</mi></mtd></mtr></mtable>')
-    expect(body('\\begin{array}{l|cr} a & b & c \\end{array}')).toBe(
-      '<mtable columnalign="left center right"><mtr><mtd columnalign="left"><mi>a</mi></mtd><mtd><mi>b</mi></mtd><mtd columnalign="right"><mi>c</mi></mtd></mtr></mtable>',
+    expect(body('\\begin{array}{lcr} a & b & c \\end{array}')).toBe(
+      `<mtable columnalign="left center right"><mtr><mtd ${L}><mi>a</mi></mtd><mtd><mi>b</mi></mtd><mtd columnalign="right" style="text-align:right"><mi>c</mi></mtd></mtr></mtable>`,
     )
     // \\ at the top of a display formula: lines, centered
     expect(body('a \\\\ b', true)).toBe('<mtable displaystyle="true"><mtr><mtd><mi>a</mi></mtd></mtr><mtr><mtd><mi>b</mi></mtd></mtr></mtable>')
@@ -369,5 +375,123 @@ describe('TeX → OMML (the Word file a Markdown document is)', () => {
 
   test('a formula that cannot be read is its source, as text', () => {
     expect(bare(omml('\\frac{a}{'))).toBe('<m:oMath oe:tex="\\frac{a}{" oe:delim="$"><m:r><m:rPr><m:nor/></m:rPr><m:t>\\frac{a}{</m:t></m:r></m:oMath>')
+  })
+})
+
+describe('#283: what notes and answers write', () => {
+  const plain = (tex: string, display = false) => body(tex, display).replace(/ style="[^"]*"/g, '')
+  const styles = (tex: string) => [...body(tex).matchAll(/ style="([^"]*)"/g)].map((m) => m[1])
+  const omml = (tex: string) => mathOmml({ tex, delim: '$' })
+
+  test('\\boxed, \\cancel, \\bcancel, \\xcancel and \\sout are drawn with CSS, and are a border box in Word', () => {
+    for (const name of ['boxed', 'cancel', 'bcancel', 'xcancel', 'sout']) {
+      const out = body(`\\${name}{x}`)
+      expect(out).not.toContain('menclose')
+      expect(out).toStartWith('<mrow style="')
+      expect(errorOf(`\\${name}{x}`)).toBeUndefined()
+      expect(omml(`\\${name}{x}`)).toContain('<m:borderBox>')
+    }
+    expect(styles('\\cancel{x}')[0]).toContain('linear-gradient(to top left')
+    expect(styles('\\bcancel{x}')[0]).toContain('linear-gradient(to top right')
+    expect(styles('\\xcancel{x}')[0].match(/linear-gradient/g)).toHaveLength(2)
+    expect(styles('\\sout{x}')[0]).toContain('linear-gradient(to top,')
+    expect(omml('\\boxed{x}')).toContain('<m:borderBox><m:e>')
+    expect(omml('\\cancel{x}')).toContain('<m:borderBox><m:borderBoxPr><m:hideTop m:val="1"/><m:hideBot m:val="1"/><m:hideLeft m:val="1"/><m:hideRight m:val="1"/><m:strikeBLTR m:val="1"/></m:borderBoxPr><m:e>')
+  })
+
+  test('a struck term that Word holds reads struck, on a slide and as linear text', () => {
+    const read = (tex: string) => parseXml(mathOmml({ tex, delim: '$' }, 'w:', true))
+    expect(ommlText(read('\\cancel{ab}+c'))).toBe('a̸b̸+c')
+    expect(ommlText(read('\\sout{a}'))).toBe('a̶')
+    expect(ommlText(read('\\boxed{a}'))).toBe('a')
+    const shown = mathmlString(ommlMathml({ n: 'm', a: {}, c: [read('\\xcancel{a}')], t: '' })!)
+    expect(shown).toContain('linear-gradient(to top left')
+    expect(shown).toContain('linear-gradient(to top right')
+    // and the TeX goes with it, so a Markdown file gets the formula back as it was
+    expect(mathOmml({ tex: '\\cancel{x}', delim: '$' })).toContain('oe:tex="\\cancel{x}"')
+  })
+
+  test('rules of arrays: \\hline, \\cline, \\hdashline, | and ||', () => {
+    const tex = '\\begin{array}{c|c} p & q \\\\ \\hline 1 & 0 \\end{array}'
+    expect(styles(tex)[0]).toBe('border-collapse:collapse')
+    const cells = (t: string) => [...body(t).matchAll(/<mtd([^>]*)>/g)].map((m) => [...m[1].matchAll(/border-(\w+):([^;"]+)/g)].map((b) => `${b[1]} ${b[2]}`))
+    expect(cells('\\begin{array}{c|c} p & q \\\\ \\hline 1 & 0 \\end{array}')).toEqual([[], ['left 0.06em solid'], ['top 0.06em solid'], ['top 0.06em solid', 'left 0.06em solid']])
+    expect(cells('\\begin{array}{|c||} \\hline\\hline a \\\\ \\hdashline \\end{array}')).toEqual([['top 3px double', 'bottom 0.06em dashed', 'left 0.06em solid', 'right 3px double']])
+    expect(cells('\\begin{array}{ccc} a & b & c \\\\ \\cline{2-3} d & e & f \\end{array}')).toEqual([[], [], [], [], ['top 0.06em solid'], ['top 0.06em solid']])
+    expect(cells('\\begin{array}{*{2}{c|}c} a & b & c \\end{array}')).toEqual([[], ['left 0.06em solid'], ['left 0.06em solid']])
+    expect(cells('\\begin{bmatrix} a \\\\ \\hline b \\end{bmatrix}')).toEqual([[], ['top 0.06em solid']])
+    expect(errorOf(tex)).toBeUndefined()
+    // Word's matrix has no rules: each ruled cell is a box with those sides
+    const word = omml(tex)
+    expect(word.match(/<m:borderBox>/g)).toHaveLength(3)
+    expect(word).toContain('<m:borderBox><m:borderBoxPr><m:hideBot m:val="1"/><m:hideRight m:val="1"/></m:borderBoxPr><m:e>')
+    expect(ommlText(parseXml(mathOmml({ tex, delim: '$' }, 'w:', true)))).toBe('[p, q; 1, 0]')
+  })
+
+  test('a row that begins with [ is a row; a gap after \\\\ is a length in brackets', () => {
+    expect(plain('a \\\\ [0,1]')).toContain('<mtr><mtd><mrow><mo stretchy="false">[</mo>')
+    expect(plain('\\begin{bmatrix} a \\\\ [b] \\end{bmatrix}').match(/<mtr>/g)).toHaveLength(2)
+    expect(plain('\\begin{matrix} a \\\\[b] \\end{matrix}')).toContain('<mi>b</mi>')
+    for (const gap of ['[2pt]', '[-0.5em]', ' [1.5 ex]', '\n[3mm]']) expect(plain(`\\begin{matrix} a \\\\${gap} b \\end{matrix}`)).toBe(plain('\\begin{matrix} a \\\\ b \\end{matrix}'))
+  })
+
+  test('the commands KaTeX has for the same families', () => {
+    for (const [tex, out] of [['\\lt', '&lt;'], ['\\gt', '&gt;'], ['\\R', 'ℝ'], ['\\N', 'ℕ'], ['\\Z', 'ℤ'], ['\\isin', '∈'], ['\\empty', '∅'], ['\\infin', '∞'], ['\\rarr', '→'], ['\\lrArr', '⇔'], ['\\lang', '⟨'], ['\\sube', '⊆'], ['\\plusmn', '±']]) {
+      expect(errorOf(tex)).toBeUndefined()
+      expect(body(tex)).toContain(`>${out}<`)
+    }
+    expect(body('\\argmin_\\theta L', true)).toContain('<munder><mi>arg min</mi><mi>θ</mi></munder>')
+    expect(body('\\argmax_x f', true)).toContain('<mi>arg max</mi>')
+    for (const f of ['plim', 'tg', 'ctg', 'sh', 'ch', 'th', 'cosec', 'arctg']) expect(errorOf(`\\${f} x`)).toBeUndefined()
+    expect(body('\\left\\lang x \\right\\rang')).toContain('⟩')
+  })
+
+  test('long input takes time in proportion', () => {
+    for (const unit of ['\\\\ [ ', '\\hline ', '| ']) {
+      const run = (n: number) => {
+        const tex = unit === '| ' ? `\\begin{array}{${unit.repeat(n)}} a \\end{array}` : `\\begin{matrix} a ${unit.repeat(n)} b \\end{matrix}`
+        const t = performance.now()
+        texToMathml(tex, false)
+        return performance.now() - t
+      }
+      run(500)
+      expect(run(3200)).toBeLessThan(1000)
+    }
+  })
+})
+
+describe('brackets before a code span', () => {
+  test('thousands that nothing closes are passed at once, and what follows the span is read', () => {
+    const t = performance.now()
+    const found = findMath(`${'\\( \\[ '.repeat(20_000)}\`code\` \\(a\\) \\[b\\]`, true)
+    expect(performance.now() - t).toBeLessThan(300)
+    expect(found.map((m) => m.tex)).toEqual(['a', 'b'])
+  })
+})
+
+describe('the stylesheet for a page that forbids style attributes', () => {
+  /** every declaration of every `.class` rule of the README's stylesheet */
+  const sheet = new Map<string, string[]>()
+  const readme = readFileSync(new URL('../packages/markdown/README.md', import.meta.url), 'utf8')
+  for (const [, name, rules] of readme.matchAll(/^\.(tex-[\w-]+) \{ (.*) \}$/gm)) sheet.set(name, rules.split(';').map((d) => d.trim().replace(/: /, ':')).filter(Boolean))
+
+  test('its classes give every element the declarations of its style', () => {
+    const tex = [
+      '\\boxed{x} \\cancel{a} \\bcancel{b} \\xcancel{c} \\sout{d}',
+      '\\begin{aligned} a &= b & c &= d \\end{aligned}',
+      '\\begin{cases} 1 & x \\end{cases}',
+      '\\begin{array}{|l||c:r|} \\hline a & b & c \\\\ \\hdashline d & e & f \\\\ \\hline \\hline g \\end{array}',
+    ]
+    const seen = new Set<string>()
+    const walk = (n: MNode) => {
+      if (n.a?.style) {
+        const names = n.a.class.split(' ')
+        for (const x of names) seen.add(x)
+        expect(new Set(names.flatMap((x) => sheet.get(x) ?? [`no rule for ${x}`]))).toEqual(new Set(n.a.style.split(';')))
+      }
+      n.k?.forEach(walk)
+    }
+    for (const t of tex) walk(texToMathml(t, true).node)
+    expect(seen.size).toBeGreaterThan(12)
   })
 })

@@ -283,6 +283,40 @@ describe('rows and columns changed under a table change its part with them', () 
     expect(await (await o.save()).text('xl/worksheets/sheet1.xml')).not.toContain('tablePart')
   })
 
+  test('all its data rows deleted: one stays, empty but for the calculated column, and what reads it gives 0 (#722)', async () => {
+    const o = await open()
+    const cells = async () => [await part(o), await o.shown(0, 1, 0), await o.shown(0, 2, 1), await o.formula(0, 2, 2), await o.shown(0, 3, 0), await o.shown(1, 0, 0)]
+    const before = await cells()
+    await op(o, { op: 'deleteRows', at: 1, n: 2 })
+    expect(await part(o)).toContain('ref="A1:C3" totalsRowCount="1"')
+    expect([await o.shown(0, 1, 0), await o.shown(0, 1, 1), await o.formula(0, 1, 2), await o.shown(0, 2, 0)]).toEqual(['', '', '=T[@Qty]*$H$1', 'Total'])
+    expect([await o.formula(1, 0, 0), await o.shown(1, 0, 0), await o.shown(0, 4, 0)]).toEqual(['=SUM(T[Qty])', '0', '0'])
+    await o.set(0, 'B2', '5')
+    expect([await o.shown(1, 0, 0), await o.shown(0, 1, 2)]).toEqual(['5', '10'])
+    await undo(o)
+    await undo(o)
+    expect(await cells()).toEqual(before)
+    await redo(o)
+    expect(await part(o)).toContain('ref="A1:C3" totalsRowCount="1"')
+    // read again: the same
+    const again = await openBook((await o.save()).blob)
+    await again.load(1)
+    expect(await again.shown(1, 0, 0)).toBe('0')
+  })
+
+  test('the only data row left deleted: it is emptied and stays; the totals row with the data rows: one empty row and no totals', async () => {
+    const o = await open()
+    await op(o, { op: 'deleteRows', at: 1, n: 2 })
+    await o.set(0, 'B2', '5')
+    await op(o, { op: 'deleteRows', at: 1, n: 1 })
+    expect([await part(o), await o.shown(0, 1, 1), await o.shown(1, 0, 0)]).toEqual([expect.stringContaining('ref="A1:C3"'), '', '0'])
+    const t = await open()
+    await op(t, { op: 'deleteRows', at: 1, n: 3 })
+    expect(await part(t)).toContain('ref="A1:C2">')
+    expect(await part(t)).not.toContain('totalsRowCount')
+    expect(await t.formula(1, 0, 0)).toBe('=SUM(T[Qty])')
+  })
+
   test('its columns deleted, all of them, take it too', async () => {
     const o = await open()
     await op(o, { op: 'deleteCols', at: 0, n: 3 })
@@ -351,6 +385,70 @@ test('a reference without a table name is of the table it is in; a parameter of 
   expect(rename('[@y]', 'U')).toBe('[@y]')
   expect(rename('LAMBDA([y], y+1)(2)', 'T')).toBe('LAMBDA([y], y+1)(2)')
   expect(rename('t[@[Y]]&"T[y]"')).toBe('t[@[why]]&"T[y]"')
+})
+
+describe('the row a table keeps when all its data rows are deleted (#722)', () => {
+  const part = (id: number, name: string, ref: string, col: string) => `<table xmlns="${NS}" id="${id}" name="${name}" displayName="${name}" ref="${ref}"><tableColumns count="1"><tableColumn id="1" name="${col}"/></tableColumns></table>`
+  /** A on A1:A2 (one row of data), B beside it on C1:C4, a note beside the row in E2, a link in the table and one beside */
+  const two = (a = 'A1:A2', filtered = false) =>
+    book({
+      sheets: [
+        {
+          name: 'S',
+          rows:
+            `<row r="1">${cell('A1', 'a')}${cell('C1', 'b')}</row><row r="2"${filtered ? ' hidden="1"' : ''}>${cell('A2', 1)}${cell('C2', 2)}${cell('E2', 'beside')}</row>` +
+            `<row r="3">${cell('C3', 3)}</row><row r="4">${cell('C4', 4)}</row><row r="5">${cell('A5', 'below')}</row>`,
+          tail: '<hyperlinks><hyperlink ref="A2" location="S!A1"/><hyperlink ref="E2" location="S!A1"/></hyperlinks><tableParts count="2"><tablePart r:id="rId1"/><tablePart r:id="rId2"/></tableParts>',
+        },
+      ],
+      types: `<Override PartName="/xl/tables/table1.xml" ContentType="${TABLE_TYPE}"/><Override PartName="/xl/tables/table2.xml" ContentType="${TABLE_TYPE}"/>`,
+      parts: {
+        'xl/worksheets/_rels/sheet1.xml.rels': rels([['table', '../tables/table1.xml'], ['table', '../tables/table2.xml']]),
+        'xl/tables/table1.xml': part(1, 'A', a, 'a'),
+        'xl/tables/table2.xml': part(2, 'B', 'C1:C4', 'b'),
+      },
+    })
+  const links = async (o: Opened) => [...(await (await o.save()).text('xl/worksheets/sheet1.xml')).matchAll(/<hyperlink ref="(\w+)"/g)].map((m) => m[1])
+  const column = async (o: Opened, c: number, n = 5) => Promise.all(Array.from({ length: n }, (_, r) => o.shown(0, r, c)))
+
+  test('only its own cells are emptied: the table beside keeps its row, what stands beside stays; its link goes, and undo brings it back', async () => {
+    const o = await openBook(await two())
+    await op(o, { op: 'deleteRows', at: 1, n: 1 })
+    expect(await column(o, 0)).toEqual(['a', '', '', '', 'below'])
+    expect(await column(o, 2)).toEqual(['b', '2', '3', '4', ''])
+    expect(await o.shown(0, 1, 4)).toBe('beside')
+    expect(await links(o)).toEqual(['E2'])
+    await undo(o)
+    expect(await o.shown(0, 1, 0)).toBe('1')
+    expect((await links(o)).sort()).toEqual(['A2', 'E2'])
+  })
+
+  test('with more rows deleted, the table beside loses the rows after the one kept', async () => {
+    const o = await openBook(await two('A1:A3'))
+    await op(o, { op: 'deleteRows', at: 1, n: 2 })
+    expect(await column(o, 0, 4)).toEqual(['a', '', '', 'below'])
+    expect(await column(o, 2, 4)).toEqual(['b', '2', '4', ''])
+  })
+
+  test('cells cut from the row are no longer moved, those cut below it are', async () => {
+    for (const [table, n] of [['A1:A2', 1], ['A1:A3', 2]] as const) {
+      const o = await openBook(await two(table))
+      const cut = async (r: number) => {
+        const clip = (await o.engine.call('xlsx.copy', [0, { r0: r, c0: 0, r1: r, c1: 0 }])) as { cells: any[][]; sheet: string }
+        return pendingCut(clip.cells, clip.sheet, 'S', r, 0)
+      }
+      const [inside, below] = [await cut(1), await cut(4)]
+      const res = await op(o, { op: 'deleteRows', at: 1, n })
+      const sheets = [{ path: inside.sheet, name: 'S' }]
+      expect([table, cutEdited(inside, res, sheets).at, cutEdited(below, res, sheets).at?.r0]).toEqual([table, null, 5 - n])
+    }
+  })
+
+  test('a row a filter had hidden is shown', async () => {
+    const o = await openBook(await two('A1:A2', true))
+    await op(o, { op: 'deleteRows', at: 1, n: 1 })
+    expect(await (await o.save()).text('xl/worksheets/sheet1.xml')).not.toMatch(/<row r="2"[^>]*hidden/)
+  })
 })
 
 describe('in a shared session', () => {
@@ -424,6 +522,42 @@ describe('in a shared session', () => {
     expect(await saved(t.b.client)).toBe(xml)
     return { ...t, xml }
   }
+  test('inserted rows that are by now all the data of the table stay: undo and redo leave the same rows everywhere (#722)', async () => {
+    const t = await room()
+    await t.a.client.call('xlsx.sheetOp', 0, { op: 'insertRows', at: 2, n: 2 })
+    await t.settled()
+    // (the two rows there were go, the inserted ones are left as the table's data)
+    await t.b.client.call('xlsx.sheetOp', 0, { op: 'deleteRows', at: 1, n: 1 })
+    await t.b.client.call('xlsx.sheetOp', 0, { op: 'deleteRows', at: 3, n: 1 })
+    await t.settled()
+    const before = await saved(t.a.client)
+    await t.a.client.call('xlsx.undo').catch(() => {})
+    await t.settled()
+    await t.a.client.call('xlsx.redo').catch(() => {})
+    await t.settled()
+    expect(await saved(t.a.client)).toBe(before)
+    expect(await saved(t.b.client)).toBe(before)
+  })
+
+  test('the data rows deleted while the other types in them and below: one row stays in every copy (#722)', async () => {
+    const del = (c: DocumentClient) => c.call('xlsx.sheetOp', 0, { op: 'deleteRows', at: 1, n: 2 })
+    const below = (c: DocumentClient) => type(c, 'A6', 'below')
+    for (const [first, second] of [[del, below], [below, del]]) {
+      const t = await together(first, second)
+      expect(t.xml).toContain('ref="A1:C3" totalsRowCount="1"')
+      expect(t.xml).toContain('<f>SUM(T[Qty])</f>')
+      // (the row typed in went up by the one row that was deleted)
+      const got = (await t.b.client.call('xlsx.block', 0, 4, 5)).rows[0].cells.find((x) => x[0] === 0)?.[1]
+      expect(got).toBe('below')
+    }
+    // and each deletes one of the two rows at once: the second takes the last one, which stays
+    const top = (c: DocumentClient) => c.call('xlsx.sheetOp', 0, { op: 'deleteRows', at: 1, n: 1 })
+    const low = (c: DocumentClient) => c.call('xlsx.sheetOp', 0, { op: 'deleteRows', at: 2, n: 1 })
+    const t = await together(top, low)
+    expect(t.xml).toContain('ref="A1:C3" totalsRowCount="1"')
+    expect(t.xml).toContain('<f>SUM(T[Qty])</f>')
+  })
+
   const rename = (c: DocumentClient) => type(c, 'B1', 'Amount')
   const formula = (c: DocumentClient) => type(c, 'E6', '=MAX(T[Qty])')
 

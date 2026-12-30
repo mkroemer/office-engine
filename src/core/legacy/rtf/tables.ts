@@ -1,4 +1,5 @@
 /** RTF table rows (`\trowd … \cellx … \row`) → w:tbl: a column grid from every row's cell boundaries, merges, borders, shading. */
+import { tblHeadXml, type TablePos } from '../word'
 import { borderXml, shadeFill, shdXml, type Border, type Shade, type Side, type Tables } from './props'
 
 export interface Pad {
@@ -36,6 +37,11 @@ export interface RowDef {
   hdr?: boolean
   keep?: boolean
   jc?: 'center' | 'right'
+  /** a right-to-left table (`\rtlrow`) */
+  rtl?: boolean
+  /** where a table with text around it stands and how far the text keeps; `floats`: a position was said */
+  pos?: TablePos
+  floats?: boolean
   brdr: Partial<Record<Side, Border>>
   pad: Pad
   cells: CellDef[]
@@ -100,6 +106,9 @@ function sharedEdges(def: RowDef, textWidth: number): number[] | undefined {
   })
 }
 
+/** the alignment as `w:jc` says it: in a right-to-left table it counts from the right, the side `\trqr` names */
+const rowJc = (def: RowDef) => (def.rtl && def.jc === 'right' ? undefined : def.jc)
+
 /** The table's XML ('' when it has no cells). Cells and rows still open are closed. */
 export function tableXml(t: Tables, lvl: TableLevel, textWidth: number): string {
   // paragraphs without \intbl that no cell or row end followed stand after the table
@@ -146,8 +155,8 @@ export function tableXml(t: Tables, lvl: TableLevel, textWidth: number): string 
     if (first.brdr[side]) tblBorders += borderXml(t, tag, first.brdr[side])
   }
   let x =
-    `<w:tbl><w:tblPr><w:tblW w:w="${grid[grid.length - 1] - grid[0]}" w:type="dxa"/>` +
-    (first.jc ? `<w:jc w:val="${first.jc}"/>` : '') +
+    `<w:tbl><w:tblPr>${tblHeadXml(first.floats ? first.pos : undefined, !!first.rtl)}<w:tblW w:w="${grid[grid.length - 1] - grid[0]}" w:type="dxa"/>` +
+    (rowJc(first) ? `<w:jc w:val="${rowJc(first)}"/>` : '') +
     `<w:tblInd w:w="${grid[0]}" w:type="dxa"/>` +
     (tblBorders ? `<w:tblBorders>${tblBorders}</w:tblBorders>` : '') +
     `<w:tblLayout w:type="${first.auto ? 'autofit' : 'fixed'}"/>` +
@@ -177,7 +186,7 @@ export function tableXml(t: Tables, lvl: TableLevel, textWidth: number): string 
     if (def.keep) trPr += '<w:cantSplit/>'
     if (def.rh) trPr += `<w:trHeight w:val="${Math.abs(def.rh)}" w:hRule="${def.rh < 0 ? 'exact' : 'atLeast'}"/>`
     if (def.hdr) trPr += '<w:tblHeader/>'
-    if (def.jc && def.jc !== first.jc) trPr += `<w:jc w:val="${def.jc}"/>`
+    if (rowJc(def) && rowJc(def) !== rowJc(first)) trPr += `<w:jc w:val="${rowJc(def)}"/>`
     x += `<w:tr>${trPr ? `<w:trPr>${trPr}</w:trPr>` : ''}`
     for (const c of out) {
       const d = c.d

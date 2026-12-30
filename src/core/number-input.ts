@@ -3,8 +3,8 @@
  * minus and percent signs and the digits are the locale's, as `Intl.NumberFormat(locale).formatToParts` gives them;
  * without a locale (or with a tag that is not one) a number has a decimal point and commas grouping by thousands, and
  * nothing else is read. The whole text is one number or none: a prefix is never read ("12,5" in English is not 12),
- * and a separator that is neither the locale's decimal one nor a grouping in its place makes it none ("1.5" in German,
- * "1,5" in English). What is read is a number, the same in every locale: the file never holds a separator.
+ * and a separator that is neither the locale's decimal one nor a grouping in its place makes it none ("1.5" and "0.250"
+ * in German, "1,5" in English). What is read is a number, the same in every locale: the file never holds a separator.
  *
  * Grouping: the locale's own character, between groups of the size it writes (3 digits; 3 then 2 in India:
  * 12,34,567), the same character throughout the number; a locale grouping with a space reads U+0020, U+00A0, U+202F
@@ -150,6 +150,12 @@ function ascii(text: string, s: NumberSyntax): string | null {
   return t
 }
 
+/**
+ * Whether a grouped whole number is one below 1 with the decimal sign of another locale: "0.250" where the point groups. No
+ * one writes 250 so ("0.000" is nought in either; a space or two signs are no decimal sign).
+ */
+export const foreignDecimal = (whole: string): boolean => /^0+[.,]\d*[1-9]\d*$/.test(whole)
+
 export interface TypedNumber {
   /** the number (a percentage as typed: 50 for 50%) */
   value: number
@@ -194,10 +200,22 @@ export function readTyped(text: string, locale?: string | null): TypedNumber | n
   const grouped = /\D/.test(m[3])
   // (a plain number without a currency was read before; grouped by one character throughout, not "1 234.567")
   if ((!m[2] && !m[5] && !grouped) || new Set(m[3].replace(/\d/g, '')).size > 1) return null
+  if (!m[4] && foreignDecimal(m[3])) return null
   const c = (m[1] === '-' ? '-' : '') + m[3].replace(/\D/g, '') + (m[4] ? '.' + m[4].slice(1) : '')
   const value = Number(c)
   if (!Number.isFinite(value)) return null
   return { value, kind: 'amount', canon: c, decimals: m[4] ? m[4].length - 1 : 0, grouped, ...(m[2] || m[5] ? { currency: m[2] || m[5], after: !!m[5] } : {}) }
+}
+
+/** currencies written in places that group thousands with a point, or that have no thousandths to write */
+const EITHER_WAY = '€₫₩¥₽'
+
+/**
+ * Whether `n`, read without a locale, may as well have been meant a thousand times as large: "100.000 ₫", "€1.500",
+ * one point and three digits as a group would have them, beside such a currency. Nothing says which was meant.
+ */
+export function unclearAmount(n: TypedNumber): boolean {
+  return n.currency !== undefined && EITHER_WAY.includes(n.currency) && !n.grouped && n.decimals === 3 && /^-?[1-9]\d{0,2}\./.test(n.canon)
 }
 
 /**
@@ -222,6 +240,25 @@ export function percentText(n: number, locale?: string | null): string | undefin
     t = places < 0 ? String(BigInt(x)) : x.toFixed(places).replace(/\.?0+$/, '')
   }
   return t.replace('.', numberSyntax(locale).decimal) + '%'
+}
+
+/**
+ * The number format of an amount in `currency` (an ISO 4217 code) as `locale` writes it: its sign, on its side of the
+ * number, with its decimals ("€"#,##0.00 for EUR, #,##0 "₫" for VND in Vietnamese). Undefined: no such currency.
+ */
+export function currencyFormat(currency: string, locale?: string | null): string | undefined {
+  try {
+    const f = new Intl.NumberFormat(inputLocale(locale) ?? 'en-US', { style: 'currency', currency, currencyDisplay: 'narrowSymbol' })
+    const parts = f.formatToParts(1)
+    const at = parts.findIndex((p) => p.type === 'currency')
+    const sign = parts[at]?.value
+    if (!sign || sign.includes('"')) return undefined
+    const decimals = f.resolvedOptions().maximumFractionDigits
+    const digits = '#,##0' + (decimals ? '.' + '0'.repeat(decimals) : '')
+    return at < parts.findIndex((p) => p.type === 'integer') ? `"${sign}"${digits}` : `${digits} "${sign}"`
+  } catch {
+    return undefined
+  }
 }
 
 /** `n` as it is typed in `locale` and read back the same: its shortest digits (ASCII), the locale's decimal separator, no grouping */

@@ -5,7 +5,7 @@
  */
 import { kid, kids, type XEl } from '../xml'
 import { styled, type Font } from './symbols'
-import type { MNode } from './tex'
+import { cellStyle, enclosed, type MNode, type Side, type Strike } from './tex'
 
 const el = (t: string, k: MNode[], a?: Record<string, string>): MNode => ({ t, k, ...(a ? { a } : {}) })
 const tok = (t: string, x: string, a?: Record<string, string>): MNode => ({ t, x, ...(a ? { a } : {}) })
@@ -61,7 +61,7 @@ function equations(e: XEl): MNode {
   const n = Math.max(1, ...rows.map((r) => r.length))
   if (n === 1) return table(rows)
   const side = (i: number) => (i % 2 ? 'left' : 'right')
-  const trs = rows.map((r) => el('mtr', Array.from({ length: n }, (_, i) => el('mtd', [r[i] ?? row([])], { columnalign: side(i) }))))
+  const trs = rows.map((r) => el('mtr', Array.from({ length: n }, (_, i) => el('mtd', [r[i] ?? row([])], { columnalign: side(i), ...cellStyle(side(i), i, '0em 2em') }))))
   return el('mtable', trs, { columnalign: Array.from({ length: n }, (_, i) => side(i)).join(' '), columnspacing: '0em 2em' })
 }
 
@@ -132,8 +132,9 @@ function nodes(e: XEl): MNode[] {
       return [equations(e)]
     case 'borderBox': {
       const pr = kid(e, 'borderBoxPr')
-      const sides = ['top', 'bottom', 'left', 'right'].filter((s) => !on(kid(pr, `hide${s === 'bottom' ? 'Bot' : s[0].toUpperCase() + s.slice(1)}`)))
-      return sides.length ? [el('menclose', [arg(e, 'e')], { notation: sides.length === 4 ? 'box' : sides.join(' ') })] : [arg(e, 'e')]
+      const sides = (['top', 'bottom', 'left', 'right'] as Side[]).filter((s) => !on(kid(pr, `hide${s === 'bottom' ? 'Bot' : s[0].toUpperCase() + s.slice(1)}`)))
+      const strikes = (['h', 'v', 'bltr', 'tlbr'] as Strike[]).filter((k) => on(kid(pr, `strike${k.toUpperCase()}`)))
+      return [enclosed(arg(e, 'e'), sides, strikes)]
     }
     case 'phant': {
       const show = kid(kid(e, 'phantPr'), 'show')
@@ -145,7 +146,7 @@ function nodes(e: XEl): MNode[] {
   }
 }
 
-const ACCENTS: Record<string, string> = Object.assign(Object.create(null), { '\u0300': '`', '\u0301': '´', '\u0302': '^', '\u0303': '~', '\u0304': '¯', '\u0305': '‾', '\u0306': '˘', '\u0307': '˙', '\u0308': '¨', '\u030c': 'ˇ', '\u20d6': '←', '\u20d7': '→', '\u20e1': '↔' })
+export const ACCENTS: Record<string, string> = Object.assign(Object.create(null), { '\u0300': '`', '\u0301': '´', '\u0302': '^', '\u0303': '~', '\u0304': '¯', '\u0305': '‾', '\u0306': '˘', '\u0307': '˙', '\u0308': '¨', '\u030c': 'ˇ', '\u20d6': '←', '\u20d7': '→', '\u20e1': '↔' })
 
 /**
  * The equation of a paragraph's item (`a14:m`, or an `mc:AlternateContent` of math and runs) as a `math` element;

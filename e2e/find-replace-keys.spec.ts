@@ -52,7 +52,7 @@ describe('Find and Replace in a sheet', () => {
     }
     await all('cat', 'cats', '1 cell changed.')
     await v.waitShown('B1', 'cats')
-    await all('$', 'EUR ', 'No cell was changed. 2 with this text were left as they are: the result of a formula, a date, part of a number format, a number that reads the same, or in a row the filter hides.')
+    await all('$', 'EUR ', 'No cell was changed. 2 with this text were left as they are: the result of a formula, a date or time that would be none, part of a number format, a number that reads the same, or in a row the filter hides.')
     expect(v.errors).toEqual([])
   })
   test('after All: Ctrl+Z takes the replacements back, with Shift it makes them again, Escape closes the bar', async () => {

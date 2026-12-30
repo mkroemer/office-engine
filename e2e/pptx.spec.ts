@@ -49,7 +49,7 @@ describe('pptx editing', () => {
     await editText(v, 'office-engine')
     await v.btn('Bold').click()
     await v.btn('Text color').click()
-    await v.page.locator('.de-tb-pop .de-tb-grid button[title="#ff0000"]').click()
+    await v.page.locator('.de-tb-pop .de-tb-grid button[data-color="#ff0000"]').click()
     await v.btn('Increase font size').click()
     await stopEditing(v)
     await v.page.waitForTimeout(300)
@@ -74,7 +74,7 @@ describe('pptx editing', () => {
     await v.page.waitForTimeout(300)
     expect((await v.page.locator('.de-shape-sel').boundingBox())!.x).toBeGreaterThan(x0)
     await v.btn('Fill color').click()
-    await v.page.locator('.de-tb-pop .de-tb-grid button[title="#00ff00"]').click()
+    await v.page.locator('.de-tb-pop .de-tb-grid button[data-color="#00ff00"]').click()
     await v.page.waitForTimeout(300)
     const s1 = await saved(v)
     expect(s1.meta.count).toBe(5)
@@ -199,7 +199,7 @@ describe('pptx editing', () => {
     const v = await open()
     await v.page.keyboard.press('Escape')
     await v.btn('Slide background').click()
-    await v.page.locator('.de-tb-pop .de-tb-grid button[title="#cfe2f3"]').click()
+    await v.page.locator('.de-tb-pop .de-tb-grid button[data-color="#cfe2f3"]').click()
     await v.page.waitForTimeout(300)
     const s = await saved(v)
     expect((await s.slide(0)).bg).toEqual({ t: 'solid', c: '#cfe2f3' })
@@ -258,6 +258,21 @@ describe('pptx editing', () => {
       expect(await startsAt(v, 'F5')).toBe('1/5')
       expect(await startsAt(v, 'F5')).toBe('1/5')
       expect(await taken(v)).toEqual([true, true])
+    })
+
+    test('a show started before the one just closed has left full screen stays', async () => {
+      const v = await atSlide3()
+      await v.page.keyboard.press('F5')
+      await v.page.waitForFunction(() => document.fullscreenElement?.classList.contains('de-present'))
+      await v.page.evaluate(async () => {
+        const press = (key: string) => document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key, code: key, bubbles: true, cancelable: true }))
+        press('Escape')
+        while (document.querySelector('.de-present')) await Promise.resolve()
+        press('F5')
+      })
+      await v.page.waitForTimeout(700)
+      expect((await v.page.locator('.de-present-n').innerText({ timeout: 2000 })).replace(/\s/g, '')).toBe('1/5')
+      expect(v.errors).toEqual([])
     })
 
     test('Shift+F5 starts at the current slide', async () => {

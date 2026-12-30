@@ -445,6 +445,12 @@ export function paraProps(el: ONode | undefined): PP {
   return p
 }
 
+/**
+ * The w:jc of a side of the page. LibreOffice (up to 25.8) reads start as left and end as right in right-to-left text
+ * too, which is how `paraProps` leaves them; in a right-to-left paragraph w:jc has left and right the other way round.
+ */
+export const jcOf = (jc: string | undefined, rtl: boolean | undefined) => (rtl && jc === 'left' ? 'right' : rtl && jc === 'right' ? 'left' : jc)
+
 /** merges paragraph properties: later ones win (borders side by side) */
 export function mergePP(...list: PP[]): PP {
   const out: PP = {}

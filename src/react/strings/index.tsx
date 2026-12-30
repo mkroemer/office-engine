@@ -34,11 +34,31 @@ function formattingLocale(locale: string | undefined): string | undefined {
   }
 }
 
+/**
+ * The language the texts of `t` are in, for the `lang` of the elements that show them; undefined where the table does not
+ * say. It goes on the parts that hold texts of the viewer, never on one that holds text of the document: that stays in the
+ * language of the page. (So a part without it is as the page says, not wrongly in the language of the interface.) A name
+ * of the document inside such a part, a style in a menu, has `lang=""`: not known.
+ */
+export const langOf = (t: Strings): string | undefined => (t === en ? 'en' : t.lang)
+
+/**
+ * The language of the texts once `over` is put over `base`: its `lang`, else, of a table that has most of the groups
+ * (`de`, a host's own `{ ...en, locale: 'fr-FR', … }`), its `locale`; not known of one without. A few texts, or a
+ * `locale` alone, make no other language of the rest.
+ */
+function textLang(over: StringsOverride | undefined, base: Strings): string | undefined {
+  const own = formattingLocale(over?.lang)
+  if (own || !over || Object.keys(over).length <= Object.keys(en).length / 2) return own ?? langOf(base)
+  return over === en ? 'en' : formattingLocale(over.locale)
+}
+
 /** Merge texts over `base`; an explicit formatting prop takes precedence over the table's locale. */
 export function resolveStrings(locale?: Locale, override?: StringsOverride, base: Strings = en): Strings {
   const value = override ? (merge(base, override as Record<string, unknown>) as Strings) : base
   const tag = formattingLocale(locale) ?? formattingLocale(value.locale) ?? formattingLocale(base.locale)
-  return value.locale === tag ? value : { ...value, locale: tag }
+  const lang = textLang(override, base)
+  return value.locale === tag && langOf(value) === lang ? value : { ...value, locale: tag, lang }
 }
 
 const formats = new Map<string, Intl.NumberFormat>()

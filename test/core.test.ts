@@ -4,7 +4,7 @@ import { Engine } from '../src/core/worker/engine'
 import type { Block, DocxMeta, Paragraph } from '../src/core/docx/types'
 import type { SheetProgress } from '../src/core/xlsx/types'
 import { evaluateFormula } from '../src/core/xlsx/formula'
-import { formatText, formatValue } from '../src/core/xlsx/numfmt'
+import { formatText, formatValue, isDateFormat } from '../src/core/xlsx/numfmt'
 import { OpcPackage } from '../src/core/opc'
 import { ZipArchive } from '../src/core/zip'
 import { openSource } from '../src/core/source'
@@ -118,7 +118,6 @@ describe('numfmt', () => {
     expect(f(0, 'General;General;"-"')).toBe('-')
     expect(f(3.5, '[$-409]General')).toBe('3.5')
     expect(f(-5, '"$"General')).toBe('-$5')
-    expect(f(123, '[DBNum1]General')).toBe('123')
   })
   // https://github.com/p10node/office-engine/issues/365
   test('a fourth section is the one for text: it hides it or takes its place', () => {
@@ -189,6 +188,29 @@ describe('numfmt', () => {
     expect(f(1, '@@')).toBe('1')
     // letters of a word typed without quotes are no year, nor are those beside a number
     expect([f(5, '0 lb'), f(5, '0 e'), f(5, 'Free')]).toEqual(['5 l', '5 e', 'Free'])
+  })
+  // https://github.com/p10node/office-engine/issues/369
+  test('`aaa` and `aaaa` are the day of the week, in the language of the section', () => {
+    expect([f(45000, 'aaaa'), f(45000, 'aaa')]).toEqual(['Wednesday', 'Wed'])
+    expect([f(45000, '[$-411]aaa'), f(45000, '[$-804]aaaa'), f(45000, '[$-404]aaa'), f(45000, '[$-412]aaaa')]).toEqual(['水', '星期三', '週三', '수요일'])
+    expect(f(45000, '[$-411]m"月"d"日"(aaa)')).toBe('3月15日(水)')
+    expect(f(45000, '[$-411]mmmm dddd')).toBe('3月 水曜日')
+    expect(isDateFormat('aaaa')).toBe(true)
+    // beside a number they are letters
+    expect(f(5, '0 aaa')).toBe('5 aaa')
+  })
+  test('Japanese eras are written in one, two or all the letters of `g`', () => {
+    expect(f(45000, '[$-411]ggge"年"m"月"d"日"')).toBe('令和5年3月15日')
+    expect([f(43585, '[$-411]gge'), f(32000, '[$-411]gggee"年"')]).toEqual(['平31', '昭和62年'])
+  })
+  test('`[DBNum1]` writes numbers and dates in East Asian numerals', () => {
+    expect([f(123, '[DBNum1]General'), f(123, '[DBNum1][$-411]General'), f(123, '[DBNum1][$-404]General')]).toEqual(['一百二十三', '百二十三', '一百二十三'])
+    expect([0, 10, 105, 1001, 10001, 100000, 100000000, -12.5].map((v) => f(v, '[DBNum1][$-804]General'))).toEqual(['〇', '一十', '一百〇五', '一千〇一', '一万〇一', '一十万', '一亿', '-一十二.五'])
+    expect([10, 1000, 10000, 100010].map((v) => f(v, '[DBNum1][$-411]General'))).toEqual(['十', '千', '一万', '十万十'])
+    expect(f(45000, '[DBNum1][$-804]yyyy"年"m"月"d"日"')).toBe('二〇二三年三月十五日')
+    expect(f(45214, '[DBNum1][$-804]m"月"d"日"')).toBe('十月十五日')
+    // a number too long to be read out stays in digits
+    expect(f(1e20, '[DBNum1]General')).toBe('1E+20')
   })
   // https://github.com/p10node/office-engine/issues/3
   test('matches Excel on the issue #3 repros', () => {

@@ -564,3 +564,17 @@ describe('the list marker of a paragraph with no text (#222, #223)', () => {
     expect(paras[0].auto).toEqual({ type: 'alphaLcParenR', startAt: 3 })
   })
 })
+
+describe('the text of a deck (#406)', () => {
+  test('the title first, wherever it stands among the shapes, and a tab for each level below the first', async () => {
+    const z = unzipSync(bytes('sample.pptx'))
+    const sp = (id: number, ph: string, paras: string) =>
+      `<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="s${id}"/><p:cNvSpPr/><p:nvPr>${ph}</p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="100000" cy="100000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/>${paras}</p:txBody></p:sp>`
+    const para = (text: string, lvl: number) => `<a:p><a:pPr lvl="${lvl}"><a:buChar char="•"/></a:pPr><a:r><a:t>${text}</a:t></a:r></a:p>`
+    const xml = strFromU8(z['ppt/slides/slide1.xml'])
+    const tree = /(<p:grpSpPr(?:\/>|>.*?<\/p:grpSpPr>)).*<\/p:spTree>/s
+    z['ppt/slides/slide1.xml'] = strToU8(xml.replace(tree, (_, head) => `${head}${sp(2, '', para('first level', 0) + para('second level', 1))}${sp(3, '<p:ph type="title"/>', '<a:p><a:r><a:t>The title</a:t></a:r></a:p>')}</p:spTree>`))
+    const { slide } = await open(zipSync(z))
+    expect(slidesToText([await slide(0)])).toBe('Slide 1\n\nThe title\n\n• first level\n\t• second level\n')
+  })
+})

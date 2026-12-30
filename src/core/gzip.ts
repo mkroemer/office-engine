@@ -4,6 +4,7 @@
  * every file of `bgzip`. Nothing in the file says where a member ends, so its deflate data is walked through to its last
  * block, without unpacking it.
  */
+import { LimitError, readable } from './limits'
 
 /** gzip's magic bytes */
 export const isGzip = (b: Uint8Array) => b[0] === 0x1f && b[1] === 0x8b
@@ -19,6 +20,9 @@ export async function gunzip(bytes: Uint8Array, limit = Infinity, type = ''): Pr
       return await unpack(bytes, parts, limit, type)
     } catch (e) {
       if (e instanceof TooLarge) throw e
+      // (no room for it is no damage)
+      const err = readable(e)
+      if (err instanceof LimitError) throw err
       // zeros after the only member, as a tape or a disk block is filled up with
       const found = members(bytes)
       if (parts.length > 1 || found.length > 1 || found[0][1] >= parts[0][1]) throw new Error(DAMAGED)

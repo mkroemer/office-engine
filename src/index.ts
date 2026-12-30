@@ -1,4 +1,5 @@
 export { DocViewer, type DocViewerProps } from './react/DocViewer'
+export type { NewFileOptions } from './core/blank'
 export type { FileMenuItem } from './react/file/FileMenu'
 export { DocxView, type DocxViewProps } from './react/docx/DocxView'
 export { XlsxView, type XlsxViewProps } from './react/xlsx/XlsxView'
@@ -16,6 +17,7 @@ export { StringsProvider, useStrings, resolveStrings, en, type Strings, type Str
 export { type ViewerController, createViewerController, useViewerState, type FormatCommand, type TextFormat, type ViewerState, type ViewerOutline, type OutlineItem } from './react/controller'
 export { FormatBar, OutlineList, SheetTabs, StatusText, ZoomBar } from './react/chrome'
 
+export { VERSION } from './about'
 export { DocumentClient, setDefaultWorker, type OpenOptions } from './core/worker/client'
 export { PasswordError, type PasswordErrorCode } from './core/filetype'
 export type { DocSource } from './core/source'
@@ -25,6 +27,7 @@ export type { FileKind } from './core/worker/protocol'
 export type * from './core/docx/types'
 export type * from './core/xlsx/types'
 export type { DrawingCorner, SheetDrawing } from './core/xlsx/drawings'
+export type { NoteBox } from './core/xlsx/comments'
 export type * from './core/pptx/types'
 
 export { startCollab, CollabHub, CollabSession, MemoryTransport, WebSocketTransport, type Collab, type CollabOptions, type CollabStatus, type Transport } from './collab'

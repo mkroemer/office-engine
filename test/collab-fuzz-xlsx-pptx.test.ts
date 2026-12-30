@@ -14,6 +14,7 @@
  *   FUZZ_JOINED=40                                              seeds of the run with both (the second test; 0: none)
  *   FUZZ_BASE=excel                                             XLSX: the runs start from the workbook with its numbers
  *                                                               written as Excel writes them (the third test does)
+ *   FUZZ_BASE=links                                             the runs with links among the actions (the fourth test)
  *
  * (DOCX: test/collab-fuzz-docx.test.ts on the same harness, and the timer-driven test/collab-docx.test.ts.) A failure prints the seed, the minimal action trace (delta debugging over
  * the events, deliveries and connection drops included) and the first differing part.
@@ -56,7 +57,7 @@ describe('collab fuzz xlsx/pptx', () => {
   for (const format of formats) {
     if (only && only !== format) continue
     // (another file to start from is the XLSX driver's)
-    const variant = format === 'xlsx' && base ? { base } : {}
+    const variant = base && (format === 'xlsx' || base === 'links') ? { base } : {}
     const seeds = one !== undefined ? [one] : Array.from({ length: nSeeds }, (_, i) => first + i)
     test(`${format}: ${seeds.length} seeds converge, replay and lose nothing (known bugs ${known ? JSON.stringify(known) : 'off'})`, async () => {
       const failures: string[] = []
@@ -96,6 +97,21 @@ describe('collab fuzz xlsx/pptx', () => {
       }
       if (failures.length) console.log(`${failures.length} of ${excel.length} seeds failed\n\n` + failures.slice(0, 8).join('\n\n'))
       expect(failures.length).toBe(0)
+    }, 600_000)
+
+    // Links put in, typed and taken off (#413) among everything else, on a file that has some.
+    const linked = one !== undefined || snapshots || saves || base ? [] : Array.from({ length: Math.ceil(nJoined / 2) }, (_, i) => first + i)
+    test.skipIf(!linked.length)(`${format}: ${linked.length} seeds with links among the actions`, async () => {
+      const failures: string[] = []
+      let put = 0
+      for (const seed of linked) {
+        const f = await runSeed(format, seed, { ops, known, snapshots: seed % 2 === 0, saves: seed % 2 === 0, base: 'links', onTrace: (t) => void (put += t.filter((l) => /\b(link|typed)\b/.test(l) && !/no (shape|text)|FAILED|refused/.test(l)).length) })
+        if (f) failures.push(formatFailure(env('FUZZ_NOSHRINK') ? f : await shrink(f)))
+      }
+      if (failures.length) console.log(`${failures.length} of ${linked.length} seeds failed\n\n` + failures.slice(0, 8).join('\n\n'))
+      expect(failures.length).toBe(0)
+      // (they do occur)
+      expect(put).toBeGreaterThan(linked.length * 3)
     }, 600_000)
   }
 

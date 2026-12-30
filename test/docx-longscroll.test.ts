@@ -257,3 +257,19 @@ describe('a document longer than its box scrolls over', () => {
     expect(m.off).toBe(0)
   })
 })
+
+describe('a document that grows under a box at its end (rows still coming in)', () => {
+  test('is told, and settling puts the box where it can go on without moving the place', () => {
+    const m = new ScrollMap()
+    m.fit(MAX_Y, MAX_TOP, VIEW, 1)
+    m.scrolled(MAX_TOP, true)
+    const y = m.at()
+    expect(m.stuck(true)).toBe(false)
+    m.fit(MAX_Y * 2, MAX_TOP, VIEW, 1)
+    expect(m.stuck(true)).toBe(true)
+    const top = m.settle()!
+    expect(top).toBeLessThan(MAX_TOP)
+    expect(m.at(top)).toBe(y)
+    expect(m.stuck(false)).toBe(false)
+  })
+})

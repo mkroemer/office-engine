@@ -4,6 +4,7 @@
  * disagrees with itself, so such an edit is refused before it changes anything. Every edit asks here, and only here:
  * what is an edit's own to say is only which cells it writes, merges or moves.
  */
+import { dataTablesOf } from './datatable'
 import type { PivotInfo, TableInfo } from './formula'
 import { ARRAY_MERGE, ARRAY_PART, ARRAY_SORT, PIVOT_PART, PIVOT_WHOLE, TABLE_HEADER, TABLE_MERGE, type CellInput, type Range } from './types'
 import { colAt, MAX_COL, T_EMPTY, type SheetData } from './workbook'
@@ -94,6 +95,12 @@ export function* arraysOf(d: SheetData): Generator<[number, Range]> {
   for (const [key, rg] of d.arrays) if ((rg.r1 > rg.r0 || rg.c1 > rg.c0) && !d.dynamic.has(key) && d.formulas.has(key)) yield [key, rg]
 }
 
+/** the ranges that are one formula: the arrays, and the what-if data tables */
+function* blocksOf(d: SheetData): Generator<Range> {
+  for (const [, rg] of arraysOf(d)) yield rg
+  for (const { range } of dataTablesOf(d)) yield range
+}
+
 /**
  * The array formulas a change writes over, so that they are no more (by the key of their formula's cell). `changed`:
  * the cells it gives another content than they hold, the rest of what it writes does not count. `formula`: whether
@@ -114,12 +121,13 @@ export function writtenOver(d: SheetData, changed: number[], formula: (key: numb
   return out
 }
 
-/** of `cells`, those that hold a result of an array formula over several cells or of a pivot table: not for a replacement */
+/** of `cells`, those that hold a result of an array formula over several cells, of a data table or of a pivot table: not for a replacement */
 export function resultsAmong(d: SheetData, sheet: string, cells: { r: number; c: number }[], pivots: PivotInfo[]): Set<number> {
   const keys = Float64Array.from(cells, ({ r, c }) => r * MAX_COL + c).sort()
   const out = new Set<number>()
   // (the formula of an array is its own, not a result: it is skipped, or replaced in, as any formula)
   for (const [key, rg] of arraysOf(d)) for (const i of inside(keys, rg)) if (keys[i] !== key) out.add(keys[i])
+  for (const { range } of dataTablesOf(d)) for (const i of inside(keys, range)) out.add(keys[i])
   for (const p of pivots) if (p.sheet === sheet) for (const i of inside(keys, p)) out.add(keys[i])
   return out
 }
@@ -164,7 +172,7 @@ export function cutBy(d: SheetData, sheet: string, edit: CellEdit, tables: Table
     // rows inserted inside a structure split it (before its first one they move it, after its last they miss it)
     const splits = (rg: Range) => at > span(rg)[0] && at <= span(rg)[1]
     const takes = (rg: Range) => span(rg)[0] < at - n && span(rg)[1] >= at
-    for (const [, rg] of arraysOf(d)) {
+    for (const rg of blocksOf(d)) {
       // (deleted with all its cells, the formula goes with them: that is no part of it)
       if (n > 0 ? splits(rg) : takes(rg) && !(span(rg)[0] >= at && span(rg)[1] < at - n)) return ARRAY_PART
     }
@@ -177,7 +185,7 @@ export function cutBy(d: SheetData, sheet: string, edit: CellEdit, tables: Table
     // (nor is it sorted into the data)
     if (edit.kind === 'sort' && edit.range.r1 > edit.range.r0 && tables.some((t) => t.sheet === sheet && t.headers && hit({ ...t, r1: t.r0 }))) return TABLE_HEADER
     // (its cells are not cells to move or to join, all of them together neither)
-    for (const [, rg] of arraysOf(d)) if (hit(rg)) return edit.kind === 'merge' ? ARRAY_MERGE : ARRAY_SORT
+    for (const rg of blocksOf(d)) if (hit(rg)) return edit.kind === 'merge' ? ARRAY_MERGE : ARRAY_SORT
     const R = edit.range
     const pivot = mine.find(hit)
     if (pivot) return pivot.r0 >= R.r0 && pivot.r1 <= R.r1 && pivot.c0 >= R.c0 && pivot.c1 <= R.c1 ? PIVOT_WHOLE : PIVOT_PART
@@ -185,11 +193,11 @@ export function cutBy(d: SheetData, sheet: string, edit: CellEdit, tables: Table
   }
   if (edit.kind === 'cells' && !edit.cells.length) return undefined
   // (no structure to reach: the cells of a large edit are not gathered for nothing)
-  if (!mine.length && arraysOf(d).next().done) return undefined
+  if (!mine.length && blocksOf(d).next().done) return undefined
   let reach: Reach
   if (edit.kind === 'cells') reach = listed(edit.cells)
   else reach = written(edit.range, edit.kept)
-  for (const [, rg] of arraysOf(d)) if (reach(rg) === 'part') return ARRAY_PART
+  for (const rg of blocksOf(d)) if (reach(rg) === 'part') return ARRAY_PART
   for (const p of mine) {
     const how = reach(p)
     if (how !== 'none') return how === 'whole' ? PIVOT_WHOLE : PIVOT_PART

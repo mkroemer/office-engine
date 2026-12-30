@@ -7,23 +7,36 @@
 import type { Font } from '../font/font'
 import { isCidKeyed, subsetFont, toUnicodeCMap, type FontSubset } from '../font/subset'
 import { decodeGif, decodePng, jpegInfo, sniffImage, type Pixels } from '../draw/image'
+import { pictureInfo } from '../picture'
 import { apply, invert, multiply, IDENTITY } from '../draw/path'
 import { glyphTexts } from '../draw/glyphs'
 import { isBold, stdChar, stdWidth } from '../draw/stdfont'
 import { isHidden } from '../font/text'
-import type { DrawItem, ImageData, Matrix, Page, Paint, Rgba, Seg, StdFont, Stop } from '../draw/types'
+import { isRtlCp } from '../bidi'
+import { isPlatformFont, type DrawItem, type ImageData, type Matrix, type Page, type Paint, type PlatformFont, type Rgba, type Seg, type StdFont, type Stop, type TagNode } from '../draw/types'
+import { Structure, type Marks } from './structure'
 
 export interface PdfOptions {
   /** the document's title (the file's metadata) */
   title?: string
   author?: string
   subject?: string
+  keywords?: string
+  /** the language of the text, a BCP 47 tag */
+  lang?: string
   /** the program that made the document (default "office-engine") */
   producer?: string
   /** a bookmark for each page that has a title (default true) */
   outline?: boolean
   /** told of what could not be drawn as it is (a picture of a format that is not read, a font that may not be embedded) */
   onWarning?: (text: string) => void
+  /**
+   * A JPEG is drawn with its EXIF turn done, as a browser shows it: for the pages of a Markdown or HTML file or a mail.
+   * Office does not do it, and it is not done unless asked.
+   */
+  turnPhotos?: boolean
+  /** told of a font file that is not embedded after all (its license, or a damaged file): its text is in Helvetica */
+  onRefused?: (font: Font) => void
 }
 
 /** px (1/96 in) to points */
@@ -77,10 +90,39 @@ async function deflate(data: Uint8Array): Promise<Uint8Array> {
   return new Uint8Array(await new Response(stream).arrayBuffer())
 }
 
+/** objects in one object stream */
+const PACK = 200
+
+function joined(chunks: Uint8Array[]): Uint8Array<ArrayBuffer> {
+  let size = 0
+  for (const c of chunks) size += c.length
+  const out = new Uint8Array(size)
+  size = 0
+  for (const c of chunks) out.set(c, size), (size += c.length)
+  return out
+}
+
+/** some item of a page names a node of a structure */
+const tagged = (items: DrawItem[]): boolean => items.some((it) => !!it.tag || (it.t === 'group' && tagged(it.items)))
+
+const firstTag = (items: DrawItem[]): TagNode | undefined => {
+  for (const it of items) {
+    const t = it.tag ?? (it.t === 'group' ? firstTag(it.items) : undefined)
+    if (t) return t
+  }
+}
+
 const latin1 = (s: string): Uint8Array => {
   const b = new Uint8Array(s.length)
   for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i)
   return b
+}
+
+/** a glyph drawn for `chars`; `at`: the number of its first copy in the subset */
+interface Split {
+  glyph: number
+  chars: string[]
+  at: number
 }
 
 interface FontUse {
@@ -89,6 +131,10 @@ interface FontUse {
   whole?: boolean
   /** glyph → the text it stands for (the first glyph of a cluster carries it) */
   glyphs: Map<number, string>
+  /** right-to-left glyphs that stand for several characters, set with a glyph for each (see `splitKey`) */
+  split: Map<string, Split>
+  /** the widths of the copies made for those (1000 to the em), in the order of the copies */
+  copied?: number[]
   /** the subset, once every page's glyphs are known */
   sub?: FontSubset
 }
@@ -117,6 +163,9 @@ class PdfWriter {
   private warned = new Set<string>()
 
   constructor(private opts: PdfOptions) {}
+
+  /** the structure of a tagged file: pages whose items name their nodes (`DrawItem.tag`) */
+  private struct?: Structure
 
   private warn(text: string) {
     if (this.warned.has(text)) return
@@ -150,18 +199,35 @@ class PdfWriter {
     const tree = this.alloc()
     // the glyphs every font draws, before any page is written: pages name the subsets' glyphs
     for (const p of pages) this.collect(p.items)
+    if (pages.some((p) => tagged(p.items))) this.struct = new Structure()
     for (const [font, use] of this.fonts) {
       if (this.refused.has(font)) continue
       try {
+        // a right-to-left glyph of several characters, then a blank one for every further character of it. Where no copies
+        // can be made (the whole font, or one without a space), such a glyph keeps all its characters
+        const blank = font.fsType & 0x0100 ? 0 : font.glyphOf(0x20)
+        if (!blank) {
+          for (const { glyph, chars } of use.split.values()) if (!use.glyphs.get(glyph)) use.glyphs.set(glyph, chars.join(''))
+          use.split.clear()
+        }
         if (font.fsType & 0x0100) {
           // the license allows the whole font only: its glyphs as they are
           if (isCidKeyed(font)) throw new Error('it may not be subset, and its glyphs are not its characters')
-          use.sub = { bytes: font.sfnt(), glyphs: new Map([0, ...use.glyphs.keys()].map((g) => [g, g])), outlines: font.outlines }
+          use.sub = { bytes: font.sfnt(), glyphs: new Map([0, ...use.glyphs.keys()].map((g) => [g, g])), copies: 0, outlines: font.outlines }
           use.whole = true
-        } else use.sub = subsetFont(font, use.glyphs.keys())
+        } else {
+          const copies = [...use.split.values()].flatMap(({ glyph, chars }) => [glyph, ...Array<number>(chars.length - 1).fill(blank)])
+          use.sub = subsetFont(font, copies.length ? [...use.glyphs.keys(), blank] : use.glyphs.keys(), [], copies)
+          use.copied = []
+          for (const entry of use.split.values()) {
+            entry.at = use.sub.copies + use.copied.length
+            for (let i = 0; i < entry.chars.length; i++) use.copied.push((font.advanceOf(entry.glyph) * (1000 / font.unitsPerEm)) / entry.chars.length)
+          }
+        }
       } catch (e) {
         // a damaged font (or one that cannot be embedded whole) takes its text to Helvetica, not the file down
         this.refused.add(font)
+        this.opts.onRefused?.(font)
         this.warn(`The font ${font.names.family} could not be embedded (${(e as Error).message}): its text is set in Helvetica`)
       }
     }
@@ -175,9 +241,10 @@ class PdfWriter {
       const content = this.alloc()
       const W = page.w * PT
       const H = page.h * PT
-      const ctx: Ctx = { ops: [], m: [PT, 0, 0, -PT, 0, H], base: IDENTITY, page: [W, H], links: [], res: new Set() }
+      const ctx: Ctx = { ops: [], m: [PT, 0, 0, -PT, 0, H], base: IDENTITY, page: [W, H], links: [], res: new Set(), ...(this.struct ? { marks: this.struct.page(pi, ref) } : {}) }
       ctx.ops.push(`${n(PT)} 0 0 ${n(-PT)} 0 ${n(H)} cm`)
       await this.items(page.items, ctx)
+      ctx.marks?.mark(ctx.ops, null, true)
       await this.stream(content, '', latin1(ctx.ops.join('\n')))
       const annots: number[] = []
       for (const l of ctx.links) {
@@ -189,10 +256,13 @@ class PdfWriter {
           action = `/Dest[${kids[l.dest.page]} 0 R/XYZ null ${n((to.h - Math.max(0, Math.min(to.h, l.dest.y ?? 0))) * PT)} null]`
         } else action = `/A<</S/URI/URI${uriString(l.url)}>>`
         const a = this.alloc()
-        this.set(a, `<</Type/Annot/Subtype/Link/Rect[${l.rect.map(n).join(' ')}]/Border[0 0 0]${action}>>`)
+        // (a tagged link's annotation is in its node, and says where it goes)
+        const at = l.tag && this.struct ? this.struct.link(l.tag, a, pi, ref) : undefined
+        const tags = at === undefined ? '' : `/StructParent ${pages.length + at}/Contents ${pdfString(l.dest ? `Page ${l.dest.page + 1}` : l.url)}`
+        this.set(a, `<</Type/Annot/Subtype/Link/Rect[${l.rect.map(n).join(' ')}]/Border[0 0 0]${action}${tags}>>`)
         annots.push(a)
       }
-      this.set(ref, `<</Type/Page/Parent ${tree} 0 R/MediaBox[0 0 ${n(W)} ${n(H)}]/Resources ${this.resources(ctx.res)}/Contents ${content} 0 R${annots.length ? `/Annots[${annots.map((a) => `${a} 0 R`).join(' ')}]` : ''}>>`)
+      this.set(ref, `<</Type/Page/Parent ${tree} 0 R/MediaBox[0 0 ${n(W)} ${n(H)}]/Resources ${this.resources(ctx.res)}/Contents ${content} 0 R${this.struct ? `/StructParents ${pi}/Tabs/S` : ''}${annots.length ? `/Annots[${annots.map((a) => `${a} 0 R`).join(' ')}]` : ''}>>`)
       if (page.outline) {
         for (const o of page.outline) {
           if (o.title) outline.push({ title: o.title, level: Math.min(9, Math.max(0, Math.floor(o.level) || 0)), page: ref, top: (page.h - Math.max(0, Math.min(page.h, o.y ?? 0))) * PT })
@@ -234,13 +304,100 @@ class PdfWriter {
       this.set(root, `<</Type/Outlines/First ${top.kids[0].ref} 0 R/Last ${top.kids[top.kids.length - 1].ref} 0 R/Count ${count(top)}>>`)
       outlines = `/Outlines ${root} 0 R/PageMode/UseOutlines`
     }
-    this.set(catalog, `<</Type/Catalog/Pages ${tree} 0 R${outlines}>>`)
+    // (a reader's window then shows the title, not the file's name)
+    const shown = this.opts.title ? '/ViewerPreferences<</DisplayDocTitle true>>' : ''
+    const lang = this.opts.lang ? `/Lang ${pdfString(this.opts.lang)}` : ''
+    const structure = this.struct ? `/MarkInfo<</Marked true>>/StructTreeRoot ${this.structTree(pages.length)} 0 R` : ''
+    this.set(catalog, `<</Type/Catalog/Pages ${tree} 0 R${outlines}${lang}${shown}${structure}>>`)
     const info = this.alloc()
     const d = new Date()
     const date = `D:${d.getUTCFullYear()}${[d.getUTCMonth() + 1, d.getUTCDate(), d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds()].map((v) => String(v).padStart(2, '0')).join('')}Z`
-    const meta: [string, string | undefined][] = [['Title', this.opts.title], ['Author', this.opts.author], ['Subject', this.opts.subject], ['Producer', this.opts.producer ?? 'office-engine']]
+    const meta: [string, string | undefined][] = [['Title', this.opts.title], ['Author', this.opts.author], ['Subject', this.opts.subject], ['Keywords', this.opts.keywords], ['Producer', this.opts.producer ?? 'office-engine']]
     this.set(info, `<<${meta.filter(([, v]) => v).map(([k, v]) => `/${k} ${pdfString(v!)}`).join('')}/CreationDate(${date})>>`)
-    return this.file(catalog, info)
+    return this.struct ? this.packedFile(catalog, info) : this.file(catalog, info)
+  }
+
+  /** the structure tree's objects, the number of its root; they are many and small, and are written packed */
+  private structTree(pages: number): number {
+    return this.struct!.write(
+      pages,
+      () => this.alloc(),
+      (ref, body) => {
+        this.set(ref, body)
+        this.packed.add(ref)
+      },
+      pdfString,
+    )
+  }
+
+  /** objects that go into compressed object streams */
+  private packed = new Set<number>()
+
+  /** the file with its packed objects in object streams, and so with a cross-reference stream for its table */
+  private async packedFile(catalog: number, info: number): Promise<Uint8Array<ArrayBuffer>> {
+    const all = [...this.packed]
+    /** of each packed object, its stream and its place in it */
+    const inStream = new Map<number, [number, number]>()
+    for (let i = 0; i < all.length; i += PACK) {
+      const refs = all.slice(i, i + PACK)
+      const stream = this.alloc()
+      let at = 0
+      let index = ''
+      const bodies: Uint8Array[] = []
+      refs.forEach((r, k) => {
+        const body = this.objects[r]!
+        index += `${r} ${at} `
+        at += body.length + 1
+        bodies.push(body)
+        inStream.set(r, [stream, k])
+        this.objects[r] = undefined
+      })
+      const data = new Uint8Array(index.length + at)
+      data.set(latin1(index))
+      let to = index.length
+      for (const b of bodies) {
+        data.set(b, to)
+        data[to + b.length] = 0x0a
+        to += b.length + 1
+      }
+      await this.stream(stream, `/Type/ObjStm/N ${refs.length}/First ${index.length}`, data)
+    }
+    const xref = this.alloc()
+    const chunks: Uint8Array[] = [latin1('%PDF-1.7\n%\xe2\xe3\xcf\xd3\n')]
+    let at = chunks[0].length
+    /** an entry of seven bytes: its type, an offset or a stream's number, a place in the stream */
+    const table = new Uint8Array(this.objects.length * 7)
+    const entry = (i: number, type: number, a: number, b: number) => {
+      const v = new DataView(table.buffer, i * 7, 7)
+      v.setUint8(0, type)
+      v.setUint32(1, a)
+      v.setUint16(5, b)
+    }
+    entry(0, 0, 0, 65535)
+    for (let i = 1; i < xref; i++) {
+      const at_ = inStream.get(i)
+      if (at_) {
+        entry(i, 2, at_[0], at_[1])
+        continue
+      }
+      const body = this.objects[i] ?? latin1('null')
+      const open = latin1(`${i} 0 obj\n`)
+      const close = latin1('\nendobj\n')
+      entry(i, 1, at, 0)
+      chunks.push(open, body, close)
+      at += open.length + body.length + close.length
+    }
+    entry(xref, 1, at, 0)
+    // (each row as its difference from the one above, PNG's "Up": offsets and places run on, and pack to a tenth)
+    const rows = new Uint8Array(this.objects.length * 8)
+    for (let i = 0; i < table.length; i++) {
+      const row = Math.floor(i / 7)
+      rows[row * 8] = 2
+      rows[row * 8 + 1 + (i % 7)] = table[i] - (table[i - 7] ?? 0)
+    }
+    await this.stream(xref, `/Type/XRef/Size ${this.objects.length}/W[1 4 2]/Root ${catalog} 0 R/Info ${info} 0 R/DecodeParms<</Predictor 12/Columns 7>>`, rows)
+    chunks.push(latin1(`${xref} 0 obj\n`), this.objects[xref]!, latin1(`\nendobj\nstartxref\n${at}\n%%EOF\n`))
+    return joined(chunks)
   }
 
   private file(catalog: number, info: number): Uint8Array<ArrayBuffer> {
@@ -260,12 +417,7 @@ class PdfWriter {
     for (let i = 1; i < offsets.length; i++) xref += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`
     xref += `trailer\n<</Size ${this.objects.length}/Root ${catalog} 0 R/Info ${info} 0 R>>\nstartxref\n${at}\n%%EOF\n`
     chunks.push(latin1(xref))
-    let size = 0
-    for (const c of chunks) size += c.length
-    const out = new Uint8Array(size)
-    size = 0
-    for (const c of chunks) out.set(c, size), (size += c.length)
-    return out
+    return joined(chunks)
   }
 
   // ---- what the pages use -----------------------------------------------------
@@ -275,17 +427,30 @@ class PdfWriter {
       if (it.t === 'group') this.collect(it.items)
       else if (it.t === 'text' && typeof it.font !== 'string') {
         const font = it.font
+        if (isPlatformFont(font)) {
+          this.warn(`Text in a font of the platform (${font.css}) cannot be embedded: it is set in Helvetica`)
+          continue
+        }
         if (!this.refused.has(font) && (!font.embeddable || font.fsType & 0x0200)) {
           this.refused.add(font)
+          this.opts.onRefused?.(font)
           this.warn(`The font ${font.names.family} may not be embedded${font.embeddable ? ' but as bitmaps' : ''}: its text is set in Helvetica`)
         }
         if (this.refused.has(font)) continue
         let use = this.fonts.get(font)
-        if (!use) this.fonts.set(font, (use = { name: `F${this.fonts.size + this.std.size + 1}`, glyphs: new Map() }))
+        if (!use) this.fonts.set(font, (use = { name: `F${this.fonts.size + this.std.size + 1}`, glyphs: new Map(), split: new Map() }))
         // the first glyph of a cluster stands for its characters (several for a ligature), the others for none
         const { glyphs, texts } = seen(it)
         glyphs.forEach((g, i) => {
-          if (!use.glyphs.get(g)) use.glyphs.set(g, texts[i])
+          const chars = severalRtl(texts[i])
+          if (chars) {
+            use.split.set(splitKey(g, texts[i]), { glyph: g, chars, at: 0 })
+            // (in the subset, with no text of its own: a text drawn with it elsewhere gives it one)
+            if (!use.glyphs.has(g)) use.glyphs.set(g, '')
+            return
+          }
+          // (a soft hyphen that is drawn is the glyph of the hyphen: it stands for that one in the rest of the text)
+          if (!use.glyphs.get(g)) use.glyphs.set(g, texts[i] === '\u00ad' ? '-' : texts[i])
         })
       }
     }
@@ -356,6 +521,10 @@ class PdfWriter {
       )
       // widths of the subset's glyphs, in order
       const widths: [number, number][] = [...sub.glyphs].map(([old, now]) => [now, font.advanceOf(old) * k] as [number, number]).sort((a, b) => a[0] - b[0])
+      /** the texts of the copies: of a split glyph's, the last character first, as they are seen from the left */
+      const copied: [number, string][] = []
+      for (const { chars, at } of use.split.values()) for (let i = 0; i < chars.length; i++) copied.push([at + i, chars[chars.length - 1 - i]])
+      for (const [i] of copied) widths.push([i, use.copied![i - sub.copies]])
       const W: string[] = []
       for (let i = 0; i < widths.length; ) {
         let j = i
@@ -369,7 +538,8 @@ class PdfWriter {
         `<</Type/Font/Subtype/${cff ? 'CIDFontType0' : 'CIDFontType2'}/BaseFont${pdfName(base)}/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/FontDescriptor ${desc} 0 R/DW ${n(font.advanceOf(0) * k)}/W[${W.join('')}]${cff ? '' : '/CIDToGIDMap/Identity'}>>`,
       )
       const toUni = this.alloc()
-      await this.stream(toUni, '', latin1(unescape(encodeURIComponent(toUnicodeCMap([...use.glyphs].map(([g, text]) => [sub.glyphs.get(g)!, text] as [number, string]))))))
+      const texts = [...use.glyphs].map(([g, text]) => [sub.glyphs.get(g)!, text] as [number, string])
+      await this.stream(toUni, '', latin1(unescape(encodeURIComponent(toUnicodeCMap([...texts, ...copied])))))
       this.set(ref, `<</Type/Font/Subtype/Type0/BaseFont${pdfName(base)}/Encoding/Identity-H/DescendantFonts[${cid} 0 R]/ToUnicode ${toUni} 0 R>>`)
     }
     for (const [font, use] of this.std) {
@@ -388,25 +558,46 @@ class PdfWriter {
   }
 
   private async item(it: DrawItem, ctx: Ctx) {
+    // what is drawn is marked as its node's content, or as decoration
+    if (it.t === 'path' || it.t === 'text' || it.t === 'image') ctx.marks?.mark(ctx.ops, it.tag ?? null)
     switch (it.t) {
       case 'path':
         return this.path(it, ctx)
       case 'text':
-        return this.text(it, ctx)
+        return it.echo ? this.echo(it, ctx) : this.text(it, ctx)
       case 'image':
         return this.image(it, ctx)
       case 'link': {
         const pts = [apply(ctx.m, it.x, it.y), apply(ctx.m, it.x + it.w, it.y), apply(ctx.m, it.x, it.y + it.h), apply(ctx.m, it.x + it.w, it.y + it.h)]
         const xs = pts.map((p) => p[0])
         const ys = pts.map((p) => p[1])
-        ctx.links.push({ rect: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)], url: it.url, ...(it.dest ? { dest: it.dest } : {}) })
+        ctx.links.push({ rect: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)], url: it.url, ...(it.dest ? { dest: it.dest } : {}), ...(it.tag ? { tag: it.tag } : {}) })
         return
       }
       case 'group': {
-        if (!it.items.length) return
-        if (it.opacity === undefined || it.opacity >= 1) {
+        if (!it.items.length) {
+          // (a picture that is not drawn: an empty sequence in its figure, and the box it would have stood in)
+          if (!it.tag || !ctx.marks) return
+          ctx.marks.mark(ctx.ops, it.tag)
+          const at = it.clip?.flatMap((s) => (s.k === 'Z' ? [] : [apply(ctx.m, s.x, s.y)]))
+          if (at?.length) this.struct!.box(it.tag, [Math.min(...at.map((p) => p[0])), Math.min(...at.map((p) => p[1])), Math.max(...at.map((p) => p[0])), Math.max(...at.map((p) => p[1]))].map(n).join(' '))
+          ctx.marks.mark(ctx.ops, null, true)
+          return
+        }
+        const solid = it.opacity === undefined || it.opacity >= 1
+        // a group of one node is one marked sequence around it; one of several marks inside (a sequence does not
+        // cross the q and Q of the group), but a transparent group, drawn as one picture, is its first node's
+        const marks = ctx.marks
+        const own = it.tag ?? (solid ? undefined : firstTag(it.items))
+        if (own) marks?.mark(ctx.ops, own)
+        else marks?.mark(ctx.ops, null, true)
+        const within = own ? undefined : marks
+        if (solid) {
           ctx.ops.push('q')
+          ctx.marks = within
           await this.groupBody(it, ctx)
+          ctx.marks?.mark(ctx.ops, null, true)
+          ctx.marks = marks
           ctx.ops.push('Q')
           return
         }
@@ -418,8 +609,9 @@ class PdfWriter {
         if (!form) return
         const { name, ref } = form
         ctx.res.add(`X ${name} ${ref}`)
+        if (!own) marks?.mark(ctx.ops, null)
         ctx.ops.push('q')
-        this.alpha(ctx, it.opacity, it.opacity)
+        this.alpha(ctx, it.opacity!, it.opacity!)
         ctx.ops.push(`/${name} Do`, 'Q')
         return
       }
@@ -518,6 +710,28 @@ class PdfWriter {
 
   private patterns = 0
 
+  /**
+   * Text that is only a look of other text (its shadow): a rectangle filled with a pattern that holds the glyphs. No
+   * reader takes what a pattern draws for text, so a search and a copy have it once. (An empty ActualText is not known
+   * to every reader, pdf.js among them.)
+   */
+  private async echo(item: Extract<DrawItem, { t: 'text' }>, ctx: Ctx) {
+    const back = invert(ctx.base)
+    if (!back) return
+    const inner: Ctx = { ops: [], m: ctx.m, base: ctx.m, page: ctx.page, links: [], res: new Set() }
+    this.text(item, inner)
+    if (!inner.ops.length) return
+    // (room for what hangs out of the letters' own boxes)
+    const room = item.size * 2
+    const w = item.advances.reduce((a, b) => a + b, 0) + room * 2
+    const [x, y, h] = [item.x - room, item.y - room, room * 2]
+    const ref = this.alloc()
+    const name = `P${++this.patterns}`
+    await this.stream(ref, `/Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[${[x, y, x + w, y + h].map(n).join(' ')}]/XStep ${n(w)}/YStep ${n(h)}/Matrix[${multiply(ctx.m, back).map(nm).join(' ')}]/Resources ${this.resources(inner.res)}`, latin1(inner.ops.join('\n')))
+    ctx.res.add(`P ${name} ${ref}`)
+    ctx.ops.push('q', `/Pattern cs /${name} scn`, `${[x, y, w, h].map(n).join(' ')} re f`, 'Q')
+  }
+
   /** the gradient's alphas as a soft mask, made current: a mask of the same shading in gray */
   private async gradientMask(ctx: Ctx, p: Exclude<Paint, { t: 'color' }>, clip: string) {
     const inner: Ctx = { ops: [], m: ctx.m, base: ctx.m, page: ctx.page, links: [], res: new Set() }
@@ -590,8 +804,8 @@ class PdfWriter {
 
   private text(item: Extract<DrawItem, { t: 'text' }>, ctx: Ctx) {
     const { texts, ...it } = seen(item)
-    if (!it.glyphs.length || it.fill.a <= 0) return
-    if (typeof it.font !== 'string' && this.refused.has(it.font)) return this.stdText(asStd(it, texts), ctx)
+    if (!it.glyphs.length || (it.fill.a <= 0 && !it.outline && !it.paint)) return
+    if (typeof it.font !== 'string' && (isPlatformFont(it.font) || this.refused.has(it.font))) return this.stdText(asStd(it, texts), ctx)
     if (typeof it.font === 'string') return this.stdText(it as StdText, ctx)
     const use = this.fonts.get(it.font)!
     const ref = this.fontRef(use.name)
@@ -600,9 +814,17 @@ class PdfWriter {
     const k = it.size / font.unitsPerEm
     // a glyph stands for one text in the whole file: where this text has it stand for another (a ligature of the font
     // and the one character U+FB01), the text is given as it is
-    const actual = it.glyphs.length < item.glyphs.length || it.glyphs.some((g, i) => use.glyphs.get(g) !== texts[i])
+    const actual = it.glyphs.length < item.glyphs.length || it.glyphs.some((g, i) => !use.split.has(splitKey(g, texts[i])) && use.glyphs.get(g) !== texts[i])
     if (actual) ctx.ops.push(`/Span<</ActualText ${pdfString(it.text)}>>BDC`)
-    this.glyphText(it, ctx, use.name, (g) => (use.sub!.glyphs.get(g) ?? 0).toString(16).padStart(4, '0'), (g) => font.advanceOf(g) * k)
+    // (the split glyphs are numbers below zero from here on: each copy its own)
+    const set = use.split.size ? parted(it, texts, use.split) : it
+    this.glyphText(
+      set,
+      ctx,
+      use.name,
+      (g) => (g < 0 ? -1 - g : (use.sub!.glyphs.get(g) ?? 0)).toString(16).padStart(4, '0'),
+      (g) => (g < 0 ? (use.copied![-1 - g - use.sub!.copies] * it.size) / 1000 : font.advanceOf(g) * k),
+    )
     if (actual) ctx.ops.push('EMC')
   }
 
@@ -617,11 +839,32 @@ class PdfWriter {
   /** the glyphs as one TJ, each moved from where the font's width puts it to where the layout did */
   private glyphText(it: Extract<DrawItem, { t: 'text' }>, ctx: Ctx, font: string, code: (g: number) => string, width: (g: number) => number) {
     const ops = ctx.ops
-    ops.push('q')
-    if (it.fill.a < 1) this.alpha(ctx, it.fill.a, it.fill.a)
-    ops.push(`${rgb(it.fill)} rg`)
     const syn = it.synthetic
-    if (syn?.bold) ops.push(`${rgb(it.fill)} RG`, `${n(it.size * 0.03)} w`, '2 Tr')
+    const line = it.outline
+    if (it.paint) {
+      // the gradient painted through the glyphs as a clip
+      ops.push('q')
+      this.glyphs(it, ctx, font, code, width, 7)
+      ops.push(`/${this.shading(ctx, it.paint)} sh`, 'Q')
+      if (!line) return
+    }
+    ops.push('q')
+    const filled = !it.paint && it.fill.a > 0
+    const alpha = filled ? it.fill.a : (line?.color.a ?? it.fill.a)
+    if (alpha < 1) this.alpha(ctx, alpha, alpha)
+    if (filled) ops.push(`${rgb(it.fill)} rg`)
+    // (an outline over the fill; else a bold the file has no font for is the fill's color drawn along the edges)
+    if (line) ops.push(`${rgb(line.color)} RG`, `${n(line.width)} w`, '1 j')
+    else if (syn?.bold) ops.push(`${rgb(it.fill)} RG`, `${n(it.size * 0.03)} w`)
+    this.glyphs(it, ctx, font, code, width, line ? (filled ? 2 : 1) : syn?.bold ? 2 : 0)
+    ops.push('Q')
+  }
+
+  /** the text object of `it`, in the rendering mode `mode` (0 filled, 1 stroked, 2 both, 7 a clip) */
+  private glyphs(it: Extract<DrawItem, { t: 'text' }>, ctx: Ctx, font: string, code: (g: number) => string, width: (g: number) => number, mode: number) {
+    const ops = ctx.ops
+    const syn = it.synthetic
+    if (mode) ops.push(`${mode} Tr`)
     const skew = syn?.italic ? 0.21 : 0
     ops.push('BT', `/${font} ${n(it.size)} Tf`)
     const placed = it.dx?.some((v) => v) || it.dy?.some((v) => v)
@@ -647,7 +890,7 @@ class PdfWriter {
       if (run) tj += `<${run}>`
       ops.push(`[${tj}] TJ`)
     }
-    ops.push('ET', 'Q')
+    ops.push('ET')
   }
 
   private async image(it: Extract<DrawItem, { t: 'image' }>, ctx: Ctx) {
@@ -656,15 +899,15 @@ class PdfWriter {
     if (!xo) return
     ctx.res.add(`X ${xo.name} ${xo.ref}`)
     ctx.ops.push('q')
-    if (it.opacity !== undefined && it.opacity < 1) this.alpha(ctx, it.opacity, it.opacity)
-    ctx.ops.push(`${nm(it.w)} 0 0 ${nm(-it.h)} ${nm(it.x)} ${nm(it.y + it.h)} cm`, `/${xo.name} Do`, 'Q')
+    if (it.opacity !== undefined && it.opacity < 1) this.alpha(ctx, it.opacity!, it.opacity!)
+    ctx.ops.push(`${placed(it, xo.turn).map(nm).join(' ')} cm`, `/${xo.name} Do`, 'Q')
   }
 
-  private async xobject(img: ImageData): Promise<{ name: string; ref: number } | null> {
+  private async xobject(img: ImageData): Promise<{ name: string; ref: number; turn?: number } | null> {
     const key = img.key ?? img.bytes
     const known = this.images.get(key)
     if (known !== undefined) return known
-    let out: { name: string; ref: number } | null = null
+    let out: { name: string; ref: number; turn?: number } | null = null
     const kind = sniffImage(img.bytes)
     try {
       if (kind === 'jpeg') {
@@ -675,7 +918,7 @@ class PdfWriter {
           const decode = info.components === 4 && info.adobe ? '/Decode[1 0 1 0 1 0 1 0]' : ''
           await this.stream(ref, `/Type/XObject/Subtype/Image/Width ${info.w}/Height ${info.h}/ColorSpace/${cs}/BitsPerComponent 8${decode}/Filter/DCTDecode`, img.bytes, false)
           // (DCTDecode named in the dictionary: the bytes are the JPEG as it is)
-          out = { name: `Im${this.images.size + 1}`, ref }
+          out = { name: `Im${this.images.size + 1}`, ref, ...(this.opts.turnPhotos ? { turn: pictureInfo(img.bytes)?.orientation } : {}) }
         }
       } else if (kind === 'png' || kind === 'gif') {
         const px = kind === 'png' ? await decodePng(img.bytes) : decodeGif(img.bytes)
@@ -702,6 +945,56 @@ class PdfWriter {
   }
 }
 
+/**
+ * The matrix that puts an image (the unit square, its first row at the top) into the box of `it`: as stored, or with the
+ * EXIF orientation `turn` done.
+ */
+function placed(it: { x: number; y: number; w: number; h: number }, turn = 1): number[] {
+  /** where the stored point at `u` across, `v` down is seen, as shares of the box */
+  const seen = (u: number, v: number): [number, number] =>
+    ([[u, v], [1 - u, v], [1 - u, 1 - v], [u, 1 - v], [v, u], [1 - v, u], [1 - v, 1 - u], [v, 1 - u]] as [number, number][])[turn - 1] ?? [u, v]
+  const at = ([x, y]: [number, number]) => [it.x + x * it.w, it.y + y * it.h]
+  // (the unit square's origin is the image's bottom left)
+  const o = at(seen(0, 1))
+  const right = at(seen(1, 1))
+  const up = at(seen(0, 0))
+  return [right[0] - o[0], right[1] - o[1], up[0] - o[0], up[1] - o[1], o[0], o[1]]
+}
+
+/**
+ * The characters of a glyph that stands for several of a right-to-left script (the lam-alef ligature, a letter with its
+ * mark composed). Readers do not agree on the order of such a text: one that reorders what it reads (pdf.js) turns the
+ * characters of one glyph round with the line, one that places glyphs (PDFKit) does not. A glyph for each character,
+ * each a share of the width, reads the same in both.
+ */
+function severalRtl(text: string): string[] | undefined {
+  const chars = [...text]
+  return chars.length > 1 && isRtlCp(chars[0].codePointAt(0)!) ? chars : undefined
+}
+
+const splitKey = (glyph: number, text: string) => `${glyph} ${text}`
+
+/** `it` with each split glyph as its copies: the drawn one first, the blank ones after it. A copy is -1 - its number in the subset */
+function parted(it: Extract<DrawItem, { t: 'text' }>, texts: string[], split: FontUse['split']): Extract<DrawItem, { t: 'text' }> {
+  const glyphs: number[] = []
+  const advances: number[] = []
+  const clusters: number[] = []
+  const dx: number[] = []
+  const dy: number[] = []
+  it.glyphs.forEach((g, i) => {
+    const entry = split.get(splitKey(g, texts[i]))
+    const n = entry?.chars.length ?? 1
+    for (let k = 0; k < n; k++) {
+      glyphs.push(entry ? -1 - (entry.at + k) : g)
+      advances.push(it.advances[i] / n)
+      clusters.push(it.clusters[i])
+      dx.push(it.dx?.[i] ?? 0)
+      dy.push(it.dy?.[i] ?? 0)
+    }
+  })
+  return { ...it, glyphs, advances, clusters, ...(it.dx ? { dx } : {}), ...(it.dy ? { dy } : {}) }
+}
+
 type StdText = Extract<DrawItem, { t: 'text' }> & { font: StdFont }
 
 interface Ctx {
@@ -712,7 +1005,9 @@ interface Ctx {
   base: Matrix
   /** the page's size in points: what a form's box must hold */
   page: [number, number]
-  links: { rect: number[]; url: string; dest?: { page: number; y?: number } }[]
+  links: { rect: number[]; url: string; dest?: { page: number; y?: number }; tag?: TagNode }[]
+  /** the page's marked content, of a tagged file (none inside a sequence that is open, and in a form) */
+  marks?: Marks
   /** resources the page uses: "F name ref", "X name ref"… */
   res: Set<string>
 }
@@ -729,9 +1024,9 @@ function seen(it: Extract<DrawItem, { t: 'text' }>): Extract<DrawItem, { t: 'tex
   return { ...it, glyphs: kept(it.glyphs), advances: kept(it.advances), clusters: kept(it.clusters), ...(it.dx ? { dx: kept(it.dx) } : {}), ...(it.dy ? { dy: kept(it.dy) } : {}), texts: kept(texts) }
 }
 
-/** text of a font that may not be embedded, set in Helvetica: each cluster's characters where its glyphs were */
+/** text of a font that is not embedded, set in Helvetica: each cluster's characters where its glyphs were */
 function asStd(it: Extract<DrawItem, { t: 'text' }>, texts: string[]): StdText {
-  const font = it.font as Font
+  const font = it.font as Font | PlatformFont
   const std = font.weight >= 600 ? (font.italic ? 'Helvetica-BoldOblique' : 'Helvetica-Bold') : font.italic ? 'Helvetica-Oblique' : 'Helvetica'
   const bold = isBold(std)
   const glyphs: number[] = []

@@ -2,15 +2,18 @@ import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import type { Block, DocxMeta, Inline, Paragraph, Table } from '../src/core/docx/types'
 import { Cfb } from '../src/core/legacy/cfb'
+import { writeCfb as writeObject, type CfbNode } from '../src/core/legacy/cfb-write'
 import { docToDocx } from '../src/core/legacy/doc'
 import { dttm, hyperlink } from '../src/core/legacy/doc/fields'
+import { paraSpec } from '../src/core/docx/spec'
 import { Engine } from '../src/core/worker/engine'
 import { ZipArchive } from '../src/core/zip'
+import { writeZip } from '../src/core/zipwrite'
 import { BlobSource } from '../src/core/source'
 import { deflateSync } from 'node:zlib'
 import { imageBytes, readBlip } from '../src/core/legacy/doc/art'
 import { Bytes } from '../src/core/legacy/doc/bin'
-import { C, DocBuilder, P, S, STYLES, cfb, sprm } from './doc-builder'
+import { C, DocBuilder, P, S, STYLES, cfb, sprm, type Cell, type Run, type TableSpec } from './doc-builder'
 
 const le32 = (v: number) => [v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >>> 24) & 0xff]
 
@@ -464,4 +467,352 @@ describe('Word 97 fixtures', () => {
     expect(cellText(t, 1, 0)).toBe('North')
     expect(cellText(t, 2, 1)).toBe('95')
   })
+})
+
+/** a DTTM: minutes, hours, day, month, year since 1900 */
+const DTTM = (20 | (10 << 6) | (4 << 11) | (3 << 16) | (126 << 20)) >>> 0
+
+describe('Word 97 binary: what was dropped from text and marks', () => {
+  test('a symbol put in with Insert > Symbol (sprmCSymbol without sprmCFSpec) is a w:sym', async () => {
+    const d = new DocBuilder()
+    d.p([{ text: '111 ' }, { text: '(', c: C.symbol(1, 0xf06d) }, { text: 'g.h/mL (note)' }])
+    const bytes = d.build()
+    const { document } = await parts(bytes)
+    expect(document).toContain('<w:sym w:font="Symbol" w:char="F06D"/>')
+    expect(document).toContain('g.h/mL (note)')
+    expect(textOf((await open(bytes)).paras[0])).toBe('111 ^μg.h/mL (note)')
+  })
+
+  test('a style in the modifier of a fast-saved piece is the paragraph\u2019s style, with what that style sets', async () => {
+    const d = new DocBuilder()
+    d.splitPieces = true
+    d.piecePrc = sprm(0x4600, STYLES.heading1)
+    d.p('Ünï')
+    d.p('ascii second half')
+    const { paras } = await open(d.build())
+    const { document } = await parts(d.build())
+    expect(document).toMatch(/<w:pStyle w:val="Heading1"\/>(?:(?!<\/w:p>).)*ascii second half/)
+    expect(paras[1].ps.outline).toBe(0)
+    // and nothing of the style is written back to Normal's on the run
+    expect(document).not.toMatch(/<w:b w:val="0"\/>/)
+    expect(runOf(paras[1], 'second')!.s.b).toBe(true)
+    expect(paras[0].ps.outline).toBeUndefined()
+  })
+
+  test('a tracked paragraph break is marked on the paragraph mark, with author and date', async () => {
+    const d = new DocBuilder()
+    d.authors = ['Unknown', 'Ann']
+    const when = sprm(0x6805, DTTM)
+    d.p('first half. ', 0, [], '\r', [...C.rmDel(1), ...sprm(0x6864, DTTM)])
+    d.p('second half.')
+    d.p([{ text: 'new para ', c: [...C.rmIns(1), ...when] }], 0, [], '\r', [...C.rmIns(1), ...when, ...C.bold()])
+    const { document } = await parts(d.build())
+    const paras = document.match(/<w:p>.*?<\/w:p>/g)!
+    expect(paras[0]).toContain('<w:pPr><w:rPr><w:del w:id=')
+    expect(paras[0]).toMatch(/<w:del w:id="\d+" w:author="Ann" w:date="2026-03-04T10:20:00Z"\/><\/w:rPr><\/w:pPr>/)
+    expect(paras[1]).not.toContain('<w:pPr>')
+    expect(paras[2]).toMatch(/<w:pPr><w:rPr><w:ins w:id="\d+" w:author="Ann" w:date="2026-03-04T10:20:00Z"\/><w:b\/>/)
+    const ids = [...document.matchAll(/<w:(?:ins|del) w:id="(\d+)"/g)].map((m) => m[1])
+    expect(new Set(ids).size).toBe(ids.length)
+  })
+
+  test('number format, first number and restart of the notes', async () => {
+    const d = new DocBuilder()
+    d.p([{ text: 'Body' }, d.footnote('one')])
+    const { document, text } = await parts(d.build([...sprm(0x5040, 1), ...sprm(0x503f, 5), ...sprm(0x5042, 4)]))
+    const pr = '<w:footnotePr><w:numFmt w:val="upperRoman"/><w:numStart w:val="5"/></w:footnotePr><w:endnotePr><w:numFmt w:val="lowerLetter"/></w:endnotePr>'
+    expect(document).toContain(`<w:sectPr>${pr}`)
+    expect(await text('word/settings.xml')).toContain('<w:footnotePr><w:numFmt w:val="upperRoman"/><w:numStart w:val="5"/><w:footnote w:id="-1"/>')
+    // restarting with every section: a first number says nothing then
+    const restart = await parts(d.build([...sprm(0x303c, 1), ...sprm(0x503f, 5)]))
+    expect(restart.document).toContain('<w:footnotePr><w:numRestart w:val="eachSect"/></w:footnotePr>')
+    // nothing said: nothing written
+    expect((await parts(d.build())).document).not.toContain('Pr><w:num')
+  })
+
+  test('the language of the text', async () => {
+    const d = new DocBuilder()
+    d.p([{ text: 'Bonjour ', c: [...sprm(0x486d, 0x040c), ...sprm(0x4873, 0x040c)] }, { text: '日本', c: [...sprm(0x4874, 0x0411)] }, { text: ' plain', c: sprm(0x4873, 0x0400) }])
+    const { document } = await parts(d.build())
+    expect(document).toContain('<w:rPr><w:lang w:val="fr-FR"/></w:rPr><w:t xml:space="preserve">Bonjour ')
+    expect(document).toContain('<w:lang w:eastAsia="ja-JP"/>')
+    expect(document).toContain('<w:r><w:t xml:space="preserve"> plain</w:t></w:r>')
+  })
+
+  test('comments keep their dates and say which one they answer', async () => {
+    const d = new DocBuilder()
+    d.p([{ text: 'Revenue' }, d.comment('Check.', 'Alice', 'A', 7, { date: DTTM }), d.comment('Done.', 'Bob', 'B', 0, { date: DTTM, parent: 0 }), d.comment('Thanks.', 'Alice', 'A', 0, { parent: 1 })])
+    const bytes = d.build()
+    const { text, zip } = await parts(bytes)
+    const xml = (await text('word/comments.xml'))!
+    expect(xml).toContain('<w:comment w:id="0" w:author="Alice" w:date="2026-03-04T10:20:00Z" w:initials="A">')
+    expect(xml).toContain('<w:comment w:id="2" w:author="Alice" w:initials="A">')
+    const ids = [...xml.matchAll(/w14:paraId="(\w+)"/g)].map((m) => m[1])
+    expect(ids).toHaveLength(3)
+    const ex = (await text('word/commentsExtended.xml'))!
+    // (a reply to a reply is in the thread of the first comment)
+    expect([...ex.matchAll(/w15:paraIdParent="(\w+)"/g)].map((m) => m[1])).toEqual([ids[0], ids[0]])
+    expect(zip.has('word/commentsExtended.xml')).toBe(true)
+    // the library reads them as one thread
+    const { engine } = await open(bytes)
+    const saved = await ZipArchive.open(new BlobSource((await engine.call('save', [])) as Blob))
+    expect(await saved.text('word/comments.xml')).toContain('w:date="2026-03-04T10:20:00Z"')
+    expect(await saved.text('word/commentsExtended.xml')).toContain('w15:paraIdParent')
+  })
+})
+
+describe('Word 97 binary: fields without a result', () => {
+  const [begin, sep, end] = ['\u0013', '\u0014', '\u0015'].map((text) => ({ text, c: C.spec() }))
+  /** a field as Word writes it when nothing shows: with or without a separator */
+  const empty = (instr: string, separator: boolean, data: Run[] = []) => [begin, { text: ` ${instr} ` }, ...data, ...(separator ? [sep] : []), end]
+
+  test('check boxes and drop-downs stay form fields and show their value (#687)', async () => {
+    for (const separator of [true, false]) {
+      const d = new DocBuilder()
+      d.p([...empty('FORMCHECKBOX', separator, [d.formData({ type: 1, name: 'Agree', res: 1 })]), { text: ' yes' }])
+      d.p([...empty('FORMCHECKBOX', separator, [d.formData({ type: 1, res: 0, def: 1 })]), { text: ' no' }])
+      d.p([{ text: 'Color: ' }, ...empty('FORMDROPDOWN', separator, [d.formData({ type: 2, res: 1, items: ['Red', 'Green'] })])])
+      d.p(empty('FORMCHECKBOX', separator, [d.formData({ type: 1, def: 1 })]))
+      const bytes = d.build()
+      const { paras } = await open(bytes)
+      expect(paras.slice(0, 4).map(textOf)).toEqual(['☒ yes', '☐ no', 'Color: Green', '☒'])
+      const { document } = await parts(bytes)
+      expect(document).toContain('<w:fldChar w:fldCharType="begin"><w:ffData><w:name w:val="Agree"/><w:enabled/><w:calcOnExit w:val="0"/><w:checkBox><w:sizeAuto/><w:default w:val="0"/><w:checked w:val="1"/></w:checkBox></w:ffData></w:fldChar>')
+      expect(document).toContain('<w:ddList><w:result w:val="1"/><w:default w:val="0"/><w:listEntry w:val="Red"/><w:listEntry w:val="Green"/></w:ddList>')
+      expect(document.match(/fldCharType="separate"/g)).toHaveLength(4)
+    }
+  })
+
+  test('AUTONUM, AUTONUMLGL, AUTONUMOUT and SEQ are counted (#796)', async () => {
+    const d = new DocBuilder()
+    const line = (before: string, instr: string, separator = true) => d.p([{ text: before }, ...empty(instr, separator), { text: ' x' }])
+    line('Article ', 'AUTONUM')
+    line('Article ', 'AUTONUM', false)
+    line('Legal ', 'AUTONUMLGL \\e')
+    line('Outline ', 'AUTONUMOUT')
+    line('Figure ', 'SEQ Figure \\* ARABIC')
+    d.p([{ text: 'Figure ' }, ...d.field('SEQ Figure', '7')])
+    line('Figure ', 'SEQ Figure')
+    line('Table ', 'SEQ "AutoNr" \\* roman')
+    line('Hidden', 'SEQ Figure \\h')
+    const { paras } = await open(d.build())
+    expect(paras.slice(0, 9).map(textOf)).toEqual(['Article 1. x', 'Article 2. x', 'Legal 3 x', 'Outline IV. x', 'Figure 1 x', 'Figure 7', 'Figure 8 x', 'Table i x', 'Hidden x'])
+  })
+})
+
+describe('Word 97 binary: tables and sections', () => {
+  const table = async (extra: Partial<TableSpec>, cells: Cell[] = [{ paras: ['A'] }, { paras: ['B'] }], sepx: number[] = []) => {
+    const d = new DocBuilder()
+    d.table({ widths: cells.map(() => 1500), rows: [cells], ...extra })
+    d.p('After')
+    return (await parts(d.build(sepx))).document
+  }
+
+  test('a cell without borders of its own leaves them to the table (#686)', async () => {
+    const zero = Array(16).fill(0)
+    const xml = await table({}, [{ paras: ['A'], brc: zero }, { paras: ['B'], brc: Array(16).fill(0xff) }])
+    const [a, b] = xml.split('<w:tc>').slice(1)
+    expect(xml).toContain('<w:tblBorders><w:top w:val="single"')
+    expect(a).not.toContain('w:tcBorders')
+    expect(b).toContain('<w:tcBorders><w:top w:val="nil"/>')
+  })
+
+  test('the direction of the text in a cell (#792)', async () => {
+    // in the cell definition, and set for a range of cells by sprmTTextFlow
+    const xml = await table({}, [{ paras: ['A'], flow: 1 }, { paras: ['B'], flow: 3 }, { paras: ['C'] }])
+    expect(xml.match(/<w:textDirection w:val="[a-zA-Z]+"\/>/g)).toEqual(['<w:textDirection w:val="tbRl"/>', '<w:textDirection w:val="btLr"/>'])
+    const set = await table({ tap: sprm(0x7629, 0x00030301) }, [{ paras: ['A'] }, { paras: ['B'] }, { paras: ['C'] }])
+    expect(set.split('<w:tc>').map((c) => c.includes('<w:textDirection w:val="btLr"/>'))).toEqual([false, false, true, true])
+  })
+
+  test('a table with text around it keeps its place (#793)', async () => {
+    // beside the margin's right side, 100 twips below the paragraph (stored one more than it is)
+    const tap = [...sprm(0x360d, 0x60), ...sprm(0x940e, -8), ...sprm(0x940f, 101), ...sprm(0x9410, 180), ...sprm(0x941e, 180), ...sprm(0x3465, 1)]
+    expect(await table({ tap })).toContain('<w:tblPr><w:tblpPr w:leftFromText="180" w:rightFromText="180" w:vertAnchor="text" w:horzAnchor="margin" w:tblpXSpec="right" w:tblpY="100"/><w:tblOverlap w:val="never"/><w:tblW ')
+    expect(await table({ tap: [...sprm(0x360d, 0x90), ...sprm(0x940e, 721), ...sprm(0x940f, -4)] })).toContain('<w:tblpPr w:vertAnchor="page" w:horzAnchor="page" w:tblpX="720" w:tblpYSpec="top"/>')
+    expect(await table({})).not.toContain('tblpPr')
+  })
+
+  test('a right-to-left table keeps its columns from the right (#794)', async () => {
+    const rtl = sprm(0x560b, 1)
+    expect(await table({ tap: rtl })).toContain('<w:tblPr><w:bidiVisual/><w:tblW ')
+    // "right" as a side of the page (sprmTJc90) is where such a table starts
+    expect(await table({ tap: [...rtl, ...sprm(0x5400, 2)] })).not.toContain('<w:jc w:val="right"/></w:tblPr>')
+    expect(await table({ tap: [...rtl, ...sprm(0x5400, 2), ...sprm(0x548a, 0)] })).not.toMatch(/<w:tblPr>.*<w:jc /)
+    expect(await table({ tap: [...rtl, ...sprm(0x5400, 0), ...sprm(0x548a, 2)] })).toContain('<w:jc w:val="right"/>')
+    expect(await table({ tap: sprm(0x5400, 2) })).toContain('<w:jc w:val="right"/>')
+  })
+
+  test('a section written from top to bottom stays so (#795)', async () => {
+    expect(await table({}, undefined, sprm(0x5033, 1))).toContain('<w:textDirection w:val="tbRl"/>')
+    expect(await table({})).not.toContain('textDirection')
+  })
+})
+
+describe('Word 97 binary: settings of the document and the page', () => {
+  const made = async (set: (d: DocBuilder) => void) => {
+    const d = new DocBuilder()
+    set(d)
+    d.p('text')
+    const { document, text } = await parts(d.build())
+    return { document, settings: (await text('word/settings.xml'))! }
+  }
+
+  test('changes tracked, protection and hyphenation stay on (#873)', async () => {
+    const { settings } = await made((d) => ((d.revMarking = true), (d.dopBits = { 5: 0x10, 7: 0x02 })))
+    expect(settings).toContain('<w:trackRevisions/><w:documentProtection w:edit="forms" w:enforcement="1"/>')
+    expect(settings).toContain('<w:autoHyphenation/>')
+    expect((await made((d) => (d.dopBits = { 7: 0x40 }))).settings).toContain('w:edit="trackedChanges"')
+    expect((await made((d) => (d.dopBits = { 6: 0x10 }))).settings).toContain('w:edit="comments"')
+    expect((await made(() => {})).settings).not.toMatch(/trackRevisions|documentProtection|autoHyphenation/)
+  })
+
+  test('the spaces of two paragraphs are added up in a file of Word 97, and in a later one that says so (#665)', async () => {
+    const add = '<w:compat><w:doNotUseHTMLParagraphAutoSpacing/><w:compatSetting '
+    expect((await made(() => {})).settings).toContain(add)
+    expect((await made((d) => (d.dopBits = { 512: 0x04, 543: 0 }))).settings).toContain(add)
+    expect((await made((d) => (d.dopBits = { 512: 0xfb, 543: 0 }))).settings).not.toContain('doNotUseHTML')
+  })
+
+  test('the page colour (#874)', async () => {
+    // (COLORREF: red in the low byte)
+    const { document, settings } = await made((d) => (d.background = { fill: 0x00ffff }))
+    expect(document).toContain('<w:background w:color="FFFF00"/><w:body>')
+    expect(settings).toContain('<w:displayBackgroundShape/>')
+    for (const background of [undefined, { fill: 0xffffff }, { fill: 0x08000041 }, { fill: 0x00ffff, flags: 0x100000 }]) {
+      const none = await made((d) => (d.background = background))
+      expect(none.document).not.toContain('w:background')
+      expect(none.settings).not.toContain('displayBackgroundShape')
+    }
+  })
+})
+
+describe('Word 97 binary: the page colour stays on save', () => {
+  test('w:background survives an edit', async () => {
+    const d = new DocBuilder()
+    d.background = { fill: 0x00ffff }
+    d.p('text')
+    const { engine, paras } = await open(d.build())
+    await engine.call('docx.edit', [{ anchor: paras[0].pid, list: [paraSpec([{ ...paras[0], runs: [{ t: 'text', text: 'edited', s: {} }], edited: true }])] }])
+    const zip = await ZipArchive.open(new BlobSource((await engine.call('save', [])) as Blob))
+    const saved = await zip.text('word/document.xml')
+    expect(saved).toContain('edited')
+    expect(saved).toContain('<w:background w:color="FFFF00"/>')
+  })
+})
+
+describe('Word 97 binary: embedded objects (#684)', () => {
+  const pic = new Uint8Array(68)
+  new DataView(pic.buffer).setInt16(28, 1440, true)
+  new DataView(pic.buffer).setInt16(30, 720, true)
+  const meta = new Uint8Array([1, 0, 9, 0, 0, 3, 12, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0])
+  const bytesOf = (n: number, seed: number) => Uint8Array.from({ length: n }, (_, k) => (k * 7 + seed) & 0xff)
+  /**
+   * An EMBED field as Word writes it: the separator names the object's storage, the picture character after it says
+   * where its picture stands in the Data stream.
+   */
+  const object = (d: DocBuilder, id: number, progId: string, streams: Record<string, Uint8Array>) => {
+    for (const [name, data] of Object.entries(streams)) (d.storages ??= {})[`ObjectPool/_${id}/${name}`] = data
+    const field = d.field(`EMBED ${progId}`, [d.picture(TINY_PNG, 1440, 720)])
+    field[2] = { text: '\u0014', c: [...C.spec(), ...C.pic(id), ...sprm(0x080a, 1)] }
+    d.p(field)
+  }
+
+  test('the storage becomes a part of its own, an Office file stays that file, and both outlive a save', async () => {
+    const d = new DocBuilder()
+    const book = Uint8Array.from([0x50, 0x4b, ...bytesOf(5000, 1)])
+    const ole = { '\u0001Ole': bytesOf(20, 2), 'Workbook': bytesOf(9000, 3), 'Sub/Inner': bytesOf(10, 4) }
+    d.p('Objects')
+    object(d, 1_700_000_001, 'Excel.Sheet.12', { '\u0001Ole': bytesOf(20, 2), Package: book })
+    object(d, 1_700_000_002, 'Excel.Sheet.8', { ...ole, '\u0003PIC': pic, '\u0003META': meta })
+    const bytes = d.build()
+    const { zip, text, document } = await parts(bytes)
+    expect(await zip.bytes('word/embeddings/object1.xlsx')).toEqual(book)
+    const inner = Cfb.open(await zip.bytes('word/embeddings/oleObject2.bin'))
+    for (const [name, data] of Object.entries(ole)) expect(inner.stream(name)).toEqual(data)
+    expect(inner.has('\u0003PIC')).toBe(false)
+    expect(document).toContain('<o:OLEObject Type="Embed" ProgID="Excel.Sheet.12" ShapeID="_x0000_i1025" DrawAspect="Content" ObjectID="_1000000001"')
+    expect(document).toContain('style="width:72pt;height:36pt"')
+    expect((await text('word/_rels/document.xml.rels'))!).toMatch(/relationships\/package" Target="embeddings\/object1\.xlsx".*relationships\/oleObject" Target="embeddings\/oleObject2\.bin"/s)
+    const types = (await text('[Content_Types].xml'))!
+    expect(types).toContain('Extension="bin" ContentType="application/vnd.openxmlformats-officedocument.oleObject"')
+    expect(types).toContain('Extension="xlsx"')
+
+    const { engine, paras } = await open(bytes)
+    const shown = paras.flatMap((p) => p.runs).filter((r) => r.t === 'img')
+    expect(shown).toHaveLength(2)
+    // an edit of the paragraph the first object is in, and a save: the object is still there
+    const p = paras[1]
+    await engine.call('docx.edit', [{ anchor: p.pid, list: [paraSpec([{ ...p, runs: [...p.runs, { t: 'text', text: 'after', s: {} }], edited: true }])] }])
+    const saved = await ZipArchive.open(new BlobSource((await engine.call('save', [])) as Blob))
+    expect(await saved.text('word/document.xml')).toContain('after')
+    expect((await saved.text('word/document.xml')).match(/<o:OLEObject /g)).toHaveLength(2)
+    expect(await saved.bytes('word/embeddings/object1.xlsx')).toEqual(book)
+    expect(saved.has('word/embeddings/oleObject2.bin')).toBe(true)
+  })
+
+  test('nothing to carry leaves the picture', async () => {
+    const d = new DocBuilder()
+    object(d, 1, 'Equation.3', {})
+    const { zip, document } = await parts(d.build())
+    expect(document).not.toContain('w:object')
+    expect(document).toContain('<w:drawing>')
+    expect(zip.has('word/embeddings/oleObject1.bin')).toBe(false)
+  })
+
+  test('a compound file written is read back, past the sectors the header can list', () => {
+    const big = bytesOf(8 * 1024 * 1024, 9)
+    const kids = new Map<string, CfbNode>([['Big', { data: big }], ['Dir', { clsid: '00112233445566778899aabbccddeeff', kids: new Map([['small', { data: bytesOf(100, 5) }], ['empty', { data: new Uint8Array(0) }]]) }]])
+    for (let k = 0; k < 20; k++) kids.set(`s${k}`, { data: bytesOf(k * 300, k) })
+    const cfb = Cfb.open(writeObject({ clsid: 'ffeeddccbbaa99887766554433221100', kids }))
+    expect(Buffer.from(cfb.stream('Big')!).equals(Buffer.from(big))).toBe(true)
+    expect(cfb.stream('Dir/small')).toEqual(bytesOf(100, 5))
+    expect(cfb.stream('Dir/empty')).toEqual(new Uint8Array(0))
+    for (let k = 0; k < 20; k++) expect(cfb.stream(`s${k}`)).toEqual(bytesOf(k * 300, k))
+    expect(cfb.list().find((e) => e.path === 'Dir')!.clsid).toBe('00112233445566778899aabbccddeeff')
+  })
+})
+
+describe('the cut of a VML picture (an embedded object’s preview is one)', () => {
+  test('cropleft and the like are read, as fractions or 65536ths', async () => {
+    const d = new DocBuilder()
+    d.p([d.picture(TINY_PNG, 1440, 720)])
+    const { zip, document } = await parts(d.build())
+    const rid = /r:embed="(\w+)"/.exec(document)![1]
+    const pict = `<w:pict xmlns:v="urn:schemas-microsoft-com:vml"><v:shape style="width:72pt;height:36pt"><v:imagedata r:id="${rid}" cropleft="0.25" croptop="16384f"/></v:shape></w:pict>`
+    const files = new Map<string, Uint8Array>()
+    for (const e of zip.list()) files.set(e.name, await zip.bytes(e.name))
+    files.set('word/document.xml', new TextEncoder().encode(document.replace(/<w:drawing>.*<\/w:drawing>/s, pict)))
+    const { paras } = await open(new Uint8Array(await (await writeZip(files)).arrayBuffer()), 'a.docx')
+    expect(paras[0].runs.find((r) => r.t === 'img')).toMatchObject({ crop: [0.25, 0.25, 0, 0] })
+  })
+})
+
+describe('Word 97 binary: a page background described as a shape’s fill is', () => {
+  test('a gradient gives its fill colour, a system colour is the colour it names, no fill is none', async () => {
+    const made = async (background: { fill: number; flags?: number }) => {
+      const d = new DocBuilder()
+      d.background = background
+      d.p('text')
+      return (await parts(d.build())).document
+    }
+    // (COLORREF with the system flag: index 0 of the system colours)
+    expect(await made({ fill: 0x100000f0 })).not.toContain('<w:background w:color="FFFFFF"')
+    expect(await made({ fill: 0x00ff0000 })).toContain('<w:background w:color="0000FF"/>')
+    expect(await made({ fill: 0x00ff0000, flags: 0x00100010 })).toContain('<w:background w:color="0000FF"/>')
+  })
+})
+
+test('an alignment given only as the side of the page (sprmPJc80) keeps that side in a right-to-left paragraph', async () => {
+  const d = new DocBuilder()
+  const bidi = sprm(0x2441, 1)
+  // (the right side is where a right-to-left paragraph begins: nothing to say)
+  d.p('a', 0, [...bidi, ...sprm(0x2403, 2)])
+  d.p('b', 0, [...bidi, ...sprm(0x2403, 0)])
+  d.p('c', 0, [...sprm(0x2403, 2)])
+  // (both sprms, as Word writes them: the second is of the line, `end` here)
+  d.p('d', 0, [...bidi, ...sprm(0x2403, 0), ...sprm(0x2461, 2)])
+  d.p('e', 0, [...sprm(0x2403, 1), ...bidi])
+  const { paras } = await open(d.build())
+  expect(paras.map((p) => p.ps.align)).toEqual([undefined, 'left', 'right', 'left', 'center'])
 })

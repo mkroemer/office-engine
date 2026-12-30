@@ -1,8 +1,17 @@
+import type { DocComment } from '../comments'
 import type { ChartModel } from '../xlsx/chart'
-import type { SlideEl } from '../pptx/types'
+import type { Box, SlideEl } from '../pptx/types'
 /** All lengths in points unless stated otherwise. */
 
-export interface RunStyle {
+/** the three languages a run can say (w:lang): of its Latin text, of its East Asian and of its right-to-left text */
+export interface RunLangs {
+  /** (of a text run read: the language of its text, only where it is not the document's: `spoken`) */
+  lang?: string
+  langEa?: string
+  langBidi?: string
+}
+
+export interface RunStyle extends RunLangs {
   b?: boolean
   i?: boolean
   /** underline kind ('single', 'double', …) or 'none' */
@@ -19,6 +28,34 @@ export interface RunStyle {
   smallCaps?: boolean
   vanish?: boolean
   spacing?: number
+  /** pairs of letters are kerned in text of at least this size, pt (w:kern) */
+  kern?: number
+  /** the standard ligatures of the font are set (w14:ligatures) */
+  lig?: boolean
+  /** the color of the underline (w:u w:color), where it is not that of the text */
+  uc?: string
+  /** a box around the text (w:bdr): one around neighbours that have the same */
+  bdr?: Border
+  /** pt the text stands above its line, below it when under 0 (w:position) */
+  pos?: number
+  /** marks over each letter, or dots under it (w:em) */
+  em?: 'dot' | 'comma' | 'circle' | 'underDot'
+  outline?: boolean
+  shadow?: boolean
+  emboss?: boolean
+  imprint?: boolean
+  /** the font of East Asian text, and of complex scripts (see scripts.ts) */
+  fontEa?: string
+  fontCs?: string
+  /** the size, bold and italic of complex scripts */
+  szCs?: number
+  bCs?: boolean
+  iCs?: boolean
+  /** the whole run is right-to-left text, or one of a complex script */
+  rtl?: boolean
+  cs?: boolean
+  /** signs that fonts of both kinds have are East Asian text (w:hint) */
+  hintEa?: boolean
 }
 
 export interface Border {
@@ -50,7 +87,7 @@ export interface PTab {
 }
 
 export interface ParaStyle {
-  /** 'distribute' (w:jc distribute): every line stretched, the last one too */
+  /** the side of the page, in a right-to-left paragraph too. 'distribute' (w:jc distribute): every line stretched, the last one too */
   align?: 'left' | 'center' | 'right' | 'justify' | 'distribute'
   /** the tab stops set (w:tabs), by position; past the last one, and without any, a tab goes to the next half inch */
   tabs?: TabStop[]
@@ -60,6 +97,9 @@ export interface ParaStyle {
   indFirst?: number
   before?: number
   after?: number
+  /** the space is automatic (w:beforeAutospacing, w:afterAutospacing), and `before` / `after` do not count: what it comes to is said by `spaceOf` */
+  beforeAuto?: boolean
+  afterAuto?: boolean
   line?: number
   lineRule?: 'auto' | 'exact' | 'atLeast'
   shd?: string
@@ -67,15 +107,19 @@ export interface ParaStyle {
   bBottom?: Border
   bLeft?: Border
   bRight?: Border
+  /** the line between two paragraphs of one box (w:between) */
+  bBetween?: Border
   keepNext?: boolean
   /** the paragraph is not split across pages (w:keepLines) */
   keepLines?: boolean
+  /** its lines are not counted where the section numbers its lines (w:suppressLineNumbers) */
+  noLineNumbers?: boolean
   /** widow / orphan control (w:widowControl); absent: on, as in Word */
   widowControl?: boolean
   pageBreakBefore?: boolean
   outline?: number
   contextual?: boolean
-  /** a right-to-left paragraph (w:bidi): read for the PDF layout */
+  /** a right-to-left paragraph (w:bidi): `indL` and `indR` are those of its start and its end */
   bidi?: boolean
 }
 
@@ -86,10 +130,25 @@ export interface ParaStyle {
  */
 export type SrcRef = [pid: number, run: number, obj?: number]
 
-/** run children that become an object of their own in the model (local names) */
-export const RUN_OBJECTS: ReadonlySet<string> = new Set(['drawing', 'pict', 'object', 'footnoteReference', 'endnoteReference', 'sym'])
+/**
+ * run children that become an object of their own in the model (local names). A field's marks and instruction are among
+ * them: one that shares its run with text or with another has its own piece all the same, so that there is one form of a
+ * field for all that reads the model
+ */
+export const RUN_OBJECTS: ReadonlySet<string> = new Set(['drawing', 'pict', 'object', 'footnoteReference', 'endnoteReference', 'sym', 'ptab', 'fldChar', 'instrText', 'delInstrText'])
 /** run children that become text in the model (local names) */
 export const RUN_TEXT: ReadonlySet<string> = new Set(['t', 'delText', 'tab', 'br', 'cr', 'noBreakHyphen', 'softHyphen'])
+const RUN_CHARS: Readonly<Record<string, string>> = { tab: '\t', ptab: '\t', br: '\n', cr: '\n', noBreakHyphen: '\u2011', softHyphen: '\u00AD' }
+/**
+ * The text a run's child is (`text`: what stands in it; `type`: a break's), undefined for one that is none. All that
+ * reads the text of a run asks here: the pages and the dialog of a header show the same of it
+ */
+export const runText = (name: string, text: () => string, type?: string): string | undefined =>
+  name === 't' || name === 'delText' ? text() : name === 'br' && type === 'page' ? undefined : Object.hasOwn(RUN_CHARS, name) ? RUN_CHARS[name] : undefined
+/** what holds paragraphs (or tables) as one of them would stand there itself */
+export const BLOCK_WRAPS: ReadonlySet<string> = new Set(['sdt', 'sdtContent', 'customXml', 'ins', 'smartTag'])
+/** what holds runs of a paragraph */
+export const RUN_WRAPS: ReadonlySet<string> = new Set(['hyperlink', 'ins', 'moveTo', 'del', 'moveFrom', 'smartTag', 'customXml', 'bdo', 'dir', 'sdt', 'sdtContent', 'fldSimple'])
 
 /**
  * Direct formatting changed by the user (written back as explicit run properties).
@@ -100,28 +159,40 @@ export interface RunSet {
   i?: boolean | null
   u?: string | null
   strike?: boolean | null
+  /** 'auto': the automatic color, over a style's (null would leave the style's) */
   color?: string | null
   sz?: number | null
   /** raw font name */
   font?: string | null
+  /** 'none': no highlight and no shading, over a style's */
   hl?: string | null
-  va?: 'sup' | 'sub' | null
+  /** 'baseline': neither, also on text whose style raises or lowers it (null removes the run's own setting) */
+  va?: 'sup' | 'sub' | 'baseline' | null
   /**
    * null: the link was taken off this text, and what came with it goes from the run's own properties as the file has
    * them: the Hyperlink character style, and the blue underline of an inserted link (`LINK_LOOK`)
    */
   link?: null
+  /**
+   * What is set on the text itself goes, all of it (a character style, capitals and spacing too), before the rest of
+   * this is set. 'link': of text in a link its look stays, the color and the underline. 'note': the mark of a note stays
+   * raised, by its style or its own. 'math': an equation keeps its font. (The prompt of a content control keeps all)
+   */
+  clear?: true | 'link' | 'note' | 'math'
 }
 
 /** the direct formatting "Insert link" (and a Markdown file's import) gives a link: both together are the link's look */
 export const LINK_LOOK = { color: '#0563c1', u: 'single' } as const
 export const isLinkLook = (x: { color?: string | null; u?: string | null } | undefined): boolean => x?.color?.toLowerCase() === LINK_LOOK.color && x.u === LINK_LOOK.u
 
-/** where a page break of the file stands: the run it is in, and what that run is part of */
+/** where a page or column break of the file stands: the run it is in, and what that run is part of */
 export interface PageBreak {
+  /** a column break (w:br type=column): what follows starts the next text column, not a page */
+  col?: true
   src?: SrcRef
   tc?: TrackMark
   lk?: string
+  cm?: string[]
 }
 
 /** a tracked change on a run: inserted or deleted text, by whom and when (Word's w:ins / w:del) */
@@ -130,8 +201,10 @@ export interface TrackMark {
   /** the change's w:id in the file */
   id?: string
   author?: string
-  /** ISO date */
+  /** its w:date: the time its author's clock said, with a `Z` that is not meant (see `momentOf`) */
   date?: string
+  /** that moment in UTC (w16du:dateUtc), when it is known */
+  utc?: string
   /** a deletion of text someone inserted (Word's w:ins around w:del): that insertion, still to be accepted or rejected */
   ins?: TrackMark
   /** the change is a move (w:moveFrom / w:moveTo), written back as one */
@@ -144,9 +217,28 @@ export type DiagramModel = Extract<SlideEl, { t: 'diagram' }>
 /**
  * Inline content. Tabs and line breaks are carried as '\t' / '\n' inside text.
  * Everything that isn't 'text' counts as one character when editing.
- * `cm`: the comment threads (root ids) whose range covers the run.
+ * `cm`: the comment threads (root ids) whose range covers the run, of every kind of run.
  */
-export type Inline =
+export type Inline = InlineRun & Stands
+
+/**
+ * `in`: the run of the file this one stands where it stands, when that is not `src`: the content controls, smart tags
+ * and custom XML around that run are around this one. Text typed over a control's content takes its look from the text
+ * beside it, and is still the control's.
+ */
+export interface Stands {
+  in?: SrcRef
+  /** the run stands in a content control or a tag: what is typed in its place stands there too */
+  sd?: true
+  /**
+   * Of a header or footer (which its dialog writes again from text): the field other than a page number field that the
+   * run shows the result of, as its number among the part's and what tells it apart (`DATE \\@ "d MMM"`, see
+   * `fieldLabel`). The dialog shows it as `{DATE \\@ "d MMM"}`.
+   */
+  fi?: [n: number, name: string]
+}
+
+type InlineRun =
   | {
       t: 'text'
       text: string
@@ -163,6 +255,12 @@ export type Inline =
       fld?: string
       /** which field it is the result of (its number in the document) */
       fn?: number
+      /** the text is the prompt of a content control that shows it (w:showingPlcHdr), no answer: its look is not one to go on in */
+      ph?: true
+      /** a note's own mark, in the note's text: shows the number its reference shows */
+      nm?: true
+      /** the PDF layout gives the run the width of the widest of these (see `numbered` of `note-numbers.ts`) */
+      hold?: readonly string[]
       /** a document read from Markdown: which constructs of the file show as this text (see `Run.mk` of markdown/held) */
       mk?: string
     }
@@ -195,25 +293,53 @@ export type Inline =
       fl?: Float
       /** the part of the picture shown: fractions cut off the left, top, right and bottom (a:srcRect) */
       crop?: [number, number, number, number]
+      look?: PicLook
+      /**
+       * The file keeps it and nothing draws it (`hidden` of `wp:docPr` or `cNvPr`, a VML shape's `visibility`): no view,
+       * print, PDF or download shows it
+       */
+      hidden?: boolean
+      /**
+       * What the picture's commands cannot write: a `group` of several (it cannot be given another picture), a `canvas`
+       * of several (nor another size), a VML group (nothing of it)
+       */
+      held?: 'group' | 'canvas' | 'vmlGroup'
+      /** the group or canvas the picture stands in, where that holds more than the picture: drawn in its place */
+      group?: PicGroup
+      /** the other shapes of the same `w:pict`, drawn before and after the picture */
+      beside?: { before?: DiagramModel; after?: DiagramModel }
     }
   /** `instr`: what the file says more than the kind (`PAGE \* roman`, `SECTIONPAGES`): written back with the field */
   /**
    * `result`: the text the file has for it (with its changes accepted). `other`: some of its runs are in a tracked change
    * that is not its own (`tc`); `sides`: what the result reads then with the changes accepted, and rejected
    */
-  | { t: 'field'; kind: 'PAGE' | 'NUMPAGES'; instr?: string; s: RunStyle; src?: SrcRef; tc?: TrackMark; lk?: string; other?: TrackMark; result?: string; sides?: [string, string] }
-  | { t: 'box'; w: number; h: number; blocks: Block[]; fill?: string; border?: string; src?: SrcRef; tc?: TrackMark; fl?: Float; lk?: string }
-  /** `chart`: a chart's model, drawn in place of its label; `wm`: WordArt text (a watermark), drawn by the PDF layout */
-  | { t: 'shape'; w: number; h: number; label?: string; chart?: ChartModel; diagram?: DiagramModel; src?: SrcRef; tc?: TrackMark; fl?: Float; wm?: WordArt; geo?: ShapeGeo; lk?: string }
+  | { t: 'field'; kind: 'PAGE' | 'NUMPAGES'; instr?: string; s: RunStyle; src?: SrcRef; d?: RunSet; tc?: TrackMark; lk?: string; other?: TrackMark; result?: string; sides?: [string, string]; cm?: string[] }
+  /**
+   * A text box, or a group with text boxes: `drawing`, its shapes and pictures, and over them the text, `blocks`, where
+   * `frames` say, each frame the next `n` of them (without `frames`: one over the whole box, which grows with it); `fill`, the color behind the first of them
+   */
+  | { t: 'box'; w: number; h: number; blocks: Block[]; frames?: TextFrame[]; fill?: string; drawing?: DiagramModel; hidden?: boolean; alt?: string; alts?: (string | undefined)[]; src?: SrcRef; tc?: TrackMark; fl?: Float; lk?: string; cm?: string[] }
+  /**
+   * `chart`: a chart's model, drawn in place of its label; `wm`: WordArt text (a watermark);
+   * `arts`: the WordArt of a group, over the group's other shapes (`diagram`), each in its box (px of the group);
+   * `diagram`: the shapes of a diagram (SmartArt), or a shape or group of the document that holds no text;
+   * `rule`: a horizontal line across this share (0-1) of the text's width, `h` high, in this color.
+   * `fc`: the run is a mark of a field whose result is text of its own, which of them it has: `b` begin, `s` separate,
+   * `e` end
+   */
+  | { t: 'shape'; w: number; h: number; label?: string; chart?: ChartModel; diagram?: DiagramModel; hidden?: boolean; alt?: string; rule?: { share: number; color: string }; src?: SrcRef; tc?: TrackMark; fl?: Float; wm?: WordArt; arts?: { wm: WordArt; box: Box }[]; lk?: string; cm?: string[]; fc?: string }
   /**
    * kept whole and written back as it is (an equation, a field result, ruby…); `text` is what it reads as.
    * `math`: a TeX formula (Markdown `$…$` / `$$…$$`), drawn from its TeX and saved back as it was written
    */
   /**
    * `fld`: a simple field the PDF layout works out again (PAGEREF, DATE…), by its instruction. `own`: the note has a mark
-   * of its own (w:customMarkFollows), the text after it: what of it the run of the reference has
+   * of its own (w:customMarkFollows), the text after it: what of it the run of the reference has. `eq`: an equation.
+   * `ruby`: the guide text over it (furigana, pinyin).
+   * `form`: a check box or a drop-down list of a form, standing for all of its field
    */
-  | { t: 'ref'; text: string; s: RunStyle; src?: SrcRef; tc?: TrackMark; math?: TexMath; ptab?: PTab; tabs?: (PTab | null)[]; note?: NoteRef; own?: string; fld?: string; sym?: SymChar; lk?: string }
+  | { t: 'ref'; text: string; s: RunStyle; src?: SrcRef; d?: RunSet; eq?: boolean; tc?: TrackMark; math?: TexMath; ptab?: PTab; tabs?: (PTab | null)[]; note?: NoteRef; own?: string; fld?: string; hold?: readonly string[]; sym?: SymChar; ruby?: { text: string; s: RunStyle }; form?: boolean; lk?: string; cm?: string[] }
 
 /**
  * A symbol character (w:sym): a glyph of a symbol font picked by its code, not a letter. `char` is the code as the file
@@ -227,6 +353,8 @@ export interface SymChar {
 
 /** a footnote / endnote reference: the kind and the note's w:id */
 export type NoteRef = ['foot' | 'end', string]
+/** what names a note in `EditResult.notes` */
+export const noteKey = ([kind, id]: NoteRef) => `${kind}:${id}`
 
 /**
  * Where a floating object stands (pt) and how text flows around it: read for the PDF layout, which places it; the
@@ -247,29 +375,57 @@ export interface Float {
   wrap: 'square' | 'tight' | 'through' | 'topAndBottom' | 'none'
   /** the sides text goes on: 'bothSides', 'left', 'right', 'largest' */
   side?: string
+  /** in a table cell: placed by the page and not by the cell (wp:anchor layoutInCell="0") */
+  outOfCell?: boolean
   /** behind the text (wrap 'none') */
   behind?: boolean
   /** room kept free around it: top, right, bottom, left (pt) */
   dist: [number, number, number, number]
 }
 
-/** a drawing shape of no text (a rectangle, a line, an arrow): its preset outline, fill and line, drawn by the PDF layout */
-export interface ShapeGeo {
-  prst: string
-  /** the preset's adjust values, where the file sets them */
-  adj?: Record<string, number>
-  /** '#rrggbb'; none when absent */
+/** where the text of a text box stands on its shape (px of the drawing) */
+export interface TextFrame {
+  /** how many of the box's blocks are this text */
+  n: number
+  /** the shape's place, size, turn and mirroring */
+  box: Box
+  /** how far in from the box the shape's text rectangle is: left, top, right, bottom */
+  margins: [number, number, number, number]
+  /** and the text's own insets inside that */
+  ins: [number, number, number, number]
+  /** where the text stands when it has room to spare */
+  anchor: 't' | 'ctr' | 'b'
+  /** text that does not run across: the `vert` of its `bodyPr` */
+  vert?: string
+  /** the box grows with its text; without it, what does not fit is cut */
+  grow?: boolean
+  /** the color behind the text: what its automatic color goes by */
   fill?: string
-  line?: string
-  /** the line's width, pt */
-  lw?: number
-  flipH?: boolean
-  flipV?: boolean
+  /** the color of text that says none, where the shape's style gives one */
+  color?: string
+  /** the shape among the drawing's elements */
+  el?: number
 }
 
-/** WordArt text drawn across a shape (a VML textpath: watermarks) */
+/** what a picture's run is drawn as, where it stands for more than one picture: a group or a canvas, drawn whole */
+export interface PicGroup {
+  /** its shapes and pictures, in the space they were laid out for */
+  drawing: DiagramModel
+  /** which of them is the picture the run is (the one a replacement replaces) */
+  first: number
+  /** the alternative texts of the pictures, by their place in `drawing` */
+  alts: (string | undefined)[]
+}
+
+/** what a picture run has beyond its bitmap: its outline, the line around it, its recoloring, its mirroring, its turn (degrees clockwise) */
+export type PicLook = Partial<Pick<Extract<SlideEl, { t: 'pic' }>, 'geom' | 'adj' | 'path' | 'paths' | 'stroke' | 'shadow' | 'effects' | 'fx'>> & { flipH?: boolean; flipV?: boolean; rot?: number }
+
+/** WordArt text drawn across a shape, as wide and as high as it (a VML textpath: watermarks) */
 export interface WordArt {
+  /** its lines, `\n` between them */
   text: string
+  b?: boolean
+  i?: boolean
   /** a CSS font list */
   font?: string
   /** '#rrggbb' */
@@ -280,7 +436,14 @@ export interface WordArt {
   rot?: number
 }
 
-/** a section's properties the view does not use and the PDF layout does (Word's sectPr) */
+/** how footnotes or endnotes are numbered (`w:footnotePr`, `w:endnotePr`) */
+export interface NotePr {
+  fmt?: string
+  start?: number
+  restart?: 'continuous' | 'eachSect' | 'eachPage'
+}
+
+/** what a section says besides its paper, margins and columns (Word's sectPr) */
 export interface SectExtra {
   /** the header / footer parts by relationship id; a kind not set is the section before's */
   hf: Partial<Record<'header' | 'footer' | 'firstHeader' | 'firstFooter' | 'evenHeader' | 'evenFooter', string>>
@@ -293,6 +456,22 @@ export interface SectExtra {
   borders?: PageBorders
   /** the text's place between the margins (w:vAlign) */
   vAlign?: 'top' | 'center' | 'bottom' | 'both'
+  /** how its notes are numbered, where it says so itself */
+  footnotePr?: NotePr
+  endnotePr?: NotePr
+  /** its lines are numbered in the margin (w:lnNumType) */
+  lineNumbers?: LineNumbers
+}
+
+export interface LineNumbers {
+  /** the numbers that are shown: each that is a multiple of this one */
+  by: number
+  /** the number of the first line */
+  first: number
+  /** where they begin again; 'continuous': they go on from the section before */
+  restart: 'newPage' | 'newSection' | 'continuous'
+  /** from the text to the number, pt (none: as Word chooses) */
+  distance?: number
 }
 
 export interface PageBorders {
@@ -322,6 +501,8 @@ export interface ListMarker {
   jc?: 'right' | 'center'
   /** the number the marker is of, and its format (w:numFmt): what a download tells a list's numbering by */
   num?: { n: number; fmt: string }
+  /** the list the paragraph is an item of (w:numId) */
+  list?: string
 }
 
 export interface Paragraph {
@@ -334,19 +515,30 @@ export interface Paragraph {
   markFont?: string
   /** explicit page break before this paragraph (from w:br type=page or pageBreakBefore) */
   pb?: boolean
-  /** a part after a w:br type=page of the file: the run that break is in, to be written back as it was */
+  /** a part after a w:br type=page (or column) of the file: the run that break is in, to be written back as it was */
   br?: PageBreak
   /**
    * nothing follows that break in its paragraph: only the paragraph mark, which Word leaves on the page of the break,
    * so it takes no line (`markOnly`; set in the body only, and not where the file asks for a line: w:splitPgBreakAndParaMark)
    */
   mark?: boolean
+  /** its mark and all its runs are hidden, as read: it takes no place (`goneParagraph`) */
+  gone?: boolean
+  /**
+   * The paragraph mark at its end is a tracked change: inserted (Enter), or deleted (joined to the paragraph after it,
+   * once accepted). Of a paragraph a page break cuts, the last part has it
+   */
+  end?: TrackMark
   /** paragraph id (editable paragraphs only); split parts share it */
   pid?: number
   /** the bookmarks that start in the paragraph (links and PAGEREF fields of the PDF layout point at them) */
   bm?: string[]
   /** for each of `bm`, the run of the paragraph it stands before (left out when all stand before the first) */
   bmAt?: number[]
+  /** it carries what has no run of its own: a bookmark, an end of a comment range, a section break. Not empty without text. */
+  holds?: boolean
+  /** of a header or footer: its text as the dialog shows it (see `partLines`) */
+  line?: string
   /** read-only (inside fields spanning paragraphs, text boxes, nested tables…) */
   ro?: boolean
   /** paragraph style id */
@@ -380,29 +572,51 @@ export interface ParaDirty {
   align?: 'left' | 'center' | 'right' | 'justify' | 'distribute' | null
   list?: 'bullet' | 'number' | 'none'
   ilvl?: number
+  /**
+   * It is an item of the list that starts at 1 again, not of the one it was in: `id` names that new list (one for each
+   * "Restart at 1"; all items moved there have the same), `lvl` is the level that starts at 1
+   */
+  restart?: { id: number; lvl: number }
   indL?: number
-  /** line spacing multiple (1, 1.15, 1.5, 2…) */
+  /** the indent at the end of the lines, in pt */
+  indR?: number
+  /** the indent of the first line, in pt; below zero: the other lines are that much further in (a hanging indent) */
+  indFirst?: number
+  /** line spacing multiple (1, 1.15, 1.5, 2…), or a height in pt with a `lineRule` */
   line?: number | null
+  /** `line` is the height of every line, or the least one; not said: a multiple */
+  lineRule?: 'exact' | 'atLeast'
   /** spacing before / after in pt */
   before?: number | null
   after?: number | null
   /** "page break before"; false: none, also when the style has it */
   pageBreak?: boolean | null
+  /**
+   * the look of the paragraph's mark (of an empty line and what is typed there, of a list's number): that of a run
+   * written from `src` with `set` over it, over what the mark has of its own (what is typed in the line has only the
+   * look of the run). `bare`: text of no run of the file, and the mark, start from the style alone,
+   * not from the mark of the paragraph this one is made from
+   */
+  mark?: { src?: SrcRef; set?: RunSet; bare?: boolean }
 }
 
-export type SpecRun =
+export type SpecRun = SpecContent & Stands
+
+type SpecContent =
   | { text: string; src?: SrcRef; set?: RunSet; lk?: string; cm?: string[]; tc?: TrackMark; mk?: string }
   | ((
-      | { obj: 'copy'; src: SrcRef; size?: [number, number]; alt?: string; rid?: string }
+      | { obj: 'copy'; src: SrcRef; size?: [number, number]; alt?: string; rid?: string; set?: RunSet }
+      /** a check box or a list of a form: the runs of its field, `src` the one the model names it by */
+      | { obj: 'form'; src: SrcRef; set?: RunSet }
       | { obj: 'image'; rid: string; w: number; h: number; name?: string; alt?: string }
       /** a picture that is not in the document: written as its words (see docx/away.ts) */
       | { obj: 'away'; at: string; alt?: string; linked?: boolean; mk?: string }
       /** `src`: the field of the file it is, written back from it */
       | { obj: 'field'; kind: 'PAGE' | 'NUMPAGES'; instr?: string; src?: SrcRef; set?: RunSet; other?: TrackMark; result?: string }
       /** a TeX formula with no source run (pasted): written as a new equation */
-      | { obj: 'math'; math: TexMath }
+      | { obj: 'math'; math: TexMath; set?: RunSet }
       /** a symbol character with no source run (pasted from another document): written as a new w:sym */
-      | { obj: 'sym'; sym: SymChar }
+      | { obj: 'sym'; sym: SymChar; set?: RunSet }
     ) & { lk?: string; cm?: string[]; tc?: TrackMark })
 
 export interface ParaSpec {
@@ -414,6 +628,8 @@ export interface ParaSpec {
   parts: SpecRun[][]
   /** the page break before each part after the first, where it is one of the file */
   breaks?: (PageBreak | null)[]
+  /** the tracked change of its paragraph mark (see `Paragraph.end`); not said: the mark is none */
+  end?: TrackMark
   pristine?: boolean
   /** the section break it ends with: that of a paragraph of the file (`SectionBreak.from`), or none; not said: its own, when it is the file's */
   keepSect?: number | boolean
@@ -436,14 +652,19 @@ export interface CellSpec {
   vAlign?: 'top' | 'middle' | 'bottom'
   /** a new cell, like the one `src` is: noted on the mark a converter left on that (see `legacy/odf/odt-record.ts`) */
   made?: boolean
+  /** as `TableCell`; absent: as the file has it */
+  tc?: TrackMark | null
 }
 
 export interface TableSpec {
   tid: number
   item?: number
   cols: number[]
-  /** `made`: a new row, like the one `src` is (that one's properties, and nothing else of it); `before`: as `TableRow` */
-  rows: { src?: number; made?: boolean; before?: number; cells: CellSpec[] }[]
+  /**
+   * `made`: a new row, like the one `src` is (that one's properties, and nothing else of it); `before`, `tc`: as `TableRow`
+   * (no `tc`: as the file has it); `hidden`: false where the row `src` is hidden and this one is not
+   */
+  rows: { src?: number; made?: boolean; before?: number; hidden?: false; tc?: TrackMark | null; cells: CellSpec[] }[]
 }
 
 /**
@@ -480,8 +701,39 @@ export interface EditOp {
 }
 
 export interface EditResult {
+  /** the look of a table new to the file, as it was written */
+  look?: TableLook
   blocks: Record<number, Block[]>
   markers: Record<number, (ListMarker & { lst?: 'bullet' | 'number' }) | null>
+  /** what the references to footnotes and endnotes show now, by `noteKey`: those the edit changed anywhere, and those in what it wrote */
+  notes?: Record<string, string>
+}
+
+/** the tracked changes a document has left */
+export interface ChangesLeft {
+  /** all of them, as a save would write them, in the body and beside it */
+  all: number
+  /** there are some that the editor's model does not have: in headers, notes, tables of contents, changes of format… */
+  rest: boolean
+  /** the names of the tracked moves among `all`, each of which counts as one there */
+  moves?: string[]
+}
+
+/** what accepting or rejecting the changes that the editor's model does not have did (see `settleChanges`), or taking that back */
+export interface DocxSettled extends Pick<EditResult, 'markers' | 'notes'> {
+  count: number
+  /** the paragraphs to be converted again */
+  pids: number[]
+  /** those that go: nothing is left of them */
+  drop: number[]
+  /** the tables it touched, as they are now */
+  tables: Table[]
+  hf?: Pick<HFSetResult, 'headers' | 'titlePg' | 'sects'>
+  page?: Pick<PageSetResult, 'page' | 'sects'>
+  /** the text of footnotes or endnotes changed: what was read of them (`docx.notes`) is to be read again */
+  noteText?: true
+  /** the comments of the file whose text changed, as they are now */
+  comments?: DocComment[]
 }
 
 /** built-in paragraph styles the picker always offers (created on first use when missing) */
@@ -513,6 +765,7 @@ export interface StyleLook {
   sz?: number | null
   /** raw font name */
   font?: string | null
+  /** as a style says it: in a right-to-left paragraph 'left' is the start of the line, its right side */
   align?: 'left' | 'center' | 'right' | 'justify' | 'distribute' | null
   /** line spacing: a multiple, or pt when `lineRule` says so */
   line?: number | null
@@ -526,13 +779,25 @@ export type HeaderFooters = Pick<DocxMeta, 'header' | 'footer' | 'firstHeader' |
 
 export type HFKind = 'header' | 'footer' | 'firstHeader' | 'firstFooter'
 
-/** one paragraph of a header / footer; `text` may hold {PAGE} and {NUMPAGES} (page number, page count) */
+/**
+ * One paragraph of a header / footer; `text` may hold {PAGE} and {NUMPAGES} (page number, page count). In a part the
+ * document has, the lines are compared with those it has: what is the same is left as it is, and what is not said here
+ * (`align`, `b`, `sz`) too.
+ */
 export interface HFLine {
   text: string
   align?: 'left' | 'center' | 'right'
   b?: boolean
-  /** font size, pt */
+  /** font size, pt; 0: none of its own, that of the style */
   sz?: number
+}
+
+/** how a document says it may be changed (w:documentProtection, enforced) */
+export interface Protection {
+  /** what may be changed: nothing, comments, everything as tracked changes, or the fields of the form */
+  edit: 'readOnly' | 'comments' | 'trackedChanges' | 'forms'
+  /** a password takes the protection off in Word (it is not asked for here) */
+  password?: true
 }
 
 /** a change of the headers / footers of the document (the final section's, used by every page) */
@@ -573,8 +838,48 @@ export interface CellBorders {
   l?: string
 }
 
+/** the sides of a cell, as `CellBorders` names them */
+export type TableSide = 'r' | 't' | 'b' | 'l'
+
+/** the margins of cells, pt */
+export type CellMargins = Partial<Record<'top' | 'left' | 'bottom' | 'right', number>>
+
+/** what one part of a table's look says of its cells */
+export interface TableRegion {
+  /** the fill; null: none, over what another part says */
+  shd?: string | null
+  /** CSS lines at the part's edges and between its cells ('none' for no line) */
+  borders?: Partial<Record<'top' | 'left' | 'bottom' | 'right' | 'insideH' | 'insideV', string>>
+  mar?: CellMargins
+  vAlign?: 'top' | 'middle' | 'bottom'
+}
+
+/** see `dressTable` */
+export interface TableLook {
+  /** by the part of the table (`wholeTable`, `firstRow`, `band1Horz`… as w:tblStylePr names them): what the table style says */
+  style: Record<string, TableRegion>
+  /** the rows and the columns in a band */
+  band: [number, number]
+  /** the parts the table takes from its style (w:tblLook) */
+  on: { firstRow: boolean; lastRow: boolean; firstCol: boolean; lastCol: boolean; hBand: boolean; vBand: boolean }
+  /** what the table says itself (w:tblPr), over its style */
+  own: Pick<TableRegion, 'borders' | 'mar'>
+  /** the room between two cells, and between a cell and the table's edge (w:tblCellSpacing), in pt: cells do not share their lines then */
+  gap?: number
+}
+
+/** what a cell says itself (w:tcPr), over its table's look */
+export interface CellOwn {
+  shd?: string | null
+  borders?: CellBorders
+  vAlign?: 'top' | 'middle' | 'bottom'
+  mar?: CellMargins
+}
+
 export interface TableCell {
   blocks: Block[]
+  /** what the cell says itself; `shd`, `vAlign`, `borders` and `pad` are that and what the table gives (see `dressTable`) */
+  own?: CellOwn
   /** [row, tc] index in the original table XML (template for cell properties) */
   src?: [number, number]
   colSpan: number
@@ -582,12 +887,18 @@ export interface TableCell {
   w?: number
   shd?: string
   vAlign?: 'top' | 'middle' | 'bottom'
+  /** its text is turned a quarter: read from the top down (`rl`) or from the bottom up (`lr`) */
+  turn?: 'rl' | 'lr'
+  /** the lines across it, as `CellBorders` gives them: from the top left corner down, from the bottom left one up */
+  cross?: { down?: string; up?: string }
   borders: CellBorders
   pad: [number, number, number, number]
   /** properties changed by the user, written back as the cell's own */
   set?: { shd?: boolean; borders?: boolean; vAlign?: boolean }
   /** made in the editor, like the cell `src` */
   made?: boolean
+  /** the cell was put in or deleted as a tracked change (w:cellIns, w:cellDel); null: it was, and that is decided */
+  tc?: TrackMark | null
 }
 
 export interface TableRow {
@@ -601,8 +912,10 @@ export interface TableRow {
   h?: number
   exact?: boolean
   header?: boolean
-  /** the row is deleted as a tracked change (w:trPr/w:del) */
-  del?: boolean
+  /** the row was put in or deleted as a tracked change (w:trPr/w:ins, w:del); null: it was, and that is decided */
+  tc?: TrackMark | null
+  /** the row is not shown (w:trPr/w:hidden); false: the file says so, and it no longer is (see `keepShown` of react/docx/tables) */
+  hidden?: boolean
   /** the row is not split across pages (w:cantSplit) */
   cantSplit?: boolean
 }
@@ -616,6 +929,10 @@ export interface TableFit {
 
 export interface Table {
   t: 'tbl'
+  /** its alternative text in the file (w:tblDescription, else w:tblCaption) */
+  alt?: string
+  /** what its cells look like by their places (absent in a table new in the editor until the worker has said) */
+  look?: TableLook
   /** what names a table of the file at the top level: its body item, and which of that item's tables it is (see `tableId`) */
   item?: number
   /** set once the table is regenerated by the editor (new or structurally changed) */
@@ -632,6 +949,11 @@ export interface Table {
   rows: TableRow[]
   align?: 'left' | 'center' | 'right'
   indL?: number
+  /**
+   * a right-to-left table (w:bidiVisual): its columns from the right, and all it says about left and right the other way
+   * round, `align` and `indL` too (see `shownCell`, `tableSide`)
+   */
+  bidi?: boolean
   w?: number
 }
 
@@ -644,9 +966,21 @@ export interface PageSetup {
   ml: number
   header: number
   footer: number
+  /** the margin above and below the file sets as an exact one (a negative number): while it is the margin, a tall header or footer does not move the text (see `textArea`) */
+  fixedTop?: number
+  fixedBottom?: number
+  /** room for the binding beside a margin, in pt, and where it is (absent: on the left); see `sidesOf` */
+  gutter?: number
+  gutterAt?: 'top' | 'right'
+  /** pages face each other: on an even one the left margin is that of the right side, and the other way (w:mirrorMargins) */
+  mirror?: boolean
   /** text columns (absent: one) and the gap between them, in pt */
   cols?: number
   colGap?: number
+  /** columns that are not equal: the width of each and the gap after it, in pt (then `colGap` says nothing) */
+  colOwn?: [number, number][]
+  /** a line stands between the columns (w:sep) */
+  colSep?: true
 }
 
 /**
@@ -692,6 +1026,10 @@ export type SectSetups = Map<number, { page: PageSetup; sx: SectExtra }>
 
 export interface DocxMeta {
   page: PageSetup
+  /** which tracked move each change of the file is a half of, see `moveGroups` (said once all of the body is read) */
+  moves?: Record<string, string>
+  /** those of the keys of `moves` that are of text or of a paragraph mark */
+  moveTexts?: string[]
   /** quick paragraph styles for the style picker */
   styles?: StyleInfo[]
   header?: Block[]
@@ -715,6 +1053,17 @@ export interface DocxMeta {
   decimal?: string
   /** lines under text go on under the spaces a line ends with (w:ulTrailSpace: Word's "draw underline on trailing spaces") */
   ulTrail?: boolean
+  /**
+   * the space after a paragraph and the space before the next are added up (w:doNotUseHTMLParagraphAutoSpacing); absent:
+   * the larger of the two is between them
+   */
+  addSpace?: boolean
+  /** a justified line that ends with a line break is not stretched (w:doNotExpandShiftReturn); absent: it is, in the PDF as in Word */
+  breakShort?: boolean
+  /** how the settings have notes numbered (a section's own `sx` wins) */
+  notePr?: { foot?: NotePr; end?: NotePr }
+  /** the color of the pages, '#rrggbb' (w:background, where the settings have it shown); absent: white */
+  back?: string
   /** final page setup known (end of document reached) */
   final?: boolean
   /** how the last section (the body's sectPr) starts after the one before it: 'nextPage', 'continuous'… */

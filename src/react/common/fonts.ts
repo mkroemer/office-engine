@@ -175,6 +175,37 @@ export function useHostFonts(fonts: readonly FontSource[] | undefined, onError?:
   return list
 }
 
+/**
+ * The host's fonts in the document the viewer is in too, when that is another than the script's (a frame): the text on
+ * screen there is drawn with that document's fonts. (The script's own set has them still: text is measured there.)
+ */
+export function useFontsThere(at: { readonly current: Element | null }, fonts: readonly FontSource[]) {
+  useEffect(() => {
+    const doc = at.current?.ownerDocument
+    const view = doc?.defaultView as (Window & typeof globalThis) | null | undefined
+    if (!fonts.length || !doc || doc === document || !view?.FontFace) return
+    const wanted = new Set(fonts.map(fontKey))
+    const added = new Map<string, FontFace>()
+    const add = (f: HostFace) => {
+      if (!wanted.has(f.key) || added.has(f.key) || f.data === undefined) return
+      try {
+        const face = new view.FontFace(faceFamily(f.src.family), f.data, faceDescriptors(f.src))
+        doc.fonts.add(face)
+        added.set(f.key, face)
+      } catch {
+        // as on the script's page, which has said so: the text is shown in the next font of its list
+      }
+    }
+    faces.forEach(add)
+    // (the bytes of a Blob are there once it is read)
+    const off = onFonts(add)
+    return () => {
+      off()
+      added.forEach((face) => doc.fonts.delete(face))
+    }
+  }, [at, fonts])
+}
+
 /** called when a face is held, settles or is let go */
 export function onFonts(fn: (f: HostFace, removed: boolean) => void) {
   listeners.add(fn)

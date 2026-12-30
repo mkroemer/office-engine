@@ -26,6 +26,8 @@ async function stubPrint(v: Viewer) {
               title: d.title,
               top: document.title,
               text: d.body.innerText.slice(0, 2000),
+              // a sheet is printed as the engine's pages, pictures of its words
+              words: [...d.querySelectorAll('svg text, svg tspan')].filter((t) => !t.firstElementChild).map((t) => t.textContent),
             })
           }
           w.document.execCommand = () => false
@@ -48,6 +50,7 @@ interface Printed {
   title: string
   top: string
   text: string
+  words: string[]
 }
 
 const file = (name: string, text: string, mimeType = 'text/plain') => ({ name, mimeType, buffer: Buffer.from(text) })
@@ -60,6 +63,7 @@ describe('File menu entries', () => {
       'Save', 'Rename…',
       'Word document', 'PDF document', 'Web page', 'Plain text', 'Markdown',
       'Document details', 'Print',
+      'About Office Engine',
     ])
   })
 
@@ -67,7 +71,7 @@ describe('File menu entries', () => {
     const v = await viewer({ src: 'samples/sample.xlsx', editable: true })
     const labels = await v.menuLabels()
     expect(labels).toContain('Import CSV into new sheet…')
-    expect(labels).toEqual(expect.arrayContaining(['Excel workbook', 'CSV (current sheet)', 'TSV (current sheet)']))
+    expect(labels).toEqual(expect.arrayContaining(['Excel workbook', 'Web page (current sheet)', 'CSV (current sheet)', 'TSV (current sheet)']))
   })
 
   test('presentations', async () => {
@@ -80,7 +84,7 @@ describe('File menu entries', () => {
   test('host entries and Close', async () => {
     const v = await viewer({ src: 'samples/sample.docx', items: true, close: true })
     const labels = await v.menuLabels()
-    expect(labels.slice(-3)).toEqual(['Share…', 'Version history', 'Close'])
+    expect(labels.slice(-4)).toEqual(['Share…', 'Version history', 'About Office Engine', 'Close'])
     await v.menu('Share…')
     await v.menu('Close')
     expect((await v.events('item')).map((e) => e.label)).toEqual(['Share'])
@@ -94,6 +98,52 @@ describe('File menu entries', () => {
     const labels = await w.menuLabels()
     expect(labels).not.toContain('Open…')
     expect(labels).not.toContain('Document')
+  })
+})
+
+describe('About', () => {
+  test('the version of the build, the links, and a report started with the version, the file and the browser', async () => {
+    const v = await viewer({ src: 'samples/sample.doc' })
+    await v.menu('About Office Engine')
+    const dlg = v.page.getByRole('dialog', { name: 'About Office Engine' })
+    await dlg.waitFor()
+    // (the version the fixture's build is given: see vite.e2e.config.ts)
+    expect(await dlg.locator('dl').innerText()).toMatch(/^Version\s+9\.8\.7\s+License\s+MIT\s+Website\s+p10node\.github\.io\/office-engine\s+Source code\s+github\.com\/p10node\/office-engine$/)
+    const links = await dlg.locator('a').evaluateAll((all) => all.map((a) => ({ text: a.textContent, href: (a as HTMLAnchorElement).href, target: (a as HTMLAnchorElement).target, rel: (a as HTMLAnchorElement).rel })))
+    expect(links.map((l) => l.text)).toEqual(['p10node.github.io/office-engine', 'github.com/p10node/office-engine', 'Report a problem'])
+    for (const l of links) expect([l.target, l.rel]).toEqual(['_blank', 'noopener noreferrer'])
+    const report = new URL(links[2].href)
+    expect(report.origin + report.pathname).toBe('https://github.com/p10node/office-engine/issues/new')
+    const agent = await v.page.evaluate(() => navigator.userAgent)
+    expect(report.searchParams.get('body')!.split('\n').slice(-4)).toEqual(['---', 'Office Engine 9.8.7', 'File: doc, shown as docx', `Browser: ${agent}`])
+    // nothing of the document: not its name either
+    expect(report.href).not.toContain('sample')
+    await v.page.keyboard.press('Escape')
+    await dlg.waitFor({ state: 'detached' })
+    expect(v.errors).toEqual([])
+  })
+
+  test('offered before a document is open, and for a file that does not open', async () => {
+    const v = await viewer({ src: 'samples/missing.docx', allowOpen: false }, { wait: false })
+    await v.page.getByRole('alert').waitFor()
+    expect(await v.menuLabels()).toEqual(['About Office Engine'])
+    await v.menu('About Office Engine')
+    const report = new URL(await v.page.getByRole('dialog').getByRole('link', { name: 'Report a problem' }).getAttribute('href') as string)
+    expect(report.searchParams.get('body')).not.toContain('File:')
+  })
+
+  test('about=false: not in the menu, nor by the controller', async () => {
+    const v = await viewer({ src: 'samples/sample.docx', about: false, controller: true })
+    expect(await v.menuLabels()).not.toContain('About Office Engine')
+    await v.page.evaluate(() => (window as any).__ctl.fileAction('about'))
+    await v.page.waitForTimeout(200)
+    expect(await v.page.getByRole('dialog').count()).toBe(0)
+  })
+
+  test('without the File menu a host opens it by the controller', async () => {
+    const v = await viewer({ src: 'samples/sample.docx', fileMenu: false, controller: true })
+    await v.page.evaluate(() => (window as any).__ctl.fileAction('about'))
+    await v.page.getByRole('dialog', { name: 'About Office Engine' }).waitFor()
   })
 })
 
@@ -144,7 +194,7 @@ describe('Download as', () => {
       ['samples/sample.xlsx', 0, 'Sales by region'],
     ] as const) {
       const v = await viewer({ src })
-      const html = await v.downloadAs('Web page')
+      const html = await v.downloadAs(src.endsWith('xlsx') ? 'Web page (current sheet)' : 'Web page')
       expect(html.name).toMatch(/^sample\.html$/)
       expect(html.text.startsWith('<!doctype html>')).toBe(true)
       expect(html.text).toContain(needle)
@@ -235,7 +285,7 @@ describe('Download as', () => {
     expect(await v.page.title()).toBe(before)
   })
 
-  test('print: documents paginated, sheets as a table, Ctrl+P', async () => {
+  test('print: documents paginated, sheets as the engine lays them out, Ctrl+P', async () => {
     const d = await viewer({ src: 'samples/sample.docx' })
     await stubPrint(d)
     await d.page.locator('.de-page').first().click()
@@ -248,30 +298,31 @@ describe('Download as', () => {
     await stubPrint(x)
     await x.menu('Print')
     const q = await printed(x)
-    expect(q.rows).toBeGreaterThan(50)
-    expect(q.text).toContain('Sales by region')
+    expect(q.tables).toBe(0)
+    expect(q.pages).toBeGreaterThan(0)
+    expect(q.words.join(' ')).toContain('Sales by region')
   })
 
-  test('print: a long sheet goes out as short tables, cells cut to fit instead of clipped', async () => {
+  test('a long sheet: printed page by page; its web page as short tables, with every text whole', async () => {
     const v = await viewer({ src: 'samples/sample.xlsx' })
     await v.page.locator('.de-tab[role=tab]', { hasText: 'Data' }).click()
     await v.page.waitForFunction(() => document.querySelector('.de-tab[aria-selected=true]')?.textContent === 'Data')
     await v.page.waitForTimeout(400)
     const ratio = await v.shown('D2')
     await stubPrint(v)
-    // the sheet must have loaded completely: try again while it is still loading
-    for (let i = 0; i < 20 && !(await v.page.evaluate(() => (window as any).__printed.length)); i++) {
-      await v.menu('Print')
-      await v.page.waitForTimeout(1000)
-    }
+    await v.menu('Print')
     const p = await printed(v)
-    expect(p.rows).toBe(5001)
-    expect(p.tables).toBeGreaterThanOrEqual(50)
-    expect(p.tableRows).toBeLessThanOrEqual(100)
-    expect(p.clipped).toBe(0)
-    // decimals shortened like the grid shows them
+    expect(p.pages).toBeGreaterThan(50)
+    // decimals shortened as the grid shows them, and the last row
     expect(ratio).toMatch(/^0\.\d+$/)
-    expect(p.text).toContain(`1\tItem 1\t651\t${ratio}`)
+    expect(p.words.join(' ')).toContain(`1 Item 1 651 ${ratio}`)
+    expect(p.words.join(' ')).toContain('5000 Item 5000')
+    // the web page: sheetPrintable's tables (it waits for the whole sheet)
+    const html = (await v.downloadAs('Web page (current sheet)')).text
+    expect((html.match(/<tr/g) ?? []).length).toBe(5001)
+    expect((html.match(/<table/g) ?? []).length).toBeGreaterThanOrEqual(50)
+    // (a text that may meet the next cell in another font is clipped there, not cut: #654)
+    expect(html).toContain('overflow: hidden;">Item 5000</td>')
   })
 })
 

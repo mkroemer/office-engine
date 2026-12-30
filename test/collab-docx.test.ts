@@ -495,8 +495,9 @@ describe('collab docx', () => {
     const strip = (xs: string[]) => xs.map((x) => x.split('|').slice(2).join('|'))
     const ta = text(a.st.blocks).map((x) => x.replace(/\|[^|]*\|/, '||'))
     expect(ta).toEqual(text(b.st.blocks).map((x) => x.replace(/\|[^|]*\|/, '||')))
-    // title + the first half of the text, the first table's cell, what Bob split off, the second table's cell
-    expect(strip(ta).slice(0, 4)).toEqual(['Quarterly ReportThis ', '', 'document shows bold, italic, underlined red and large text. Visit example.com.', ''])
+    // title, the first table's cell, the first half of the text (a table stands between the two paragraphs by now), what
+    // Bob split off, the second table's cell
+    expect(strip(ta).slice(0, 5)).toEqual(['Quarterly Report', '', 'This ', 'document shows bold, italic, underlined red and large text. Visit example.com.', ''])
     // the files say the same, in the same order
     const [ra, rb] = await Promise.all([a, b].map(async (x) => load(await x.client.call('save'))))
     expect(strip(text(ra.st.blocks))).toEqual(strip(ta))
@@ -829,7 +830,7 @@ describe('collab docx', () => {
     for (const x of [a, b]) x.collab.close()
   })
 
-  test('typing in a cell of a table whose removal is still on its way, and does not hold: the text is in the table for both', async () => {
+  test('typing in a cell of a table whose removal is still on its way, a table put before it: hers is gone for both, his stays', async () => {
     const hub = new CollabHub()
     const a = await open(hub, 'Ann', () => 0)
     const b = await open(hub, 'Bob', () => 0)
@@ -845,9 +846,8 @@ describe('collab docx', () => {
     // offline, Ann takes her table back
     a.transport.drop()
     a.editor.undo()
-    // meanwhile Bob types in its cell, then puts a table of his own before it: two batches. The first found Ann's
-    // editor without the table and was lost there; the second makes her removal a no-op (the paragraph and her table
-    // are no longer side by side), and her table came back as it was before Bob typed in it
+    // meanwhile Bob types in its cell, then puts a table of his own before it: two batches. The second made her removal
+    // a no-op once (the paragraph and her table are no longer side by side): her table came back, for one of them only
     const cell = `${b.st.blocks.findIndex((x) => x.t === 'tbl')}.0.0.0`
     opInsert(b.editor, { a: { pa: cell, o: 0 }, f: { pa: cell, o: 0 } }, 'Z')
     await settle([b.collab])
@@ -859,8 +859,8 @@ describe('collab docx', () => {
     const strip = (xs: string[]) => xs.map((x) => x.split('|').slice(2).join('|'))
     const ta = text(a.st.blocks).map((x) => x.replace(/\|[^|]*\|/, '||'))
     expect(ta).toEqual(text(b.st.blocks).map((x) => x.replace(/\|[^|]*\|/, '||')))
-    // the second paragraph, Bob's table, the empty paragraph it came with, Ann's table with what Bob typed
-    expect(strip(ta).slice(2, 5)).toEqual(['', '', 'Z'])
+    // the second paragraph, Bob's table, and what follows: what is typed in a cell goes with the table
+    expect(strip(ta).slice(2, 5)).toEqual(['', '', '1. Highlights'])
     const [ra, rb] = await Promise.all([a, b].map(async (x) => load(await x.client.call('save'))))
     expect(strip(text(ra.st.blocks))).toEqual(strip(ta))
     expect(strip(text(rb.st.blocks))).toEqual(strip(ta))
@@ -1165,6 +1165,38 @@ describe('collab docx headers / footers', () => {
     a.editor.undo()
     await settle([a.collab, b.collab, c.collab])
     expect(seen.at(-1)).not.toBe('Trang {PAGE}')
+    for (const x of [a, b, c]) x.client.destroy()
+  })
+})
+
+describe('collab docx header lines (#184)', () => {
+  test('two copies that change a line of one header, at once and undone, and a late joiner save the same part', async () => {
+    const hub = new CollabHub()
+    const a = await open(hub, 'Ann', () => 3)
+    const b = await open(hub, 'Bob', () => 5)
+    await settle([a.collab, b.collab])
+    const part = async (x: typeof a) => {
+      const zip = await ZipArchive.open(new BlobSource((await x.client.call('save')) as Blob))
+      return Promise.all(zip.list().map((e) => e.name).filter((n) => /word\/(header|footer)\d*\.xml$/.test(n)).sort().map((n) => zip.text(n)))
+    }
+    const same = async (...all: (typeof a)[]) => {
+      await settle(all.map((x) => x.collab))
+      const [first, ...rest] = await Promise.all(all.map(part))
+      for (const r of rest) expect(r).toEqual(first)
+      return first.join('')
+    }
+    await a.editor.setHeaderFooter({ parts: { header: [{ text: 'ACME draft', align: 'center', b: true }, { text: 'Internal only', align: 'right' }] } })
+    await same(a, b)
+    await Promise.all([
+      a.editor.setHeaderFooter({ parts: { header: [{ text: 'ACME drafts' }, { text: 'Internal only' }] } }),
+      b.editor.setHeaderFooter({ parts: { header: [{ text: 'ACME draft', sz: 9 }, { text: 'Internal only {PAGE}', sz: 9 }] } }),
+    ])
+    const xml = await same(a, b)
+    expect(xml).toContain('Internal only')
+    expect(xml.match(/<w:b\/>/g)!.length).toBeGreaterThan(0)
+    a.editor.undo()
+    const c = await open(hub, 'Cid', () => 0)
+    await same(a, b, c)
     for (const x of [a, b, c]) x.client.destroy()
   })
 })

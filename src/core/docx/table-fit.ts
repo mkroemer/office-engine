@@ -1,5 +1,5 @@
 import type { XEl } from '../xml'
-import type { Table, TableFit } from './types'
+import type { Table, TableCell, TableFit } from './types'
 
 /** a column too narrow for any text in it (pt): the narrowest the editor lets a column be dragged to */
 const NARROW = 12
@@ -89,3 +89,10 @@ export function columnWidths(t: Table, width: number): number[] {
   const total = fit.pt ?? (fit.pct ?? 1) * width
   return fit.cols.map((c) => +(c * total).toFixed(2))
 }
+
+/**
+ * The width (pt) a cell gives its content: the columns of the grid it spans (from column `g`, `span` of them), less its
+ * margins. (A line of its border stands in the margin.) `cols`: the table's columns where the text is, see `columnWidths`.
+ */
+export const cellRoom = (cols: number[], g: number, span: number, pad: TableCell['pad']): number =>
+  Math.max(1, cols.slice(g, g + Math.max(1, span)).reduce((a, b) => a + b, 0) - (pad?.[1] ?? 0) - (pad?.[3] ?? 0))

@@ -8,10 +8,13 @@ import { bool, int, num, str, type Val } from './values'
 
 // ---------------------------------------------------------------- argument helpers
 
-/** a date argument: whole serial, negative => #NUM! */
+/**
+ * a date argument: whole serial; negative, or past 31/12/9999 => #NUM!. (A `Date` past its own last day is NaN, and what
+ * walks from one coupon date to the next until it meets it would never end.)
+ */
 const date = (v: Value): number => {
   const n = Math.floor(num(v))
-  if (n < 0) throw ERR.NUM
+  if (n < 0 || n > ymdToSerial(9999, 12, 31)) throw ERR.NUM
   return n
 }
 
@@ -329,10 +332,12 @@ interface OddF {
   b: number
 }
 
-/** ODDFPRICE: coupons counted back from the first coupon; the odd first period is paid in proportion */
-function oddfPrice(o: OddF, yld: number): number {
+/**
+ * ODDFPRICE: coupons counted back from the first coupon; the odd first period is paid in proportion. Gives the price at a
+ * yield: the coupon dates are walked through once, not for each yield that ODDFYIELD tries.
+ */
+function oddfPrice(o: OddF): (yld: number) => number {
   const months = 12 / o.f
-  const g = 1 + yld / o.f
   const cpn = (100 * o.rate) / o.f
   const yf = serialToYmd(o.fc)
   const ym = serialToYmd(o.m)
@@ -346,9 +351,14 @@ function oddfPrice(o: OddF, yld: number): number {
   const As = basisDays(qs, o.s, o.b)
   const DSC = o.b === 0 || o.b === 4 ? E - As : qn - o.s
   const t1 = js - 1 + DSC / E
-  let p = o.red / Math.pow(g, N + t1) + (cpn * quasi(o.iss, o.fc, o.fc, o.f, o.b)) / Math.pow(g, t1)
-  for (let k = 1; k <= N; k++) p += cpn / Math.pow(g, k + t1)
-  return p - cpn * quasi(o.iss, o.s, o.fc, o.f, o.b)
+  const first = cpn * quasi(o.iss, o.fc, o.fc, o.f, o.b)
+  const accrued = cpn * quasi(o.iss, o.s, o.fc, o.f, o.b)
+  return (yld) => {
+    const g = 1 + yld / o.f
+    let p = o.red / Math.pow(g, N + t1) + first / Math.pow(g, t1)
+    for (let k = 1; k <= N; k++) p += cpn / Math.pow(g, k + t1)
+    return p - accrued
+  }
 }
 
 function oddfArgs(a: Value[]) {
@@ -637,12 +647,13 @@ export const FINANCIAL: Record<string, FnDef> = {
   ODDFPRICE: S(8, 9, (a) => {
     const { o, y } = oddfArgs(a)
     need(y >= 0)
-    return fin(oddfPrice(o, y))
+    return fin(oddfPrice(o)(y))
   }),
   ODDFYIELD: S(8, 9, (a) => {
     const { o, y: pr } = oddfArgs(a)
     need(pr > 0)
-    return fin(solve((y) => oddfPrice(o, y) - pr, o.rate > 0 ? o.rate : 0.05, -o.f))
+    const price = oddfPrice(o)
+    return fin(solve((y) => price(y) - pr, o.rate > 0 ? o.rate : 0.05, -o.f))
   }),
   ODDLPRICE: S(7, 8, (a) => {
     const [s, m, li, rate, yld, red] = [date(a[0]), date(a[1]), date(a[2]), num(a[3]), num(a[4]), num(a[5])]

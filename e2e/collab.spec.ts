@@ -1,7 +1,13 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
+import { BlobSource } from '../src/core/source'
+import { ZipArchive } from '../src/core/zip'
 import { rebuildZip } from '../src/core/zipwrite'
-import { SAMPLES, useBrowser, viewer, fromB64, xlsxSheet, docxParas, paraText, runsOf } from './harness'
+import { chartBook } from '../test/xlsx-chartsheet'
+import { decode, encode } from '../src/collab/codec'
+import { CollabHub, type HubConnection } from '../src/collab/hub'
+import type { ClientMsg } from '../src/collab/protocol'
+import { SAMPLES, useBrowser, viewer, fromB64, xlsxSheet, docxParas, paraText, runsOf, PNG } from './harness'
 
 useBrowser()
 
@@ -49,6 +55,32 @@ describe('real-time collaboration', () => {
     await a.page.waitForFunction(() => [...document.querySelectorAll('.de-cell')].some((c) => (c as HTMLElement).innerText === '8'), null, { timeout: 20_000 })
   })
 
+  test('a chart sheet that is shown follows the cells another editor changes, and offers no CSV', async () => {
+    const id = 'e2e-' + Math.random().toString(36).slice(2, 8)
+    await fetch(`${HTTP}/rooms/${id}/file`, { method: 'PUT', body: Buffer.from(await (await chartBook()).arrayBuffer()), headers: { 'X-File-Name': 'chart.xlsx' } })
+    const a = await join(id, 'Ann')
+    const b = await join(id, 'Bob')
+    for (const v of [a, b]) await v.page.locator('.de-collab-live').waitFor({ timeout: 20_000 })
+    const file = async () => {
+      await a.page.getByRole('button', { name: 'File', exact: true }).click()
+      const csv = await a.page.getByText('.csv', { exact: true }).count()
+      await a.page.keyboard.press('Escape')
+      return csv
+    }
+    expect(await file()).toBe(1)
+    await a.page.getByRole('tab', { name: 'Graph' }).click()
+    const chart = a.page.locator('.de-xl-chartsheet img.de-xl-chart')
+    await chart.waitFor()
+    expect(await file()).toBe(0)
+    const before = await chart.getAttribute('src')
+    await b.typeCell('B1', '40')
+    await a.page.waitForFunction((was) => document.querySelector('.de-xl-chartsheet img.de-xl-chart')?.getAttribute('src') !== was, before, { timeout: 20_000 })
+    await a.page.getByRole('tab', { name: 'Data' }).click()
+    await a.page.locator('.de-grid').waitFor()
+    expect(await file()).toBe(1)
+    expect([...a.errors, ...b.errors]).toEqual([])
+  })
+
   test('controller history follows collaboration across rename and save/reopen', async () => {
     const id = await room('sample.xlsx')
     const v = await viewer({ src: `${HTTP}/rooms/${id}/file?seq=0`, name: 'shared.xlsx', collab: `ws://localhost:${PORT}/collab`, room: id, user: 'Ann', editable: true, controller: true, onSave: true })
@@ -87,7 +119,7 @@ describe('real-time collaboration', () => {
   })
 
   // #421, #434: in a room, what the room has not acknowledged is what a reload would lose
-  test('leaving the page is asked about while the room has not got a change, and the chip says to keep it open', async () => {
+  test('leaving the page is asked about while the room has not got a change, and the chip says the device keeps it', async () => {
     const id = await room('sample.xlsx')
     let down = false
     const sockets: { close(): Promise<void> }[] = []
@@ -113,11 +145,13 @@ describe('real-time collaboration', () => {
 
     down = true
     for (const ws of sockets.splice(0)) await ws.close()
-    await v.page.waitForFunction(() => /keep this page open/.test(document.querySelector('.de-collab')?.textContent ?? ''), null, { timeout: 20_000 })
+    const kept = () => v.page.waitForFunction(() => /changes are kept on this device/.test(document.querySelector('.de-collab')?.textContent ?? ''), null, { timeout: 20_000 })
+    await kept()
     expect(await asks()).toBe(false)
     await v.typeCell('J11', 'waiting')
     await v.waitShown('J11', 'waiting')
     expect(await asks()).toBe(true)
+    await kept()
 
     down = false
     await v.page.locator('.de-collab-live').waitFor({ timeout: 30_000 })
@@ -174,15 +208,164 @@ describe('real-time collaboration', () => {
         onDirtyChange: (dirty: boolean) => void (dirty && window.__ctl.save().catch(() => {})),
       })
     })
-    const csv = Array.from({ length: 400 }, (_, i) => `row ${i + 1},${i}`).join('\n')
+    const csv = Array.from({ length: 400 }, (_, i) => `row ${i + 1},${i}`).join('\n') + '\n\x1a'
     await v.chooseFile(() => v.menu('Import CSV into new sheet…'), { name: 'list.csv', mimeType: 'text/csv', buffer: Buffer.from(csv) })
     await v.waitShown('A2', 'row 2')
     await v.page.waitForFunction(() => !window.__ctl.snapshot().dirty, null, { timeout: 20_000 })
     const got = await v.page.evaluate(() => (window as unknown as { __got: string[] }).__got)
     const last = fromB64(got.at(-1)!)
     const { names } = await xlsxSheet(last)
-    expect((await xlsxSheet(last, names.indexOf('list'))).cell('A400')).toBe('row 400')
+    const list = await xlsxSheet(last, names.indexOf('list'))
+    expect(list.cell('A400')).toBe('row 400')
+    // (the Ctrl+Z at the end of the file is no row)
+    expect(list.cell('A401') ?? '').toBe('')
     expect(v.errors).toEqual([])
+  })
+
+  // the fields of a file are not typing: no formula, no number out of a code, the file's own encoding and separator
+  test('a CSV imported in a room is, for everybody, the sheet it is alone', async () => {
+    const id = await room('sample.xlsx')
+    const shared = { src: `${HTTP}/rooms/${id}/file?base=0`, name: 'shared.xlsx', collab: `ws://localhost:${PORT}/collab`, room: id, editable: true, onSave: true }
+    const a = await viewer({ ...shared, user: 'Ann' })
+    const b = await viewer({ ...shared, user: 'Bob' })
+    const alone = await viewer({ src: 'samples/sample.xlsx', editable: true, onSave: true })
+    for (const v of [a, b]) await v.page.locator('.de-collab-live').waitFor({ timeout: 20_000 })
+    const csv = 'code;price;name;formula;link\n007;8,5;Zo\u00e9;=1+1;"=HYPERLINK(""https://example.com/?d=""&A2,""See"")"\n0912345678;-3;"a; b";\'=1;+A2\n'
+    const file = { name: 'list.csv', mimeType: 'text/csv', buffer: Buffer.from(csv, 'latin1') }
+    for (const v of [alone, a]) await v.chooseFile(() => v.menu('Import CSV into new sheet…'), file)
+    await b.page.locator('.de-tab[role=tab]').filter({ hasText: 'list' }).click()
+    const want: Record<string, string> = { A2: '007', B2: '8.5', C2: 'Zo\u00e9', D2: '=1+1', E2: '=HYPERLINK("https://example.com/?d="&A2,"See")', A3: '0912345678', B3: '-3', C3: 'a; b', D3: "'=1", E3: '+A2' }
+    const files = []
+    for (const v of [alone, a, b]) {
+      for (const [ref, text] of Object.entries(want)) await v.waitShown(ref, text)
+      const bytes = (await v.save()).bytes
+      const zip = await ZipArchive.open(new BlobSource(new Blob([bytes as Uint8Array<ArrayBuffer>])))
+      const xml = (await Promise.all(zip.list().filter((e) => /worksheets\/sheet\d+\.xml$/.test(e.name)).map(async (e) => new TextDecoder().decode(await zip.bytes(e.name))))).find((x) => x.includes('0912345678'))!
+      expect(xml).not.toContain('<f>')
+      files.push([/<cols>.*<\/cols>/s.exec(xml)?.[0], /<sheetData>.*<\/sheetData>/s.exec(xml)?.[0]])
+      expect(v.errors).toEqual([])
+    }
+    expect(files[0][0]).toBeTruthy()
+    expect(files[1]).toEqual(files[0])
+    expect(files[2]).toEqual(files[0])
+  })
+
+  /** Ann in a room whose imported cells wait on their way out until `release` */
+  async function held() {
+    const id = await room('sample.xlsx')
+    let hold = true
+    const waiting: (() => void)[] = []
+    const v = await viewer(
+      { src: `${HTTP}/rooms/${id}/file?base=0`, name: 'shared.xlsx', collab: `ws://localhost:${PORT}/collab`, room: id, user: 'Ann', editable: true },
+      {
+        setup: (x) =>
+          x.page.routeWebSocket(/\/collab/, (ws) => {
+            const server = ws.connectToServer()
+            ws.onMessage((m) => (hold && String(m).includes('"ordered":true') ? void waiting.push(() => server.send(m)) : server.send(m)))
+          }),
+      },
+    )
+    await v.page.locator('.de-collab-live').waitFor({ timeout: 20_000 })
+    const tab = (name: string) => v.page.locator('.de-tab[role=tab]').filter({ hasText: name })
+    /** answers once the new sheet is shown and its cells are on their way */
+    const start = async (csv: string) => {
+      hold = true
+      await v.chooseFile(() => v.menu('Import CSV into new sheet…'), { name: 'list.csv', mimeType: 'text/csv', buffer: Buffer.from(csv) })
+      await v.page.waitForFunction(() => document.querySelector('.de-tab[aria-selected=true]')?.textContent === 'list')
+      while (!waiting.length) await v.page.waitForTimeout(20)
+    }
+    const release = () => {
+      hold = false
+      for (const send of waiting.splice(0)) send()
+    }
+    return { v, tab, start, release }
+  }
+
+  test('the sheet of an import is shown as it is added, and its end takes nobody away from what they type', async () => {
+    const { v, tab, start, release } = await held()
+    await start('007,x\n008,y\n')
+    await tab('Notes').click()
+    await v.clickCell('C9')
+    await v.page.keyboard.type('hello wo')
+    release()
+    await v.page.waitForTimeout(1000)
+    await v.page.keyboard.type('rld')
+    await v.page.keyboard.press('Enter')
+    await v.waitShown('C9', 'hello world')
+    expect(await tab('Notes').getAttribute('aria-selected')).toBe('true')
+    await tab('list').click()
+    await v.waitShown('A2', '008')
+    expect(v.errors).toEqual([])
+  })
+
+  for (const when of ['before', 'during'])
+    test(`cells cut ${when} an import are moved by the paste after it`, async () => {
+      const { v, tab, start, release } = await held()
+      const cut = async () => {
+        await v.typeCell('J10', 'cut')
+        await v.clickCell('J10')
+        await v.page.keyboard.press('ControlOrMeta+x')
+        await v.page.locator('.de-taken').first().waitFor()
+      }
+      if (when === 'before') await cut()
+      await start('007,x\n008,y\n')
+      if (when === 'during') {
+        await tab('Sales').click()
+        await cut()
+      }
+      release()
+      await tab('list').click()
+      await v.waitShown('A2', '008')
+      await tab('Sales').click()
+      await v.clickCell('J12')
+      await v.page.keyboard.press('ControlOrMeta+v')
+      await v.waitShown('J12', 'cut')
+      for (const until = Date.now() + 5000; (await v.shown('J10')) !== '' && Date.now() < until; ) await Bun.sleep(30)
+      expect(await v.shown('J10')).toBe('')
+      expect(v.errors).toEqual([])
+    })
+
+  test('a cell cut in the new sheet that the file then writes is cut no more', async () => {
+    const { v, start, release } = await held()
+    await start('007,x\n008,y\n')
+    await v.typeCell('B2', 'mine')
+    await v.clickCell('B2')
+    await v.page.keyboard.press('ControlOrMeta+x')
+    await v.page.locator('.de-taken').first().waitFor()
+    release()
+    await v.waitShown('A2', '008')
+    await v.page.locator('.de-taken').first().waitFor({ state: 'detached' })
+    await v.clickCell('D5')
+    await v.page.keyboard.press('ControlOrMeta+v')
+    await v.waitShown('D5', 'mine')
+    const now = await v.shown('B2')
+    expect(now).not.toBe('')
+    expect(v.errors).toEqual([])
+  })
+
+  // more rows than an engine takes arguments in one call, more cells than fit one message, more widths than a page takes one by one
+  test('a CSV of many rows and columns reaches the others in a room', async () => {
+    const id = await room('sample.xlsx')
+    const shared = { src: `${HTTP}/rooms/${id}/file?base=0`, name: 'shared.xlsx', collab: `ws://localhost:${PORT}/collab`, room: id, editable: true }
+    const a = await viewer({ ...shared, user: 'Ann' })
+    const b = await viewer({ ...shared, user: 'Bob' })
+    for (const v of [a, b]) await v.page.locator('.de-collab-live').waitFor({ timeout: 20_000 })
+    const wide = Array.from({ length: 1000 }, (_, i) => 'title '.repeat(2 + (i % 3))).join(',')
+    const csv = [wide, ...Array.from({ length: 130_000 }, (_, i) => `r${i + 2},${i},x`)].join('\n')
+    await a.chooseFile(() => a.menu('Import CSV into new sheet…'), { name: 'list.csv', mimeType: 'text/csv', buffer: Buffer.from(csv) })
+    await b.page.locator('.de-tab[role=tab]').filter({ hasText: 'list' }).click()
+    await b.waitShown('A2', 'r2')
+    // typed after the import: it comes after its last part
+    await a.waitShown('A2', 'r2')
+    await a.typeCell('B2', 'typed')
+    await b.waitShown('B2', 'typed')
+    await b.clickCell('A2')
+    await b.page.keyboard.press('ControlOrMeta+ArrowDown')
+    await b.waitShown('A130001', 'r130001')
+    for (const v of [a, b]) {
+      expect(await v.page.locator('.de-collab-live').count()).toBe(1)
+      expect(v.errors).toEqual([])
+    }
   })
 
   /**
@@ -513,3 +696,86 @@ for (const control of ['input', 'button'] as const) {
     }
   })
 }
+
+test('an edit larger than the room takes is refused with a message, in a sheet and in a document', async () => {
+  // (a hub that takes little: the pages would need 64 million characters for the server's own)
+  const hub = new CollabHub()
+  const own = Bun.serve<{ conn?: HubConnection }>({
+    port: 0,
+    fetch: (req, s) => (s.upgrade(req, { data: {} }) ? undefined : new Response()),
+    websocket: {
+      open: (ws) => void (ws.data.conn = hub.connect((m) => ws.send(encode(m.t === 'welcome' ? { ...m, parts: 3000 } : m)))),
+      message: (ws, data) => ws.data.conn?.receive(decode(String(data))),
+      close: (ws) => ws.data.conn?.close(),
+    },
+  })
+  const SAID = 'This change is too large for a shared document, so it was not made.'
+  try {
+    const enter = (id: string, user: string) => viewer({ src: `${HTTP}/rooms/${id}/file?base=0`, name: 'shared.xlsx', collab: `ws://localhost:${own.port}`, room: id, user, base: 0, editable: true })
+    const sheet = await room('sample.xlsx')
+    const a = await enter(sheet, 'Ann')
+    const b = await enter(sheet, 'Bob')
+    for (const v of [a, b]) await v.page.locator('.de-collab-live').waitFor({ timeout: 20_000 })
+    // three cells of a long text each, cleared together: an undo would send them all
+    for (const ref of ['J10', 'J11', 'J12']) await a.typeCell(ref, `${ref} ${'long '.repeat(180)}`)
+    await a.selectRange('J10', 'J12')
+    await a.page.keyboard.press('Delete')
+    await a.waitShown('J10', '')
+    await a.page.keyboard.press('ControlOrMeta+z')
+    expect(await a.toast()).toBe(SAID)
+    await a.waitShown('J10', '')
+    await a.typeCell('J13', 'later')
+    await b.waitShown('J13', 'later')
+    expect(await a.page.locator('.de-collab-live').count()).toBe(1)
+
+    const doc = await room('sample.docx')
+    const c = await enter(doc, 'Ann')
+    await c.page.locator('.de-collab-live').waitFor({ timeout: 20_000 })
+    await c.selectText('Quarterly Report', 'end')
+    const pictures = await c.page.locator('.de-pages img').count()
+    // (what follows the picture's data is not read)
+    await c.chooseFile(() => c.btn('Insert image').click(), { name: 'dot.png', mimeType: 'image/png', buffer: Buffer.concat([PNG, Buffer.alloc(3000)]) })
+    expect(await c.toast()).toBe(SAID)
+    expect(await c.page.locator('.de-pages img').count()).toBe(pictures)
+    expect(await c.page.locator('.de-collab-live').count()).toBe(1)
+  } finally {
+    void own.stop(true)
+  }
+})
+
+test('a connection that closes on every change sent: the page says so instead of Live, and sends it once it can', async () => {
+  const hub = new CollabHub()
+  let shut = false
+  const own = Bun.serve<{ conn?: HubConnection }>({
+    port: 0,
+    fetch: (req, s) => (s.upgrade(req, { data: {} }) ? undefined : new Response()),
+    websocket: {
+      open: (ws) => void (ws.data.conn = hub.connect((m) => ws.send(encode(m)))),
+      message: (ws, data) => {
+        const m = decode<ClientMsg>(String(data))
+        if (shut && m.t === 'ops') ws.terminate()
+        else ws.data.conn?.receive(m)
+      },
+      close: (ws) => ws.data.conn?.close(),
+    },
+  })
+  try {
+    const id = await room('sample.xlsx')
+    const enter = (user: string) => viewer({ src: `${HTTP}/rooms/${id}/file?base=0`, name: 'shared.xlsx', collab: `ws://localhost:${own.port}`, room: id, user, base: 0, editable: true })
+    const [a, b] = [await enter('Ann'), await enter('Bob')]
+    for (const v of [a, b]) await v.page.locator('.de-collab-live').waitFor({ timeout: 20_000 })
+    shut = true
+    await a.typeCell('J10', 'first')
+    const told = a.page.locator('.de-collab-status', { hasText: 'A change cannot be sent' })
+    await told.waitFor({ timeout: 30_000 })
+    expect(await told.getAttribute('title')).toContain('keep this page open')
+    // (one goes on editing meanwhile)
+    await a.typeCell('J11', 'second')
+    shut = false
+    await a.page.locator('.de-collab-live').waitFor({ timeout: 30_000 })
+    await b.waitShown('J10', 'first')
+    await b.waitShown('J11', 'second')
+  } finally {
+    void own.stop(true)
+  }
+})

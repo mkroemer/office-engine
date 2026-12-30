@@ -1,5 +1,6 @@
 import { dict } from './dict'
-import type { Block, DocxMeta } from './docx/types'
+import { scriptParts } from './docx/scripts'
+import type { Block, DocxMeta, RunStyle } from './docx/types'
 
 /** Maps Office font names to CSS stacks with metric-compatible fallbacks. */
 const ALIASES: Record<string, string> = dict({
@@ -119,13 +120,18 @@ export const cssUrl = (url: string) => `url("${url.replace(/["\\\n\r\f]/g, (c) =
 
 /** the CSS font stacks text of these DOCX blocks is set in: runs, list markers, empty paragraphs, cells, text boxes */
 export function docxFonts(blocks: Iterable<Block>, into = new Set<string>()): Set<string> {
+  const add = (text: string, s: RunStyle) => {
+    if (s.font) into.add(s.font)
+    for (const part of scriptParts(text, s) ?? []) if (part.s.font) into.add(part.s.font)
+  }
   const walk = (b: Block) => {
     if (b.t === 'p') {
       if (b.markFont) into.add(b.markFont)
-      if (b.marker?.s.font) into.add(b.marker.s.font)
+      if (b.marker) add(b.marker.text, b.marker.s)
       for (const x of b.runs) {
         if (x.t === 'box') x.blocks.forEach(walk)
-        else if ((x.t === 'text' || x.t === 'field' || x.t === 'ref') && x.s.font) into.add(x.s.font)
+        else if (x.t === 'text' || x.t === 'field' || x.t === 'ref') add('text' in x ? x.text : '1', x.s)
+        if (x.t === 'ref' && x.ruby) add(x.ruby.text, x.ruby.s)
       }
     } else if (b.t === 'tbl') for (const r of b.rows) for (const c of r.cells) c.blocks.forEach(walk)
   }

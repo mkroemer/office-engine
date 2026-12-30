@@ -514,7 +514,9 @@ export class PagesConverter {
           (fill ? `<a:solidFill><a:srgbClr val="${fill}"/></a:solidFill>` : '<a:noFill/>') +
           (line ? `<a:ln w="${emu(lineW)}"><a:solidFill><a:srgbClr val="${line}"/></a:solidFill></a:ln>` : '<a:ln><a:noFill/></a:ln>') +
           `</wps:spPr><wps:txbx><w:txbxContent>${body || '<w:p/>'}</w:txbxContent></wps:txbx>` +
-          `<wps:bodyPr wrap="square" lIns="${ins(1, 4)}" tIns="${ins(2, 4)}" rIns="${ins(3, 4)}" bIns="${ins(4, 4)}"><a:noAutofit/></wps:bodyPr>` +
+          `<wps:bodyPr wrap="square" lIns="${ins(1, 4)}" tIns="${ins(2, 4)}" rIns="${ins(3, 4)}" bIns="${ins(4, 4)}">` +
+          // (the file is not read for whether the box grows with its text: it does, rather than cut any of it)
+          '<a:spAutoFit/></wps:bodyPr>' +
           '</wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>',
       },
     ]

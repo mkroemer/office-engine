@@ -78,9 +78,9 @@ export function useBrowser(opts: { args?: string[] } = {}) {
 export type Params = Record<string, string | number | boolean>
 
 /** Opens the fixture with DocViewer props from `params` and waits for the document; `setup` runs before the page loads (routes, init scripts). */
-export async function viewer(params: Params, opts: { wait?: boolean; page?: string; viewport?: { width: number; height: number }; locale?: string; touch?: boolean; setup?: (v: Viewer) => Promise<unknown> } = {}) {
+export async function viewer(params: Params, opts: { wait?: boolean; page?: string; viewport?: { width: number; height: number }; locale?: string; timezone?: string; touch?: boolean; setup?: (v: Viewer) => Promise<unknown> } = {}) {
   if (!shared) throw new Error('useBrowser() missing')
-  const options = { viewport: opts.viewport ?? { width: 1600, height: 1000 }, acceptDownloads: true, locale: opts.locale, ...(opts.touch ? { hasTouch: true } : {}) }
+  const options = { viewport: opts.viewport ?? { width: 1600, height: 1000 }, acceptDownloads: true, locale: opts.locale, timezoneId: opts.timezone, ...(opts.touch ? { hasTouch: true } : {}) }
   // a test past its time has its processes killed by bun, the browser of the file with them: the next test, or the same
   // one run again (--retry), starts another instead of failing at once. (Playwright may not know it is gone yet.)
   const ctx = await shared.browser.newContext(options).catch(async (e: Error) => {
@@ -112,7 +112,7 @@ export async function viewer(params: Params, opts: { wait?: boolean; page?: stri
   return v
 }
 
-export const READY = { docx: '.de-page-inner', xlsx: '.de-grid', pptx: '.de-slide-inner', pdf: '.de-pdf-page .textLayer span' } as const
+export const READY = { docx: '.de-page-inner', xlsx: '.de-grid, .de-xl-chartsheet', pptx: '.de-slide-inner', pdf: '.de-pdf-page .textLayer span' } as const
 
 export class Viewer {
   readonly errors: string[] = []
@@ -336,7 +336,8 @@ export class Viewer {
             const cell = el.closest('.de-cell')
             if (cell) return (cell as HTMLElement).innerText === text
           }
-          return false
+          // (an empty cell is not drawn)
+          return text === ''
         },
         { ...p, text },
         { timeout: 10_000 },

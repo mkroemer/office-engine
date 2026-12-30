@@ -2,7 +2,7 @@
 
 const B64 = '$b64'
 
-function toB64(u8: Uint8Array): string {
+export function toB64(u8: Uint8Array): string {
   let s = ''
   for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode(...u8.subarray(i, i + 0x8000))
   return btoa(s)

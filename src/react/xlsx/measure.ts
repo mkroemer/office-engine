@@ -1,4 +1,8 @@
+import type { CSSProperties } from 'react'
+import { cssColor } from '../../core/color'
 import { rotatedRowHeight } from '../../core/xlsx/rowfit'
+import type { TextRun } from '../../core/xlsx/types'
+import { cssFont } from '../../core/fonts'
 import { fontPx } from './fit'
 
 type Css = Record<string, string | number | undefined>
@@ -148,4 +152,19 @@ export function wrapHeights(cells: Wrapped[], base: Base, basePx: number): numbe
 /** height in px a row needs to show a line of `text` turned by `rot` degrees (255: stacked, a letter per line) */
 export function rotatedHeight(text: string, css: Css, base: Base, basePx: number, rot: number): number {
   return rotatedRowHeight(textWidth(text, css, base, basePx), [...text].length, fontPx(css.fontSize as string | number | undefined, basePx), rot)
+}
+
+/** the font of a part of a rich text: what its run properties say, and nothing of the cell's font where they are silent */
+export function runCss(r: TextRun): CSSProperties | undefined {
+  if (!r.own) return undefined
+  const deco = [r.u ? 'underline' : '', r.strike ? 'line-through' : ''].filter(Boolean).join(' ')
+  const css: CSSProperties = { fontWeight: r.b ? 700 : 400, fontStyle: r.i ? 'italic' : 'normal' }
+  if (deco) css.textDecoration = deco
+  const color = r.color && cssColor(r.color)
+  if (color) css.color = color
+  if (r.sz) css.fontSize = `${r.va ? r.sz * 0.7 : r.sz}pt`
+  else if (r.va) css.fontSize = '0.7em'
+  if (r.font) css.fontFamily = cssFont(r.font)
+  if (r.va) css.verticalAlign = r.va === 'superscript' ? 'super' : 'sub'
+  return css
 }

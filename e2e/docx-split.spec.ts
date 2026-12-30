@@ -223,8 +223,8 @@ describe('a paragraph whose tabs are laid out', () => {
       ['<w:ind w:left="720" w:hanging="720"/>', ''],
       ['', '<w:rPr><w:u w:val="single"/></w:rPr>'],
     ]) {
-      const v = await open(bareDocx(filler(28) + `<w:p><w:pPr>${pPr}</w:pPr>${runs(rPr)}</w:p>`))
-      const fr = await fragments(v, 28)
+      const v = await open(bareDocx(filler(29) + `<w:p><w:pPr>${pPr}</w:pPr>${runs(rPr)}</w:p>`))
+      const fr = await fragments(v, 29)
       expect([pPr + rPr, fr.map((f) => f.page)]).toEqual([pPr + rPr, [1, 2]])
       expect(fr.map((f) => f.text).join('')).toBe(text)
       // the first part fills its page (to a line or two from the bottom: no last line alone on the next), cut where a line ends

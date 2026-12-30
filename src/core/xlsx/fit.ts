@@ -21,7 +21,13 @@ export const NUMBER_PAD = 4
 /** px a side of a cell keeps free by itself */
 const SIDE_PAD = 3
 
-/** a number as the General format writes it: plain digits, a point, an exponent */
+/**
+ * The width in px of a column of an imported text file whose longest text is `textPx` wide in the font drawn with: the
+ * import's guess `w` where the text and the cell's padding (6 px) fit it, else wide enough (`ColInfo.fit`).
+ */
+export const widenedColumn = (textPx: number, w: number): number => (textPx + 6 > w ? textPx + 12 : w)
+
+/** a number as the General format writes it: plain digits, a decimal sign (a point here), an exponent */
 const PLAIN = /^-?(?:\d+\.?\d*|\.\d+)(?:E[+-]?\d+)?$/i
 
 /**
@@ -68,7 +74,7 @@ export interface Fitted {
  * of a digit in the workbook's font, where `room` is a column's (a turned number has the height of its row, which is
  * in px of the page).
  */
-export function fitNumber(text: string, room: number, box: number, size: (s: string) => number, general: boolean, digit = DIGIT_PX): Fitted {
+export function fitNumber(text: string, room: number, box: number, size: (s: string) => number, general: boolean, digit = DIGIT_PX, decimal = '.'): Fitted {
   const unit = Math.min(1, DIGIT_PX / digit)
   const fits = (s: string) => size(s) * unit <= room + 1e-6
   const shown = (s: string): Fitted => {
@@ -77,10 +83,11 @@ export function fitNumber(text: string, room: number, box: number, size: (s: str
   }
   if (fits(text)) return shown(text)
   // fewer characters until it fits: the decimals go first, then the plain form for the scientific one
-  if (general && PLAIN.test(text)) {
-    const v = Number(text)
+  const plain = text.replace(decimal, '.')
+  if (general && PLAIN.test(plain)) {
+    const v = Number(plain)
     for (let n = Math.min(text.length - 1, 21); n >= 1; n--) {
-      const s = formatGeneral(v, n)
+      const s = formatGeneral(v, n, decimal)
       if (s[0] === '#') break
       if (fits(s)) return shown(s)
     }

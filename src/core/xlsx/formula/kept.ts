@@ -7,6 +7,7 @@
  * range only grows, and is dropped when a cell already taken is stored in. Every answer is the one that reading the
  * cells one by one gives; where that cannot be told (`undefined`), the function reads them.
  */
+import { getDayFirst } from './dates'
 import { FormulaError, type Value } from './types'
 import { compare, compareText, fold, numEq, plain, type Equality } from './values'
 
@@ -116,8 +117,8 @@ export class Cells {
   /** a text beyond plain ASCII (the collator says what it equals), a number that is not finite (it "equals" every other) */
   private odd = false
   private wild = false
-  /** the numbers that texts read as */
-  private asNumber?: { upTo: number; where: Map<number, Where> }
+  /** the numbers that texts read as, for the formulas that read a date with the month first and for those with the day first */
+  private asNumber: Partial<Record<'month' | 'day', { upTo: number; where: Map<number, Where> }>> = {}
   private sortedBy?: Map<string, Groups | null>
   private runs?: Map<string, { at: number[]; best: Ordered[] } | null>
   /** the totals of all the cells; those of a running range are marked as they are asked: see `tally` */
@@ -283,7 +284,8 @@ export class Cells {
     const n = eq.n
     if (this.wild || !Number.isFinite(n)) return undefined
     // a text that reads as the number is equal to it too
-    const t = (this.asNumber ??= { upTo: 0, where: new Map() })
+    const order = getDayFirst() ? 'day' : 'month'
+    const t = (this.asNumber[order] ??= { upTo: 0, where: new Map() })
     work.walked += this.list.length - t.upTo
     for (let i = t.upTo; i < this.list.length; i++) {
       const v = this.list[i]
@@ -292,7 +294,7 @@ export class Cells {
       if (read !== null) put(t.where, read, i)
     }
     t.upTo = this.list.length
-    return this.join(String(n), () => merge(this.equalNumbers(n), all(t.where.get(n))))
+    return this.join(`${order}${n}`, () => merge(this.equalNumbers(n), all(t.where.get(n))))
   }
 
   /** what `make` puts together, once for as long as the list is */

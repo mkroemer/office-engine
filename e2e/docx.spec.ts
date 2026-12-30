@@ -126,10 +126,10 @@ describe('docx editing', () => {
     const v = await open()
     await v.selectText('document')
     await v.btn('Text color').click()
-    await v.page.locator('.de-tb-pop .de-tb-grid button[title="#ff0000"]').click()
+    await v.page.locator('.de-tb-pop .de-tb-grid button[data-color="#ff0000"]').click()
     await v.selectText('shows')
     await v.btn('Highlight color').click()
-    await v.page.locator('.de-tb-pop .de-tb-grid button[title="#ffff00"]').click()
+    await v.page.locator('.de-tb-pop .de-tb-grid button[data-color="#ffff00"]').click()
     await v.page.waitForTimeout(200)
     const p = (await docxParas((await v.save()).bytes)).find((x) => paraText(x).startsWith('This document'))!
     expect(runsOf(p).find((r) => r.text.includes('document'))!.s.color).toBe('#ff0000')

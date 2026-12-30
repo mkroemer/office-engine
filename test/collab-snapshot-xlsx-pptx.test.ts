@@ -381,8 +381,9 @@ describe('xlsx: a copy that joined from a snapshot', () => {
     await settle([a, b])
     await a.client.call('xlsx.undo')
     await settle([a, b])
-    // (two threads on one cell would be one thread and its answer once the file is read again)
-    expect(await at(a)).toEqual({ 'note 1': 2, 'note 3': 1 })
+    // Each goes back with the row it is on. (Two threads on one cell would be one thread and its answer once the file is
+    // read again.)
+    expect(await at(a)).toEqual({ 'note 1': 1, 'note 3': 2 })
     await same([a, b])
     const re = await DocumentClient.open(await a.client.call('save'), { worker: false })
     await prepareOf('xlsx', re)

@@ -1,4 +1,5 @@
 /** Formula text rewriting (fill/copy, row/col insert/delete, sheet rename) and dependency extraction. */
+import { bracketed } from './structured'
 import { tokenize, type Token } from './lexer'
 import { parseFormula, type Ast, type WrittenOut } from './parser'
 import { fmtRef, normalizeRef, quoteSheet, refInBounds, sameSheet, type RefAddr } from './refs'
@@ -103,22 +104,50 @@ export interface ShiftOp {
   at: number
   /** >0 insert count, <0 delete count */
   delta: number
+  /** the `rowLimit` of the sheet that moved, where it is not Excel's: a reference moved past the last of Excel's stays one */
+  rows?: number
+  /**
+   * only the fixed (`$`) rows / columns follow: the formula of cells that are no more, whose relative references are
+   * distances from where those were
+   */
+  fixed?: boolean
 }
 
+/** whether the sheet that moved holds more rows than Excel's */
+const longSheet = (op: { rows?: number }) => (op.rows ?? 0) > MAX_ROW + 1
+
 /** a reference after rows / columns moved: null when all it read is gone, undefined when it reads as before */
-function shiftRef(ref: RefAddr, axis: 'row' | 'col', at: number, delta: number): RefAddr | null | undefined {
+function shiftRef(ref: RefAddr, axis: 'row' | 'col', at: number, delta: number, long: boolean, fixed?: boolean): RefAddr | null | undefined {
   if (axis === 'row' ? ref.kind === 'cols' : ref.kind === 'rows') return undefined
   const a: RefAddr = { ...ref }
   if (axis === 'row') {
-    const s = shiftSpan(a.r0, a.r1, at, delta, a.r1 > MAX_ROW ? MAX_REF_ROW : MAX_ROW)
-    if (!s) return null
-    ;[a.r0, a.r1] = s
+    const s = shiftSpan(a.r0, a.r1, at, delta, long || a.r1 > MAX_ROW ? MAX_REF_ROW : MAX_ROW)
+    if (!s) return fixed && !a.ar0 && !a.ar1 ? undefined : null
+    ;[a.r0, a.r1] = fixed ? [a.ar0 ? s[0] : a.r0, a.ar1 ? s[1] : a.r1] : s
   } else {
     const s = shiftSpan(a.c0, a.c1, at, delta, MAX_COL)
-    if (!s) return null
-    ;[a.c0, a.c1] = s
+    if (!s) return fixed && !a.ac0 && !a.ac1 ? undefined : null
+    ;[a.c0, a.c1] = fixed ? [a.ac0 ? s[0] : a.c0, a.ac1 ? s[1] : a.c1] : s
   }
   return a.r0 === ref.r0 && a.r1 === ref.r1 && a.c0 === ref.c0 && a.c1 === ref.c1 ? undefined : a
+}
+
+/**
+ * `shiftFormula` for the text of a defined name: its relative parts say how far from the cell that uses it, which
+ * rows and columns inserted or deleted do not change (see `movedBy`); only the `$` parts follow the cells.
+ */
+export function shiftName(text: string, op: ShiftOp): string {
+  if (!op.delta) return text
+  return rewrite(text, (t) => {
+    if (t.t !== 'ref' || t.ref.sheet === undefined || op.sheet === undefined || !sameSheet(t.ref.sheet, op.sheet)) return undefined
+    const [f0, f1] = op.axis === 'row' ? [t.ref.ar0, t.ref.ar1] : [t.ref.ac0, t.ref.ac1]
+    if (!f0 && !f1) return undefined
+    const a = shiftRef(t.ref, op.axis, op.at, op.delta, longSheet(op))
+    if (!a) return a === null ? refError(t) : undefined
+    if (op.axis === 'row') [a.r0, a.r1] = [f0 ? a.r0 : t.ref.r0, f1 ? a.r1 : t.ref.r1]
+    else [a.c0, a.c1] = [f0 ? a.c0 : t.ref.c0, f1 ? a.c1 : t.ref.c1]
+    return fmtRef(a, t.sheetText)
+  })
 }
 
 /** Rewrite references after inserting/deleting rows or columns. */
@@ -131,8 +160,48 @@ export function shiftFormula(text: string, op: ShiftOp): string {
   }
   return rewrite(text, (t) => {
     if (t.t !== 'ref' || !affects(t.ref.sheet)) return undefined
-    const a = shiftRef(t.ref, op.axis, op.at, op.delta)
+    const a = shiftRef(t.ref, op.axis, op.at, op.delta, longSheet(op), op.fixed)
     return a === undefined ? undefined : a === null ? refError(t) : fmtRef(a, t.sheetText)
+  })
+}
+
+/**
+ * `shiftFormula` through many changes one after another, the text read once. `fixed(k)`: whether only the `$` parts
+ * follow the `k`th of them.
+ */
+export function shiftFormulaBy(text: string, ops: readonly ShiftOp[], fixed: (k: number) => boolean | undefined): string {
+  return rewrite(text, (t) => {
+    if (t.t !== 'ref') return undefined
+    let a = t.ref
+    // (as `shiftRef`, on numbers: the reference is made once, after the last of them)
+    let { r0, c0, r1, c1 } = a
+    let changed = false
+    for (let k = 0; k < ops.length; k++) {
+      const { axis, at, delta, sheet, formulaSheet } = ops[k]
+      const row = axis === 'row'
+      // (all of it before the place: as it was)
+      if (!delta || (row ? r1 < at || a.kind === 'cols' : c1 < at || a.kind === 'rows')) continue
+      const of = a.sheet ?? formulaSheet
+      if (of !== undefined && of !== sheet && !sameSheet(of, sheet!)) continue
+      const lo = row ? r0 : c0
+      const hi = row ? r1 : c1
+      const s = shiftSpan(lo, hi, at, delta, !row ? MAX_COL : hi > MAX_ROW || longSheet(ops[k]) ? MAX_REF_ROW : MAX_ROW)
+      const only = fixed(k)
+      const [absLo, absHi] = row ? [a.ar0, a.ar1] : [a.ac0, a.ac1]
+      if (!s) {
+        if (only && !absLo && !absHi) continue
+        return refError(t)
+      }
+      const from = only && !absLo ? lo : s[0]
+      const to = only && !absHi ? hi : s[1]
+      if (from === lo && to === hi) continue
+      changed = true
+      if (row) [r0, r1] = [from, to]
+      else [c0, c1] = [from, to]
+      // (only its `$` end followed, past the other one: the ends in order, each with its `$`, as the text would be read)
+      if (from > to) ({ r0, c0, r1, c1 } = a = normalizeRef({ ...a, r0, c0, r1, c1 }))
+    }
+    return changed ? fmtRef({ ...a, r0, c0, r1, c1 }, t.sheetText) : undefined
   })
 }
 
@@ -146,6 +215,8 @@ export interface MoveOp {
   c1: number
   dr: number
   dc: number
+  /** only the fixed (`$`) rows / columns go along (see `ShiftOp.fixed`) */
+  fixed?: boolean
 }
 
 /** how far the cells a formula is read for are from the one it is written for: the first and last of them */
@@ -178,9 +249,9 @@ export function refsIn(text: string): RefAddr[] {
  * others: how far those are from it. A reference stands for every cell it reads for one of them (a `$` part does not
  * sweep), and follows only when all of those are in the block.
  */
-export function moveRefsInFormula(text: string, op: MoveOp, home: string, was = home, keep = false, sweep?: Sweep): string {
+export function moveRefsInFormula(text: string, op: MoveOp, home: string, was = home, keep = false, sweep?: Sweep, only?: (a: RefAddr) => boolean): string {
   return rewrite(text, (t) => {
-    if (t.t !== 'ref') return undefined
+    if (t.t !== 'ref' || (only && !only(t.ref))) return undefined
     const a = t.ref
     const sheet = a.sheet ?? was
     const s = sweep ?? NO_SWEEP
@@ -193,7 +264,8 @@ export function moveRefsInFormula(text: string, op: MoveOp, home: string, was = 
     const local = sameSheet(target, home) && !(keep && a.sheet !== undefined)
     // as written: nothing of it moved, and it names its sheet as it has to
     if (!inside && (a.sheet === undefined) === local) return undefined
-    const b: RefAddr = inside ? { ...a, r0: a.r0 + op.dr, r1: a.r1 + op.dr, c0: a.c0 + op.dc, c1: a.c1 + op.dc } : { ...a }
+    const goes = (fixed: boolean, by: number) => (op.fixed && !fixed ? 0 : by)
+    const b: RefAddr = inside ? { ...a, r0: a.r0 + goes(a.ar0, op.dr), r1: a.r1 + goes(a.ar1, op.dr), c0: a.c0 + goes(a.ac0, op.dc), c1: a.c1 + goes(a.ac1, op.dc) } : { ...a }
     return fmtRef({ ...b, sheet: local ? undefined : target }, !local && a.sheet !== undefined && sameSheet(a.sheet, target) ? t.sheetText : undefined)
   })
 }
@@ -303,7 +375,7 @@ export function columnRenamer(renames: ColumnRename[]): (text: string, here?: st
         return to ?? ''
       }
       let inner = t.v.slice(open + 1, -1)
-      if (inner.includes('[')) {
+      if (bracketed(inner)) {
         inner = inner.replace(/\[((?:'[\s\S]|[^[\]'])*)\]/g, (all, name: string) => {
           const to = name.trim().startsWith('#') ? undefined : renamed(name)
           return to === undefined ? all : `[${escapeColumn(to)}]`
@@ -316,6 +388,19 @@ export function columnRenamer(renames: ColumnRename[]): (text: string, here?: st
       return gone ? '#REF!' : changed ? `${t.v.slice(0, open + 1)}${inner}]` : undefined
     })
   }
+}
+
+/** formulas with the tables of `names` (by their names in lower case) called what it says: `SUM(Old)`, `Old[Qty]` */
+export function tableRenamer(names: Map<string, string>): (text: string) => string {
+  return (text) =>
+    !names.size
+      ? text
+      : rewrite(text, (t) => {
+          if (t.t !== 'name' || t.sheet !== undefined) return undefined
+          const open = t.v.indexOf('[')
+          const to = open === 0 ? undefined : names.get((open < 0 ? t.v : t.v.slice(0, open)).toLowerCase())
+          return to === undefined ? undefined : to + (open < 0 ? '' : t.v.slice(open))
+        })
 }
 
 /** the sheet qualifier a reference has once `oldName` is called `newName` (undefined: not of it) */
@@ -341,7 +426,7 @@ export function renameSheetInFormula(text: string, oldName: string, newName: str
 
 /** a change of rows, columns or sheets as references follow it: sheets by `path`, called `name` when it was made */
 export type RefChange =
-  | { kind: 'shift'; path: string; name: string; axis: 'row' | 'col'; at: number; n: number }
+  | { kind: 'shift'; path: string; name: string; axis: 'row' | 'col'; at: number; n: number; rows?: number }
   | { kind: 'rename'; name: string; to: string }
   | { kind: 'drop'; name: string; order: readonly string[] }
 
@@ -398,7 +483,7 @@ export function followFormulas(formulas: readonly { text: string; home: string }
       const a = p.ref
       if (c.kind === 'shift') {
         if (!a || !c.n || (p.key === undefined ? p.home !== c.path : p.key !== name)) continue
-        const to = shiftRef(a, c.axis, c.at, c.n)
+        const to = shiftRef(a, c.axis, c.at, c.n, longSheet(c))
         if (to === undefined) continue
         if (to) [p.ref, p.now] = [to, fmtRef(to, p.sheetText)]
         else {

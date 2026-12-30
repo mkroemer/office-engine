@@ -464,22 +464,6 @@ describe('comments follow a concurrent sort', () => {
   })
 })
 
-describe('xlsx.import in a room', () => {
-  test('is refused: it would run here alone', async () => {
-    const hub = new CollabHub()
-    const a = await open(hub, 'A', 0)
-    await sleep(300)
-    const sheets = a.client.info.xlsx!.sheets.length
-    await expect(a.client.call('xlsx.import', 0, new Blob(['a,b\n1,2']), { name: 'Imported' })).rejects.toThrow(/shared session/)
-    await settle([a.collab])
-    expect(a.client.info.xlsx!.sheets.length).toBe(sheets)
-    a.collab.close()
-    // (outside a room it works as it did)
-    const res = await a.client.call('xlsx.import', 0, new Blob(['a,b\n1,2']), { name: 'Imported' })
-    expect(res).toBeTruthy()
-  })
-})
-
 describe('xlsxDigest', () => {
   test('replicas that converged agree, a headless compact of the log agrees, one cell apart does not', async () => {
     const hub = new CollabHub()

@@ -290,7 +290,7 @@ describe('a Markdown file with math opened as a document', () => {
     const page = '<p>Area: <math><semantics><mi>A</mi><annotation encoding="application/x-tex">\\pi r^2</annotation></semantics></math>.</p>\n'
     const { blocks } = await open(page, 'page.html')
     expect(maths(blocks)).toEqual([{ tex: '\\pi r^2', delim: '$' }])
-    expect(mergeSource(page, blocks, (bs) => docxBodyHtml(bs))).toBe(page)
+    expect(mergeSource(page, blocks, (t) => docxBodyHtml([t])).text).toBe(page)
   })
 })
 
@@ -329,5 +329,44 @@ describe('@p10node/markdown: math', () => {
     for (const t of tags) expect(['p', 'math', 'semantics', 'mrow', 'mi', 'mo', 'mn', 'mtext', 'merror', 'mstyle', 'annotation', 'mfrac', 'msup']).toContain(t)
     const attrs = new Set([...html.matchAll(/<[a-z]+([^>]*)>/g)].flatMap((t) => [...t[1].matchAll(/\s([a-z-]+)="/g)].map((m) => m[1])))
     for (const a of attrs) expect(['xmlns', 'encoding', 'stretchy', 'mathcolor', 'display', 'mathvariant']).toContain(a)
+  })
+})
+
+describe('\\(…\\) and \\[…\\] as math, when asked for (#283)', () => {
+  const on = (md: string) => markdown.render(md, { bracketMath: true })
+  const tex = (html: string) => [...html.matchAll(/<annotation[^>]*>([\s\S]*?)<\/annotation>/g)].map((m) => m[1])
+
+  test('a backslash at the end of the text closes nothing', () => {
+    for (const md of ['costs $a\\', '$$a\\', '\\(a\\']) for (const bracketMath of [false, true]) expect([md, markdown.render(md, { bracketMath }).includes('<math')]).toEqual([md, false])
+    expect(markdown.render('costs $a\\')).toBe('<p>costs $a\\</p>')
+  })
+
+  test('off by default: escaped brackets', () => {
+    expect(markdown.render('\\( x \\) and\n\n\\[ y \\]')).toBe('<p>( x ) and</p>\n<p>[ y ]</p>')
+    expect(markdown.render('\\[ y \\]', { bracketMath: true, math: false })).toBe('<p>[ y ]</p>')
+  })
+
+  test('inline, display, over lines, in a list, a quote and a table', () => {
+    const html = on('a \\(x^2\\) b \\[ \\sum_{i=1}^{n} i \\] c')
+    expect(tex(html)).toEqual(['x^2', ' \\sum_{i=1}^{n} i '])
+    expect(html.match(/display="block"/g)).toHaveLength(1)
+    // lines that would be a heading, a list or a rule stay the formula's
+    expect(tex(on('\\[\nx\n= y\n- z\n\\]'))).toEqual(['\nx\n= y\n- z\n'])
+    expect(tex(on('> - \\[\n>   a\n>   + b\n>   \\]'))).toEqual(['\na\n+ b\n'])
+    expect(tex(on('| \\(a\\) |\n|---|\n| \\(b\\) |'))).toEqual(['a', 'b'])
+    expect(tex(on('# \\(h\\)\n\n\\(a\\)$b$'))).toEqual(['h', 'a', 'b'])
+  })
+
+  test('not in code, not unclosed, not empty, and a lone backslash pair stays one', () => {
+    for (const md of ['`\\(x\\)`', '```\n\\[x\\]\n```', '\\(x', '\\[ \\]', '\\\\(x\\\\)', '\\(a `b\\)`']) expect(on(md)).toBe(markdown.render(md))
+    expect(tex(on('\\(a `c` \\(b\\)'))).toEqual(['b'])
+  })
+
+  test('many openings that nothing closes take time in proportion', () => {
+    for (const unit of ['\\( ', '\\[ ', '\\[\n', '\\( `a` ']) {
+      const t = performance.now()
+      on(unit.repeat(20000) + '\\\\)')
+      expect(performance.now() - t).toBeLessThan(3000)
+    }
   })
 })

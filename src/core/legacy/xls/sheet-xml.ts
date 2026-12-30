@@ -1,4 +1,5 @@
 /** A worksheet as read → the XLSX worksheet part. */
+import { autoFilterXml, type ColumnFilter, addLimits } from '../autofilter'
 import { SML_NS_R as NS, XML_HEAD } from '../../ooxml'
 import { escAttr, escText } from '../../raw'
 import { formulaText } from './formula'
@@ -41,6 +42,37 @@ export function sheetXml(env: SheetEnv, m: SheetModel, index: number, extra: She
   let uncached = false
   const xml = writeSheet()
   return { xml, links, notes: m.notes, selected: window2 !== undefined && !!(window2 & 0x200), uncached }
+
+  /** the AutoFilter over `ref`, with what its columns ask */
+  function filterXml(ref: string): string {
+    const [first, last = first] = ref.split(':').map((a) => {
+      const [, letters, row] = /^([A-Z]+)(\d+)$/.exec(a)!
+      return { c: [...letters].reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0) - 1, r: Number(row) - 1 }
+    })
+    const columns = new Map<number, ColumnFilter>()
+    for (const x of m.filters) {
+      const id = x.entry ?? x.col! - first.c
+      if (id < 0 || id > last.c - first.c) continue
+      if (!x.filter) console.warn('[office-engine] a filter criterion that a workbook cannot say: its rows stay hidden')
+      // (a later record of a column, the fuller one of Excel 2007 and later, takes the place of an earlier one)
+      if (x.filter) columns.set(id, x.filter)
+      else columns.delete(id)
+    }
+    addLimits(columns, (ids) => numbersOf(ids, first.c, first.r + 1, last.r))
+    return autoFilterXml(ref, columns)
+  }
+
+  /** the numbers in rows `r0` to `r1` of the columns `ids`, counted from column `c0` */
+  function numbersOf(ids: Set<number>, c0: number, r0: number, r1: number): Map<number, number[]> {
+    const out = new Map<number, number[]>([...ids].map((id) => [id, []]))
+    for (let i = 0; i < cr.length; i++) {
+      const list = out.get(cc[i] - c0)
+      if (!list || cr[i] < r0 || cr[i] > r1) continue
+      const v = ck[i] === NUM ? cv[i] : ck[i] === FORMULA && (cv[i] as FormulaCell).kind === 0 ? (cv[i] as FormulaCell).value : undefined
+      if (Number.isFinite(v)) list.push(v as number)
+    }
+    return out
+  }
 
   function formulaOf(f: FormulaCell, r: number, c: number): { text?: string; array?: string } {
     const { rgce } = f
@@ -210,7 +242,7 @@ export function sheetXml(env: SheetEnv, m: SheetModel, index: number, extra: She
     for (let i = 0; i < out.length; i += 2048) parts.push(out.slice(i, i + 2048).join(''))
     parts.push('</sheetData>')
     if (protect) parts.push(`<sheetProtection${password ? ` password="${password.toString(16).toUpperCase().padStart(4, '0')}"` : ''} sheet="1" objects="1" scenarios="1"/>`)
-    if (extra.autoFilter) parts.push(`<autoFilter ref="${extra.autoFilter}"/>`)
+    if (extra.autoFilter) parts.push(filterXml(extra.autoFilter))
     const mergeXml = mergesXml()
     if (mergeXml) parts.push(mergeXml)
     if (links.length) {

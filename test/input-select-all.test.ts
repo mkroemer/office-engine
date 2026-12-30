@@ -20,6 +20,7 @@ beforeEach(() => {
   frames = []
   selChange = null
   g.document = {
+    getSelection: () => null,
     addEventListener: (type: string, fn: Fn) => type === 'selectionchange' && (selChange = fn),
     removeEventListener: (type: string, fn: Fn) => type === 'selectionchange' && selChange === fn && (selChange = null),
   }
@@ -50,7 +51,7 @@ function setup() {
   } as Record<string, unknown>
   const where = { activeElement: root as unknown }
   root.getRootNode = () => where
-  root.ownerDocument = { activeElement: root, getSelection: () => null }
+  root.ownerDocument = Object.assign(g.document as object, { activeElement: root })
   const told: (Sel | null)[] = []
   const input = new RichInput({ all: () => ALL, para: () => ({ runs: [] }), toggle() {}, onSelection: (s: Sel | null) => told.push(s) } as never)
   input.attach(root as unknown as HTMLElement)

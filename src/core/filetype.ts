@@ -47,6 +47,12 @@ export function isPdf(b: Uint8Array, named = false): boolean {
 /** a PDF by its name or type, for `isPdf` */
 export const namedPdf = (name: string | undefined, type: string | undefined) => /\.pdf$/i.test(name ?? '') || /^application\/(?:x-)?pdf\b/i.test(type ?? '')
 
+/**
+ * A ZIP file: `PK` and the numbers of an entry, of the end of an empty archive or of a part of a split one. `PK` alone
+ * begins texts too (`PK_ID,Name`).
+ */
+export const isZip = (b: Uint8Array) => b[0] === 0x50 && b[1] === 0x4b && ((b[2] === 3 && b[3] === 4) || (b[2] === 5 && b[3] === 6) || (b[2] === 7 && b[3] === 8))
+
 /** what a binary file is by its first bytes, as "a PDF file"; null when it is not a format known here */
 export function describeBinary(b: Uint8Array): string | null {
   if (at(b, 0, '%PDF')) return 'a PDF file'
@@ -82,19 +88,41 @@ export function unreadText(text: string): string | null {
   return null
 }
 
+/** what begins as a web page or an XML text does (`b`: the start of the file) */
+const isMarkup = (b: Uint8Array) =>
+  /^(?:\uFEFF|\s)*<(?:!doctype\s+html|html|head|body|\?xml|[a-z][\w:-]*[\s>])/i.test(new TextDecoder().decode(b.subarray(0, 512))) && !/[\x00-\x08]/.test(new TextDecoder('latin1').decode(b.subarray(0, 512)))
+
+const webPage = (named: string) => `This is a web page or an XML text, not ${named}: the address may be wrong, or the server sent an error page instead of the file`
+
+/** formats that are no text, by the extension of a name */
+const NO_TEXT: Record<string, string> = dict({
+  pdf: 'a PDF file',
+  png: 'a PNG image',
+  jpg: 'a JPEG image',
+  jpeg: 'a JPEG image',
+  gif: 'a GIF image',
+  webp: 'a WebP image',
+  bmp: 'a BMP image',
+  tif: 'a TIFF image',
+  tiff: 'a TIFF image',
+  zip: 'a ZIP archive',
+  xlsb: 'an Excel workbook',
+})
+
+/** the message for a web page under the name of a file that is no text (a download that failed, saved as .pdf); null when it is not one */
+export const pageInstead = (ext: string, b: Uint8Array): string | null => (NO_TEXT[ext] && isMarkup(b) ? webPage(NO_TEXT[ext]) : null)
+
 /**
  * The message for a file that is not a ZIP package, an Office compound file or a text file, though its name says it is
  * a document: it says what the file is (or that it is empty or cut short) and what to do.
  */
 export function notOffice(b: Uint8Array, size: number): string {
   if (!size) return 'The file is empty'
-  if (b[0] === 0x50 && b[1] === 0x4b) return 'The file is damaged: it is a ZIP archive that ends too soon (an incomplete download or copy?)'
-  const text = /^(?:\uFEFF|\s)*<(?:!doctype\s+html|html|head|body|\?xml|[a-z][\w:-]*[\s>])/i.test(new TextDecoder().decode(b.subarray(0, 512)))
+  // (cut within the four bytes)
+  if (isZip(b) || (b.length < 4 && b[0] === 0x50 && b[1] === 0x4b)) return 'The file is damaged: it is a ZIP archive that ends too soon (an incomplete download or copy?)'
   const unread = unreadText(new TextDecoder().decode(b))
   if (unread) return unread
-  if (text && !/[\x00-\x08]/.test(new TextDecoder('latin1').decode(b.subarray(0, 512)))) {
-    return 'This is a web page or an XML text, not a Word, Excel or PowerPoint document: the address may be wrong, or the server sent an error page instead of the file'
-  }
+  if (isMarkup(b)) return webPage('a Word, Excel or PowerPoint document')
   const what = describeBinary(b)
   if (what) return `This is ${what}, not a Word, Excel or PowerPoint document: open the file with a program for that format, or, if it should be a document, get the file again`
   return 'The file is not in a format that can be opened here (Word, Excel, PowerPoint, OpenDocument, RTF, Pages, Keynote, Numbers, Visio, e-mail, CSV, text, Markdown, HTML…): its content does not match its name, or it is damaged'

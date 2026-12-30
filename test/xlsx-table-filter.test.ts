@@ -127,11 +127,11 @@ describe('a filtered table: a command on a selection leaves the rows it hides as
     expect((await op(o, { op: 'clear', range: QTY })).skipped).toEqual([[2, 2], [4, 4]])
     expect(await col(o, 2)).toEqual(['', '12', '', '5', ''])
     await o.engine.call('xlsx.undo', [])
-    // a copy of the sheet has no table: its hidden rows are hidden by hand
+    // a copy of the sheet has a table of its own, filtered as the first one
     await o.engine.call('xlsx.bookOp', [{ op: 'duplicate', index: 0, name: 'Copy' }])
     await o.load(1)
     await o.engine.call('xlsx.sheetOp', [1, { op: 'clear', range: QTY }])
-    expect(((await o.engine.call('xlsx.block', [1, 1, 6])) as any).rows.map((r: any) => r.cells.find((c: any) => c[0] === 2)?.[1] ?? '')).toEqual(['', '', '', '', ''])
+    expect(((await o.engine.call('xlsx.block', [1, 1, 6])) as any).rows.map((r: any) => r.cells.find((c: any) => c[0] === 2)?.[1] ?? '')).toEqual(['', '12', '', '5', ''])
     await o.engine.call('xlsx.sheetOp', [0, { op: 'clear', range: QTY }])
     expect(await col(o, 2)).toEqual(['', '12', '', '5', ''])
   })

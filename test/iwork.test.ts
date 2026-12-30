@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import type { Block, DocxMeta, Paragraph, Table } from '../src/core/docx/types'
 import type { SlideEl, SlideModel } from '../src/core/pptx/types'
 import type { BlockOut } from '../src/core/xlsx/types'
-import { durationText, excelDate, excelFormat, shownText } from '../src/core/iwork/format'
+import { durationText, excelDate, excelFormat, shownText, toSerial } from '../src/core/iwork/format'
 import { readIwa } from '../src/core/iwork/iwa'
 import { psFont } from '../src/core/iwork/styles'
 import { Msg } from '../src/core/iwork/proto'
@@ -477,8 +477,121 @@ describe('numbers', () => {
     expect(shownText('number', 1.25, new Msg(encode(msg({ 1: 262, 11: 4 }))))).toBe('1 1/4')
     expect(shownText('number', 0.333, new Msg(encode(msg({ 1: 262, 11: 0xffffffff }))))).toBe('1/3')
     expect(shownText('number', 255, new Msg(encode(msg({ 1: 269, 8: 16 }))))).toBe('FF')
-    expect(shownText('number', -1234.5, new Msg(encode(fmt.currency('EUR'))))).toBe('\u20ac(1,234.50)')
+    expect(shownText('number', -1234.5, new Msg(encode(fmt.currency('EUR'))))).toBe('(\u20ac1,234.50)')
     expect(shownText('number', 0.125, new Msg(encode(fmt.percent(1))))).toBe('12.5%')
     expect(excelFormat(new Msg(encode(fmt.decimal(2))), 'number')).toBe('#,##0.00')
+  })
+})
+
+describe('keynote: what a file holds is shown (#445)', () => {
+  const show = (b: IworkBuilder, nodes: number[]) => {
+    const root = b.add(K.SLIDE_NODE, msg({ 1: nodes.map(ref) }))
+    const s = b.add(K.SHOW, msg({ 3: msg({ 1: ref(root) }), 4: msg({ 1: f32(800), 2: f32(600) }) }))
+    b.add(K.DOCUMENT, msg({ 2: ref(s) }), 1)
+    return b.zip()
+  }
+  const node = (b: IworkBuilder, drawables: number[], skipped = false) => b.add(K.SLIDE_NODE, msg({ 2: ref(b.add(K.SLIDE, msg({ 7: drawables.map(ref) }))), 4: skipped }))
+  /** a text that is, or ends in, the slide's number */
+  const numbered = (b: IworkBuilder, before: string) => storage(b, { kind: 3, text: before + '\ufffc', attachments: [[before.length, b.add(T.NUMBER_ATTACHMENT, msg({ 2: 0 }))]] })
+
+  test('a box that holds only the slide number is drawn with it, filled or not', async () => {
+    const b = new IworkBuilder()
+    const plain = shapeStyle(b, {})
+    const filled = shapeStyle(b, { fill: 'FF0000' })
+    const boxes = [plain, filled].map((style, i) => shape(b, { frame: [10, 10 + 100 * i, 100, 50], style, text: numbered(b, ''), placeholder: 3 }))
+    const { slides } = await openKey(await show(b, [node(b, boxes)]))
+    expect(shapes(slides[0]).map(textOfShape)).toEqual(['1', '1'])
+  })
+
+  test('skipped slides are not counted', async () => {
+    const b = new IworkBuilder()
+    const style = shapeStyle(b, {})
+    const page = () => node(b, [shape(b, { frame: [10, 10, 100, 50], style, text: numbered(b, 'Page ') })])
+    const skipped = () => node(b, [shape(b, { frame: [10, 10, 100, 50], style, text: numbered(b, 'Page ') })], true)
+    const { slides } = await openKey(await show(b, [page(), skipped(), page(), page()]))
+    expect(slides.map((s) => textOfShape(shapes(s)[0]))).toEqual(['Page 1', 'Page 2', 'Page 2', 'Page 3'])
+  })
+
+  test('a turned group is turned about its middle', async () => {
+    const b = new IworkBuilder()
+    const style = shapeStyle(b, { fill: 'FF0000' })
+    // two boxes side by side in a group of 200 × 100 at (300, 200), turned a quarter counterclockwise
+    const kids = [shape(b, { frame: [0, 0, 100, 100], style }), shape(b, { frame: [100, 0, 100, 100], style })]
+    const g = b.add(K.GROUP, msg({ 1: drawable(200, 100, 300, 200, { angle: 90 }), 2: kids.map(ref) }))
+    const { slides, engine } = await openKey(await show(b, [node(b, [g])]))
+    const at = shapes(slides[0]).map((s) => [Math.round((s.box.x * 3) / 4), Math.round((s.box.y * 3) / 4), s.box.rot])
+    // the middle of the group is (400, 250): the left box goes below it, the right one above
+    expect(at).toEqual([
+      [350, 250, 270],
+      [350, 150, 270],
+    ])
+    // the saved file says it on the group, and a copy read from it shows the same
+    const again = await openKey(new Uint8Array(await ((await engine.call('save', [])) as Blob).arrayBuffer()))
+    expect(shapes(again.slides[0]).map((s) => s.box)).toEqual(shapes(slides[0]).map((s) => s.box))
+  })
+
+  test('a polygon of nine sides and a star of eight points have their corners', async () => {
+    const b = new IworkBuilder()
+    const style = shapeStyle(b, { fill: 'FF0000' })
+    const star = msg({ 3: msg({ 1: 100, 2: msg({ 1: f32(8), 2: f32(0.6) }), 3: msg({ 1: f32(100), 2: f32(100) }) }) })
+    const nine = msg({ 4: msg({ 1: 1, 2: f32(9), 3: msg({ 1: f32(100), 2: f32(100) }) }) })
+    const five = msg({ 3: msg({ 1: 100, 2: msg({ 1: f32(5), 2: f32(0.4) }), 3: msg({ 1: f32(100), 2: f32(100) }) }) })
+    const { slides } = await openKey(await show(b, [node(b, [nine, star, five].map((path, i) => shape(b, { frame: [110 * i, 0, 100, 100], style, path })))]))
+    const [a, s, f] = shapes(slides[0])
+    const corners = (e: typeof a) => e.path?.match(/[ML]/g)?.length
+    expect([a.geom, corners(a), s.geom, corners(s), f.geom]).toEqual(['custom', 9, 'custom', 16, 'star5'])
+  })
+})
+
+describe('numbers: what a file holds is shown (#445)', () => {
+  test('the sign of a negative amount is before the currency symbol, in every style', () => {
+    const shown = (code: string, style: number) => shownText('number', -1234.5, new Msg(encode(msg({ 1: 257, 2: 2, 3: code, 4: style, 5: true }))))
+    expect([0, 1, 2, 3].map((s) => shown('USD', s))).toEqual(['-$1,234.50', '$1,234.50', '($1,234.50)', '($1,234.50)'])
+    expect(shown('EUR', 0)).toBe('-\u20ac1,234.50')
+    expect(excelFormat(new Msg(encode(msg({ 1: 257, 2: 2, 3: 'USD', 4: 3, 5: true }))), 'number')).toBe('"$"#,##0.00;[Red]("$"#,##0.00)')
+  })
+
+  test('a whole number of twelve digits or more shows its digits', () => {
+    expect(shownText('number', 123456789012, undefined)).toBe('123456789012')
+    expect(shownText('number', -123456789012, new Msg(encode(msg({ 1: 256, 2: 253 }))))).toBe('-123456789012')
+    expect(excelFormat(undefined, 'number', false, 99999999999)).toBeUndefined()
+    expect(excelFormat(undefined, 'number', false, 123456789012.5)).toBeUndefined()
+  })
+
+  test('dates of 1900 have the serial Excel has, those before it none and the look of the date', () => {
+    const at = (y: number, m: number, d: number) => appleDate(y, m, d)
+    expect([toSerial(at(1900, 1, 1)), toSerial(at(1900, 1, 15)), toSerial(at(1900, 2, 28)), toSerial(at(1900, 3, 1))]).toEqual([1, 15, 59, 61])
+    expect(toSerial(at(1899, 12, 31))).toBeUndefined()
+    const f = new Msg(encode(fmt.date('EEEE, d MMMM yyyy')))
+    expect(shownText('date', at(1900, 1, 15), f)).toBe('Monday, 15 January 1900')
+    expect(shownText('date', at(1850, 3, 9), f)).toBe('Saturday, 9 March 1850')
+    expect(shownText('date', at(1899, 12, 31), new Msg(encode(fmt.date('d/M/yy'))))).toBe('31/12/99')
+  })
+
+  test('in the workbook: long numbers, early dates, and every sheet with its name, also one without a table', async () => {
+    const b = new IworkBuilder()
+    const data = tableInfo(b, [[{ num: 123456789012 }, { date: appleDate(1900, 1, 15), fmt: fmt.date('d MMM yyyy') }, { date: appleDate(1850, 3, 9), fmt: fmt.date('d MMM yyyy') }]], {})
+    const note = shape(b, { frame: [0, 0, 100, 50], style: shapeStyle(b, {}), text: storage(b, { kind: 3, text: 'Read me' }) })
+    const chart = b.add(5021, msg({ 1: drawable(100, 100) }))
+    const sheets = [b.add(2, msg({ 1: 'Summary', 2: [ref(note), ref(chart)] })), b.add(2, msg({ 1: 'Data', 2: [ref(data)] })), b.add(2, msg({ 1: 'Empty' })), b.add(2, msg({ 1: 'Chart', 2: [ref(chart)] }))]
+    b.add(1, msg({ 1: sheets.map(ref) }), 1)
+    const { info, sheet, engine } = await openSheet(await b.zip())
+    expect(info.xlsx!.sheets.map((s) => s.name)).toEqual(['Summary', 'Data', 'Empty', 'Chart'])
+    expect((await sheet(0))(0, 0)?.[1]).toBe('Not shown: this sheet has no table, only text boxes and shapes, charts.')
+    expect((await sheet(2))(0, 0)).toBeUndefined()
+    expect((await sheet(3))(0, 0)?.[1]).toBe('Not shown: this sheet has no table, only charts.')
+    const cells = async (s: typeof sheet) => [0, 1, 2].map(async (c) => (await s(1))(0, c)?.[1])
+    const want = ['123456789012', '15 Jan 1900', '9 Mar 1850']
+    expect(await Promise.all(await cells(sheet))).toEqual(want)
+    const again = await openSheet(new Uint8Array(await ((await engine.call('save', [])) as Blob).arrayBuffer()))
+    expect(await Promise.all(await cells(again.sheet))).toEqual(want)
+  })
+
+  test('a sheet whose table cannot be read says that, not that it has none', async () => {
+    const b = new IworkBuilder()
+    const broken = b.add(6000, msg({ 1: drawable(100, 100) }))
+    b.add(1, msg({ 1: [ref(b.add(2, msg({ 1: 'Data', 2: [ref(broken)] })))] }), 1)
+    const { sheet } = await openSheet(await b.zip())
+    expect((await sheet(0))(0, 0)?.[1]).toBe('Not shown: the table of this sheet could not be read.')
   })
 })

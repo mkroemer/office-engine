@@ -281,6 +281,35 @@ describe('collab docx: typing under a change of blocks', () => {
         }
   }, 60_000)
 
+  // (#499)
+  const BESIDE = para('One') + table([['a']]) + para('Two') + para('Three') + para('End')
+  const TWO = para('Zero') + BESIDE
+  const JOIN: [string, string, Act, Act, string][] = [
+    ['the last with the next, deleted across the table', BESIDE, remove(at(0, 1, 2, 1)), back(3), 'OwoThree End'],
+    ['and text on both sides', BESIDE, remove(at(0, 1, 2, 1)), remove(at(2, 2, 3, 2)), 'Owree End'],
+    ['and two of the next', BESIDE, remove(at(0, 1, 2, 1)), remove(at(2, 2, 4, 1)), 'Ownd'],
+    ['the last with the next, a table pasted', BESIDE, paste(2, 1), back(3), 'One [a] T [t] woThree End'],
+    ['the first with the one before, deleted across the table', TWO, remove(at(1, 1, 3, 1)), back(1), 'ZeroOwo Three End'],
+    ['and text of it that stays', TWO, remove(at(1, 1, 3, 1)), remove(at(0, 2, 1, 2)), 'Zewo Three End'],
+    ['the first with the one before, a table pasted', TWO, paste(1, 1), back(1), 'ZeroO [t] ne [a] Two Three End'],
+  ]
+  for (const [name, body, ann, bob, want] of JOIN)
+    test(`a paragraph of the change joined to one beside it: ${name}`, async () => {
+      for (const first of ['Ann', 'Bob'] as const) await race(body, first, ann, bob, (_a, _b, check) => check(want))
+    }, 30_000)
+
+  test('a join with a paragraph beside a deletion across the table, from any place: nothing is there twice, nothing deleted is back', async () => {
+    for (const [x, y] of [[0, 1], [1, 2], [2, 0], [3, 3]])
+      for (const [p, o] of [0, 1, 2, 3].flatMap((o) => [[0, o], [3, o]]))
+        for (const first of ['Ann', 'Bob'] as const) {
+          // (Bob: from `o` of 'Zero' into 'One', or of 'Two' into 'Three')
+          const want = p ? ['Zero', 'One'.slice(0, x) + 'Two'.slice(y, Math.max(y, o)) + 'ree', 'End'] : ['Zero'.slice(0, o) + 'One'.slice(2, Math.max(2, x)) + 'Two'.slice(y), 'Three', 'End']
+          await race(TWO, first, remove(at(1, x, 3, y)), remove(at(p, o, p + 1, 2)), async (a, b) => {
+            for (const c of [a, b]) expect(said(c.st.blocks)).toEqual(want)
+          })
+        }
+  }, 60_000)
+
   test('a look given to text that goes puts none of it back', async () => {
     const [b, none] = [(pa: number, o: number, p: number) => bold(at(pa, o, pa, p)), '']
     for (const first of ['Ann', 'Bob'] as const)
@@ -310,6 +339,185 @@ describe('collab docx: typing under a change of blocks', () => {
       // (over the cut: an edit of text is one range of one paragraph, the longer part of it is what is left of it)
       await race(BODY, first, paste(2, 1), bold(at(2, 0, 2, 3)), is(first === 'Bob' ? 'Two' : 'wo'))
     }
+  }, 30_000)
+
+  test('typed in a merged cell that cells are pasted over: it stays, as a paragraph after them', async () => {
+    const body = para('One') + table([['m1', 'k']], { tcPr: (_, c) => (c ? '' : '<w:gridSpan w:val="2"/>') }).replace(para('m1'), para('m1') + para('m2')) + para('End')
+    for (const [pa, tracking, want] of [['1.0.0.0', false, 'A/B/XYZ'], ['1.0.0.1', false, 'A/B/XYZ'], ['1.0.0.1', true, 'A/Bm1/m2XYZ']] as const)
+      await race(body, 'Ann', (c) => (c.ed.setTracking(tracking), fill('1.0.0.0', ['A', 'B'])(c)), keys(pa, 2, 'XYZ'), (_a, _b, check) => check(`One [${want}|k] End`))
+  }, 30_000)
+
+  test('a table of many cells marked deleted, and back: the other copy writes it once for each, not once for a cell', async () => {
+    const body = para('One') + table(Array.from({ length: 12 }, (_, r) => ['a', 'b', 'c', 'd'].map((c) => c + r))) + para('End')
+    const src = await bareDocx(body)
+    const hub = new CollabHub()
+    const [a, b] = [await join(hub, 'Ann', src), await join(hub, 'Bob', src)]
+    await settle([a, b])
+    let writes = 0
+    const { direct } = b.client
+    b.client.direct = ((m: string, ...x: unknown[]) => ((writes += m === 'docx.table' ? 1 : 0), (direct as any).call(b.client, m, ...x))) as typeof direct
+    a.ed.setTracking(true)
+    tableOp('1.0.0.0', 'delTable')(a)
+    await settle([a, b])
+    expect(JSON.stringify(b.st.blocks)).toContain('"k":"del"')
+    a.ed.undo()
+    await settle([a, b])
+    expect(JSON.stringify(b.st.blocks)).not.toContain('"k":"del"')
+    expect(writes).toBeGreaterThan(0)
+    expect(writes).toBeLessThanOrEqual(8)
+    await same([a, b], hub, src, line(a))
+    for (const c of [a, b]) {
+      c.collab.close()
+      c.client.destroy()
+    }
+  }, 30_000)
+
+  test('what a copy took in and has not written yet is not put back by the answer to its write before', async () => {
+    const c = await load(await bareDocx(BODY))
+    tableOp('1.0.0.0', 'rowBelow')(c as unknown as Copy)
+    while (c.ed.busy) await sleep(1)
+    const put = (text: string) => {
+      const p = c.ed.para('1.0.0.0')!
+      c.ed.replace(['1.0.0.0'], [{ ...p, runs: [{ t: 'text', text, s: {} }], edited: true }], at('1.0.0.0', 0), { history: false, label: 'collab', want: true })
+    }
+    put('first')
+    const done = c.ed.hold()
+    put('second')
+    await sleep(30)
+    expect(c.ed.busy as boolean).toBe(true)
+    expect(line(c)).toContain('[second|b')
+    // (and it is converted: it may have another style)
+    const asked: unknown[] = []
+    const { direct } = c.client
+    c.client.direct = ((m: string, ...x: { want?: unknown[] }[]) => (m === 'docx.table' && asked.push(...x[0].want!), (direct as any).call(c.client, m, ...x))) as typeof direct
+    done()
+    expect(asked).toContain(c.ed.para('1.0.0.0')!.pid)
+    while (c.ed.busy) await sleep(1)
+    expect(line(c)).toContain('[second|b')
+    expect(await xmlOf(await c.client.call('save'))).toContain('second')
+    c.client.destroy()
+  })
+
+  test('typed in a cell that is merged into another, whose author has another change of the table on its way by then: it stays there too', async () => {
+    const hub = new CollabHub()
+    const src = await bareDocx(para('One') + table([['a', ''], ['c', 'd']]) + para('End'))
+    const wires = [new Wire(hub), new Wire(hub)]
+    const cs = [await join(hub, 'Ann', src, 0, wires[0]), await join(hub, 'Bob', src, 0, wires[1])]
+    const idle = async () => {
+      for (let i = 0; i < 4; i++) {
+        await sleep(1)
+        await Promise.all(cs.map((c) => c.collab.session.idle()))
+      }
+    }
+    const all = async () => {
+      for (let i = 0; i < 6; i++) {
+        for (const w of wires) while (w.deliverUp());
+        await idle()
+        for (const w of wires) while (w.deliverDown());
+        await idle()
+      }
+      expect(cs.map((c) => [c.collab.pending, c.collab.status])).toEqual([[0, 'live'], [0, 'live']])
+    }
+    await all()
+    merge('1.0.0.0', '1.0.1.0')(cs[0])
+    type('1.0.1.0', 0, 'X')(cs[1])
+    await idle()
+    wires[0].deliverUp()
+    wires[1].deliverUp()
+    wires[0].deliverDown()
+    await idle()
+    tableOp('1.1.0.0', 'rowBelow')(cs[0])
+    await idle()
+    // Bob's typing, then more of it, in a cell the change on its way does have
+    while (wires[0].deliverDown());
+    await idle()
+    while (wires[1].deliverDown());
+    await idle()
+    type('1.1.0.0', 1, 'Y')(cs[1])
+    await idle()
+    wires[1].deliverUp()
+    while (wires[0].deliverDown());
+    await all()
+    expect(cs.map(line)).toEqual(Array(2).fill('One [a/X;cY|d;|] End'))
+    for (const c of cs) {
+      c.collab.close()
+      c.client.destroy()
+    }
+  }, 30_000)
+
+  test('tracked cells pasted over a merged cell of several paragraphs: its text is there once, and Undo takes all of the paste back', async () => {
+    const body = para('One') + table([['m1', 'k']], { tcPr: (_, c) => (c ? '' : '<w:gridSpan w:val="2"/>') }).replace(para('m1'), para('m1') + para('m2')) + para('End')
+    const pasted: Act = (c) => (c.ed.setTracking(true), fill('1.0.0.0', ['A', 'B'])(c))
+    for (const first of ['Ann', 'Bob'] as const) {
+      await race(body, first, pasted, type('1.0.1.0', 1, 'XYZ'), async (a, b, check) => {
+        await check('One [A/Bm1/m2|kXYZ] End')
+        a.ed.undo()
+        await settle([a, b])
+        await check('One [m1/m2|kXYZ] End')
+        a.ed.redo()
+        await settle([a, b])
+        await check('One [A/Bm1/m2|kXYZ] End')
+      })
+      // (typed in what the paste put in, while that is undone)
+      await race(body, first, (c) => c.ed.undo(), type('1.0.0.0', 1, 'XYZ'), (_a, _b, check) => check(`One [m1/m2/${first === 'Ann' ? 'XYZ' : 'AXYZ'}|k] End`), pasted)
+    }
+  }, 30_000)
+
+  test('cells pasted over a merged cell without tracking: Undo takes all of them back', async () => {
+    const body = para('One') + table([['m1', 'k']], { tcPr: (_, c) => (c ? '' : '<w:gridSpan w:val="2"/>') }) + para('End')
+    await race(body, 'Ann', (c) => c.ed.undo(), type('1.0.1.0', 1, 'XYZ'), (_a, _b, check) => check('One [m1|kXYZ] End'), fill('1.0.0.0', ['A', 'B']))
+  }, 30_000)
+
+  test('typed in a paragraph of a cell that tracked cells were pasted over: Undo of the paste keeps it', async () => {
+    const body = para('One') + table([['m1', 'j'], ['a', 'b']]).replace(para('m1'), para('m1') + para('m2') + para('m3')) + para('End')
+    await race(
+      body,
+      'Ann',
+      () => {},
+      type('1.0.0.1', 1, 'XYZ'),
+      async (a, b, check) => {
+        a.ed.undo()
+        await settle([a, b])
+        await check('One [m1/mXYZ2/m3|j;a|b] End')
+      },
+      (c) => (c.ed.setTracking(true), fill('1.0.0.0', ['A', 'B'], ['C', 'D'])(c)),
+    )
+  }, 30_000)
+
+  test('tracked cells pasted, typed in another cell at the same moment: Undo of the paste gives the cells back', async () => {
+    const body = para('One') + table([['m1', 'j'], ['a', 'b'], ['c', 'd']]).replace(para('m1'), para('m1') + para('m2') + para('m3')) + para('End')
+    for (const first of ['Ann', 'Bob'] as const)
+      await race(body, first, (c) => (c.ed.setTracking(true), fill('1.0.0.0', ['A', 'B'], ['C', 'D'])(c)), type('1.2.1.0', 1, 'XYZ'), async (a, b, check) => {
+        a.ed.undo()
+        await settle([a, b])
+        for (const c of [a, b]) expect(JSON.stringify(c.st.blocks)).not.toContain('"tc":{')
+        await check('One [m1/m2/m3|j;a|b;c|dXYZ] End')
+      })
+  }, 30_000)
+
+  test('typed in a row whose deletion is rejected: Undo marks the row deleted again and what was typed stays', async () => {
+    const reject: Act = (c) => {
+      c.ed.input.lastSel = at('1.0.0.0', 0)
+      expect(c.ed.review(false)).toBe(1)
+    }
+    const struck: Act = (c) => (c.ed.setTracking(true), tableOp('1.0.0.0', 'delRow')(c))
+    for (const first of ['Ann', 'Bob'] as const)
+      await race(
+        BODY,
+        first,
+        reject,
+        type('1.0.0.0', 1, 'XYZ'),
+        async (a, b, check) => {
+          a.ed.undo()
+          await settle([a, b])
+          for (const c of [a, b]) {
+            const [row] = (c.st.blocks[1] as Extract<Block, { t: 'tbl' }>).rows
+            expect([row.tc?.k, (row.cells[1].blocks[0] as Paragraph).runs[0].tc?.k]).toEqual(['del', 'del'])
+          }
+          await check('One [aXYZ|b;c|d] Two End')
+        },
+        struck,
+      )
   }, 30_000)
 
   test('typed in an empty cell that is merged with others', async () => {
@@ -468,8 +676,8 @@ describe('collab docx: typing under a change of blocks', () => {
     const cell = (...blocks: Paragraph[]) => ({ blocks, colSpan: 1, rowSpan: 1, borders: {}, pad: [0, 0, 0, 0] })
     const p = (pid: number) => ({ t: 'p', pid, ps: {}, runs: [{ t: 'text', text: `p${pid}`, s: {} }] }) as unknown as Paragraph
     const op = (o: object) => ({ t: 'blocks', before: [{ tid: 9 }], prev: null, next: [{ t: 'tbl', tid: 9, cols: [50, 50], rows: [{ cells: [cell(p(5)), cell(p(6))] }] }], cells: true, gone: [7, 8], ...o }) as unknown as Extract<DocxOp, { t: 'blocks' }>
-    const into = (x: unknown, o = {}) => [...toldBy(op({ into: x, ...o })).into]
-    expect(into([[7, 5], [8, 6]])).toEqual([[7, 5], [8, 6]])
+    const into = (x: unknown, o = {}) => [...toldBy(op({ into: x, ...o })).into.values()]
+    expect(into([[7, 5], [8, 6, 'p8']])).toEqual([[7, 5], [8, 6, 'p8']])
     // not a pair of ids, itself, twice, in a circle, from or to one that isn't there, one that stays
     expect(into([null, 5, {}, [7], [7, 5, 6], ['7', 5], [7, null], [7.5, 5], [5, 5], [7, 7], [7, 8], [8, 7], [3, 5], [7, 3], [5, 6], [8, 5], [8, 6]])).toEqual([[8, 5]])
     for (const x of [null, 5, 'ab', { length: 3 }]) expect(into(x, { gone: x, set: x, moved: x })).toEqual([])

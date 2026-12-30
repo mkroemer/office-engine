@@ -41,7 +41,7 @@ export interface ViewerState {
   saving: boolean
   canUndo: boolean
   canRedo: boolean
-  /** `value` as set ('fit' or a factor), `effective` the factor it comes to; null where the view has no zoom (spreadsheets) */
+  /** `value` as set ('fit' or a factor), `effective` the factor it comes to; null where the view has no zoom; in a spreadsheet, of the shown sheet */
   zoom: { value: Zoom; effective: number } | null
   /** the page or slide in view, from 1, and how many there are (0 while a document is still being laid out) */
   page: { current: number; count: number } | null
@@ -93,7 +93,7 @@ export type FormatCommand =
 /** the editors' names for the marks */
 export const MARK_KEY = { bold: 'b', italic: 'i', underline: 'u', strike: 'strike' } as const
 
-/** commands a mounted view runs (each optional: a spreadsheet has no zoom) */
+/** commands a mounted view runs (each optional: not every view has all of them) */
 export interface ViewCommands {
   setZoom?(z: Zoom): void
   goto?(id: string): void
@@ -234,7 +234,7 @@ export class InternalViewerController {
     this.fileAction('print')
   }
 
-  /** a File menu action by its id: 'pdf', 'html', 'text:md', 'details', 'rename'… (see FileMenu) */
+  /** a File menu action by its id: 'pdf', 'html', 'text:md', 'details', 'rename', 'about'… (see FileMenu) */
   fileAction = (id: string) => {
     this.viewer?.fileAction(id)
   }

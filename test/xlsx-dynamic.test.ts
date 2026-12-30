@@ -55,6 +55,66 @@ describe('dynamic array formulas', () => {
     expect(await shown(o, ['B1', 'B2', 'B3'])).toEqual(['1', '2', '3'])
   })
 
+  test('deleting the row or column of a spilling formula empties what it filled', async () => {
+    const op = (o: Opened, x: unknown) => o.engine.call('xlsx.sheetOp', [0, x]) as Promise<any>
+    const grid = ['C2', 'D2', 'C3', 'D3', 'C4', 'D4', 'C5', 'D5']
+    // the row of the formula
+    const a = await openBook(await book({ sheets: [{ name: 'S', rows: rows([[]]) }] }))
+    await a.set(0, 'C2', '=SEQUENCE(4,2)')
+    expect(await shown(a, grid)).toEqual(['1', '2', '3', '4', '5', '6', '7', '8'])
+    await op(a, { op: 'deleteRows', at: 1, n: 1 })
+    expect(await shown(a, grid)).toEqual(['', '', '', '', '', '', '', ''])
+    await a.engine.call('xlsx.undo', [])
+    expect(await shown(a, grid)).toEqual(['1', '2', '3', '4', '5', '6', '7', '8'])
+    expect(await a.formula(0, 1, 2)).toBe('=SEQUENCE(4,2)')
+    // the column of the formula
+    const b = await openBook(await book({ sheets: [{ name: 'S', rows: rows([[]]) }] }))
+    await b.set(0, 'C2', '=SEQUENCE(4,2)')
+    await op(b, { op: 'deleteCols', at: 2, n: 1 })
+    expect(await shown(b, ['C2', 'C3', 'C4', 'C5'])).toEqual(['', '', '', ''])
+    await b.engine.call('xlsx.undo', [])
+    expect(await shown(b, grid)).toEqual(['1', '2', '3', '4', '5', '6', '7', '8'])
+  })
+
+  test('a row that a table keeps, and a deletion that is refused, leave the values of a spilling formula', async () => {
+    const NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
+    const REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+    /** a sheet with a table of the columns x and y at each of `refs` */
+    const withTables = async (cells: (string | number)[][], refs: string[]) => {
+      const n = refs.map((_, i) => i + 1)
+      return openBook(
+        await book({
+          sheets: [{ name: 'S', rows: rows(cells), tail: `<tableParts count="${n.length}">${n.map((i) => `<tablePart xmlns:r="${REL}" r:id="rId${i}"/>`).join('')}</tableParts>` }],
+          types: n.map((i) => `<Override PartName="/xl/tables/table${i}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/>`).join(''),
+          parts: {
+            'xl/worksheets/_rels/sheet1.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${n.map((i) => `<Relationship Id="rId${i}" Type="${REL}/table" Target="../tables/table${i}.xml"/>`).join('')}</Relationships>`,
+            ...Object.fromEntries(refs.map((ref, i) => [`xl/tables/table${i + 1}.xml`, `<table xmlns="${NS}" id="${i + 1}" name="T${i + 1}" displayName="T${i + 1}" ref="${ref}"><autoFilter ref="${ref}"/><tableColumns count="2"><tableColumn id="1" name="x"/><tableColumn id="2" name="y"/></tableColumns></table>`])),
+          },
+        }),
+      )
+    }
+    const del = (o: Opened, at: number, n: number) => o.engine.call('xlsx.sheetOp', [0, { op: 'deleteRows', at, n }]) as Promise<unknown>
+    const one = [['x', 'y'], [1, 2], [3, 4]]
+    // the last row of a table stays, and the formula beside it with all it fills
+    const a = await withTables(one, ['A1:B3'])
+    await a.set(0, 'D2', '=SEQUENCE(3)')
+    await del(a, 1, 2)
+    expect(await a.formula(0, 1, 3)).toBe('=SEQUENCE(3)')
+    expect(await shown(a, ['A2', 'D2', 'D3', 'D4', 'D5'])).toEqual(['', '1', '2', '3', ''])
+    // the row after it goes, with the formula in it and what that filled
+    const b = await withTables(one, ['A1:B3'])
+    await b.set(0, 'D3', '=SEQUENCE(3)')
+    await del(b, 1, 2)
+    expect(await shown(b, ['D2', 'D3', 'D4', 'D5'])).toEqual(['', '', '', ''])
+    await b.engine.call('xlsx.undo', [])
+    expect(await shown(b, ['D2', 'D3', 'D4', 'D5'])).toEqual(['', '1', '2', '3'])
+    // refused (the row kept is the header of another table): nothing is changed
+    const c = await withTables([['x', 'y'], [1, 2, '', 'x', 'y'], [3, 4, '', 5, 6], ['', '', '', 7, 8]], ['A1:B3', 'D2:E4'])
+    await c.set(0, 'G3', '=SEQUENCE(3)')
+    await expect(del(c, 1, 3)).rejects.toThrow()
+    expect(await shown(c, ['G3', 'G4', 'G5'])).toEqual(['1', '2', '3'])
+  })
+
   test('the values follow the cells the formula reads', async () => {
     const o = await openBook(await book({ sheets: [{ name: 'S', rows: rows([[5], [1], [7], [2]]) }] }))
     await o.set(0, 'C1', '=FILTER(A1:A4,A1:A4>4)')
@@ -548,8 +608,8 @@ describe('a formula that works on an array is saved as an array formula', () => 
     const names = '<definedName name="Found">LOOKUP(S!$A$1:$A$3,S!$A$1:$A$3,S!$C$1:$C$3)</definedName>'
     const o = await openBook(await book({ names, sheets: [{ name: 'S', rows: rows([['ab', 1.5, 10], second, ['ef', 3.5, 30]]) }] }))
     // (row 2: LOOKUP of "cd", SWITCH of "cd"; inside SUMPRODUCT the old formula language works on the arrays too.
-    // IFS takes the first of the array `B1:B3>2` computes.)
-    expect(await shown(o, ['D2', 'E2', 'F2', 'G2', 'H2', 'I2', 'J2'])).toEqual(['20', '0', '20', '1', '30', '111', '60'])
+    // the range IFS compares gives its row's cell too.)
+    expect(await shown(o, ['D2', 'E2', 'F2', 'G2', 'H2', 'I2', 'J2'])).toEqual(['20', '1', '20', '1', '30', '111', '60'])
   })
 })
 
@@ -594,6 +654,27 @@ describe('OFFSET with arrays of offsets', () => {
       .toEqual(['6', '3', '3', '6', '#REF!', '#VALUE!', '#REF!', '#VALUE!'])
     await o.set(0, 'B3', '20')
     expect(await shown(o, ['H5', 'H8'])).toEqual(['24', '24'])
+  })
+})
+
+describe('INDIRECT with arrays of addresses', () => {
+  test('INDIRECT of an array of addresses gives a reference for each', async () => {
+    // the sheet Sum lists the sheets in E1:E2; each of North and South has x, y, x in A1:A3 and numbers in B1:B3
+    const o = await openBook(await book({
+      sheets: [
+        { name: 'Sum', rows: rows([[null, null, null, null, 'North'], [null, null, null, null, 'South']]) },
+        { name: 'North', rows: rows([['x', 10], ['y', 20], ['x', 30]]) },
+        { name: 'South', rows: rows([['x', 100], ['y', 200], ['x', 300]]) },
+      ],
+    }))
+    expect(await typed(o, [
+      '=SUMPRODUCT(SUMIF(INDIRECT(E1:E2&"!A1:A3"),"x",INDIRECT(E1:E2&"!B1:B3")))',
+      '=SUMPRODUCT(COUNTIF(INDIRECT({"North!A1:A3","South!A1:A3"}),"x"))',
+      '=SUMPRODUCT(SUBTOTAL(9,INDIRECT({"North!B1:B3","South!B1:B3"})))',
+      '=SUMPRODUCT(N(INDIRECT({"North!B1","South!B1"})))',
+      // (one address in an array: a reference, as it is alone)
+      '=SUM(INDIRECT({"North!B1:B3"}))',
+    ])).toEqual(['440', '4', '660', '110', '60'])
   })
 })
 

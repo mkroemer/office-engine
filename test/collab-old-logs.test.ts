@@ -21,7 +21,8 @@ const CHANGED = new Set([
   'a number typed as a table header',
   'values typed over an array formula',
   'a paste over rows a filter hides',
-  'a sort of rows with rules and a link',
+  // (a clear takes the links of the cells since revision 28)
+  'a clear over rows a filter hides',
 ])
 
 for (const fixture of [docx, pptx, xlsx] as unknown as RoomFixture[]) {

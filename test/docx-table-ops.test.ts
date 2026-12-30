@@ -307,11 +307,11 @@ describe('a paste that brings a table into a paragraph a page break cuts', () =>
 describe('a row added beside one deleted as a tracked change', () => {
   test('is not marked deleted: it is in the downloads while still empty', () => {
     const t = newTable(2, 2, 400, mk)
-    t.rows[0].del = true
+    t.rows[0].tc = { k: 'del', author: 'Ann' }
     t.rows[0].cells[0].blocks = []
     for (const below of [true, false]) {
       const rows = insertRow(t, 0, below, mk).rows
-      expect(rows.map((r) => !!r.del)).toEqual(below ? [true, false, false] : [false, true, false])
+      expect(rows.map((r) => r.tc?.k === 'del')).toEqual(below ? [true, false, false] : [false, true, false])
     }
   })
 })

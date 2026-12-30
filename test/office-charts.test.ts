@@ -6,6 +6,8 @@ import { ZipArchive } from '../src/core/zip'
 import { BlobSource } from '../src/core/source'
 import { rebuildZip } from '../src/core/zipwrite'
 import { renderChart } from '../src/core/xlsx/chart-svg'
+import { svgItems } from '../src/core/draw/svg-in'
+import { FontBook } from '../src/core/font/book'
 
 const S = (n: string) => `${import.meta.dir}/../playground/public/samples/${n}`
 const R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
@@ -38,6 +40,26 @@ async function variant(name: string, edits: Record<string, (xml: string) => stri
   const files = new Map<string, string>()
   for (const [path, fn] of Object.entries(edits)) files.set(path, fn(zip.has(path) ? await zip.text(path) : ''))
   return rebuildZip(zip, files)
+}
+
+/** chart parts beside `chart1.xml` that are broken, missing or outside the package, under the folder `app` */
+function badParts(app: string): [string, Record<string, (xml: string) => string>][] {
+  const rels = (type: string, target: string, mode = '') => () =>
+    `${HEAD}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${type}" Target="${target}"${mode}/></Relationships>`
+  const at = `${app}/charts/_rels/chart1.xml.rels`
+  const theme = `${R}/themeOverride`
+  const own = (body: string) => ({ [at]: rels(theme, '../theme/themeOverride1.xml'), [`${app}/theme/themeOverride1.xml`]: () => body })
+  return [
+    ['truncated', own('<a:themeOverride xmlns:a="x"><a:clrScheme')],
+    ['empty', own('')],
+    ['junk', own('\u0000\u0001garbage')],
+    ['missing', { [at]: rels(theme, '../theme/none.xml') }],
+    ['outside', { [at]: rels(theme, '../../../../etc/passwd') }],
+    ['external', { [at]: rels(theme, 'https://example.invalid/theme.xml', ' TargetMode="External"') }],
+    ['broken rels', { [at]: () => '<Relationships' }],
+    ['broken style', { [at]: rels('http://schemas.microsoft.com/office/2011/relationships/chartStyle', 'style1.xml'), [`${app}/charts/style1.xml`]: () => '<cs:chartStyle' }],
+    ['broken colors', { [at]: rels('http://schemas.microsoft.com/office/2011/relationships/chartColorStyle', 'colors1.xml'), [`${app}/charts/colors1.xml`]: () => '<cs:colorStyle' }],
+  ]
 }
 
 const override = (part: string) => (xml: string) => xml.replace('</Types>', `<Override PartName="/${part}" ContentType="${CHART_TYPE}"/></Types>`)
@@ -82,6 +104,23 @@ describe('charts in Word documents', () => {
     expect(small.map((x) => !!x.chart)).toEqual([true, true, true, true, true])
   })
 
+  test("a chart's theme override or style parts that cannot be read do not stop the document from opening", async () => {
+    for (const [name, files] of badParts('word')) {
+      const src = await ZipArchive.open(new BlobSource(await docx(inline, chartPart([3, 7, 5]))))
+      const edited = new Map(Object.entries(files).map(([path, fn]) => [path, fn('')]))
+      const shape = inlines(await blocksOf(await rebuildZip(src, edited))).find((x) => x.t === 'shape' && x.label === 'Chart') as Extract<Inline, { t: 'shape' }>
+      expect([name, shape.chart?.groups[0].series[0].values]).toEqual([name, [3, 7, 5]])
+    }
+  })
+
+  test('a chart part that cannot be read leaves its labeled box, and the document opens', async () => {
+    for (const body of ['<c:chartSpace xmlns:c="x"><c:chart', '', '\u0000\u0001garbage']) {
+      const src = await ZipArchive.open(new BlobSource(await docx(inline, chartPart([3, 7, 5]))))
+      const shape = inlines(await blocksOf(await rebuildZip(src, new Map([['word/charts/chart1.xml', body]])))).find((x) => x.t === 'shape' && x.label === 'Chart') as Extract<Inline, { t: 'shape' }>
+      expect([body, !!shape, !!shape?.chart]).toEqual([body, true, false])
+    }
+  })
+
   test('a 3D chart keeps its view; a chart part that is missing leaves its labeled box', async () => {
     const three = await blocksOf(await docx(inline, chartPart([3, 7, 5], '<c:view3D><c:rotX val="15"/><c:rotY val="20"/><c:rAngAx val="1"/></c:view3D>')))
     const shape = inlines(three).find((x) => x.t === 'shape' && x.label === 'Chart') as Extract<Inline, { t: 'shape' }>
@@ -114,6 +153,74 @@ describe('charts on slides', () => {
     expect(chart.model.groups[0].series[0].values).toEqual([10, 20, 15, 30])
     expect(renderChart(chart.model, chart.box.w, chart.box.h)).toContain('>Q4<')
     expect(slide.els.some((e) => e.t === 'placeholder' && e.label === 'Chart' && e.top === 902)).toBe(true)
+  })
+
+  async function chartOn(files: Record<string, (xml: string) => string>, chart: string) {
+    const zip = await pptx(frame('rIdChart1', 901), chart)
+    const src = await ZipArchive.open(new BlobSource(zip))
+    const edited = new Map<string, string>()
+    for (const [path, fn] of Object.entries(files)) edited.set(path, fn(src.has(path) ? await src.text(path) : ''))
+    const engine = new Engine(() => {})
+    await engine.open(await rebuildZip(src, edited), {})
+    const slide = (await engine.call('pptx.slide', [0])) as SlideModel
+    return (slide.els.find((e) => e.t === 'chart') as Extract<SlideModel['els'][number], { t: 'chart' }>).model
+  }
+  const DARK = { 'ppt/slides/slide1.xml': (xml: string) => xml.replace(/<a:masterClrMapping\/>/, '<a:overrideClrMapping bg1="dk1" tx1="lt1" bg2="dk2" tx2="lt2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>') }
+
+  test("a chart takes the slide's colors: light text on a dark slide, and no white box where the file says nothing", async () => {
+    const light = await chartOn({}, chartPart([1, 2]))
+    const dark = await chartOn(DARK, chartPart([1, 2]))
+    expect(light.textColor).toBe('#595959')
+    expect(dark.textColor).toBe('#ffffff')
+    expect([dark.bg, dark.border]).toEqual([null, null])
+    expect(renderChart(dark, 480, 288)).not.toContain('<rect x="0" y="0"')
+    // shape properties that say a fill keep it
+    const white = chartPart([1, 2]).replace('</c:chart>', '</c:chart><c:spPr><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill></c:spPr>')
+    expect((await chartOn(DARK, white)).bg?.toLowerCase()).toBe('#ffffff')
+  })
+
+  test("a chart without a fill of its own knows the slide's background under it, for what can be read on it", async () => {
+    const bg = (color: string) => ({ 'ppt/slides/slide1.xml': (xml: string) => xml.replace(/<p:bg>[\s\S]*?<\/p:bg>/, '').replace(/<p:cSld([^>]*)>/, `<p:cSld$1><p:bg><p:bgPr><a:solidFill><a:srgbClr val="${color}"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>`) })
+    const dark = await chartOn(bg('101820'), chartPart([1, 2]))
+    const white = await chartOn(bg('FFFFFF'), chartPart([1, 2]))
+    expect([dark.under, white.under]).toEqual(['#101820', undefined])
+    expect(dark.key).not.toBe(white.key)
+  })
+
+  test("a chart's own theme override, as a chart pasted with its source formatting carries", async () => {
+    const scheme = ['dk1', 'lt1', 'dk2', 'lt2', 'accent1', 'accent2', 'accent3', 'accent4', 'accent5', 'accent6', 'hlink', 'folHlink'].map((n) => `<a:${n}><a:srgbClr val="${n === 'accent1' ? 'FF00FF' : '000000'}"/></a:${n}>`).join('')
+    const model = await chartOn(
+      {
+        'ppt/charts/_rels/chart1.xml.rels': () => `${HEAD}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${R}/themeOverride" Target="../theme/themeOverride1.xml"/></Relationships>`,
+        'ppt/theme/themeOverride1.xml': () => `${HEAD}<a:themeOverride xmlns:a="${A}"><a:clrScheme name="own">${scheme}</a:clrScheme></a:themeOverride>`,
+      },
+      chartPart([1, 2]),
+    )
+    expect(model.groups[0].series[0].fill?.toLowerCase()).toBe('#ff00ff')
+  })
+
+  test("a chart's theme override or style parts that cannot be read cost the chart its own colors, nothing more", async () => {
+    for (const [name, files] of badParts('ppt')) {
+      const model = await chartOn(files, chartPart([1, 2]))
+      expect([name, model?.groups[0].series[0].values]).toEqual([name, [1, 2]])
+      expect([name, model?.groups[0].series[0].fill]).toEqual([name, (await chartOn({}, chartPart([1, 2]))).groups[0].series[0].fill])
+    }
+  })
+
+  test('a title keeps its runs and the chart the font it names', async () => {
+    const title = '<c:title><c:tx><c:rich><a:bodyPr/><a:p><a:r><a:rPr sz="1400"/><a:t>Sales </a:t></a:r><a:r><a:rPr sz="2400" b="1"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill></a:rPr><a:t>Total</a:t></a:r></a:p></c:rich></c:tx></c:title>'
+    const xml = chartPart([1, 2])
+      .replace('<c:autoTitleDeleted val="0"/>', title)
+      .replace('</c:chart>', '</c:chart><c:txPr><a:bodyPr/><a:p><a:pPr><a:defRPr><a:latin typeface="Georgia"/></a:defRPr></a:pPr></a:p></c:txPr>')
+    const model = await chartOn({}, xml)
+    const svg = renderChart(model, 480, 288)
+    expect(svg).toMatch(/<tspan font-size="18.67">Sales <\/tspan><tspan fill="#ff0000" font-size="32" font-weight="bold">Total<\/tspan>/i)
+    expect(svg).toMatch(/font-family="&quot;Georgia&quot;[^"]*serif"[^>]*>Q1</)
+    // the PDF sets the same runs one after another
+    const items = await svgItems(svg, new FontBook([]))
+    expect(JSON.stringify(items, (k, v) => (k === 'd' || k === 'bytes' ? undefined : v))).toContain('"r":255,"g":0,"b":0')
+    // runs too wide for the chart are wrapped as one text
+    expect(renderChart(model, 90, 200)).not.toContain('<tspan')
   })
 
   test('a chart part shown by many frames: they share a budget of points, and a slide read again keeps its charts', async () => {

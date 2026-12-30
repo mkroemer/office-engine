@@ -1,8 +1,8 @@
 /**
  * Syntax colors for source code: one tokenizer for the source pane, the whole-file code view, the code blocks of
  * Markdown documents and @p10node/markdown. A text is read line by line, carrying to the next line only what spans
- * lines (a block comment, a multi-line string, a template literal, a JSX element, a Markdown code block, a script in a
- * web page), as a short state string. DOM-free.
+ * lines (a block comment, a multi-line string, a template literal, a here-document, a JSX element, a tag and the value
+ * open in it, a Markdown code block, a script in a web page), as a short state string. DOM-free.
  *
  * Bounded: every scanner moves forward on each step and looks no further than the end of its line, so the work is
  * linear in the text; a text over `HIGHLIGHT_MAX` characters, or a line over `LINE_MAX`, is plain.
@@ -59,8 +59,11 @@ function spaceEnd(s: string, i: number): number {
   return j
 }
 
-/** the end of a number literal starting at `i` (a digit, or "." and a digit): 0x / 0b / 0o, _ separators, exponent, suffix */
-function numberEnd(s: string, i: number): number {
+/**
+ * The end of a number literal starting at `i` (a digit, or "." and a digit): 0x / 0b / 0o, _ separators (`tick`: also
+ * the ' of C++, 1'000), exponent, suffix
+ */
+function numberEnd(s: string, i: number, tick = false): number {
   const n = s.length
   let j = i
   if (cc(s, j) === 48 && 'xXbBoO'.includes(s[j + 1] || ' ') && isHex(cc(s, j + 2))) {
@@ -78,7 +81,9 @@ function numberEnd(s: string, i: number): number {
     }
   }
   // suffixes: 10n, 1L, 2u, 1.5f, 8i32, 3j
-  while (j < n && isWord(cc(s, j))) j++
+  while (j < n && (isWord(cc(s, j)) || (tick && s[j] === "'" && isHex(cc(s, j + 1))))) j++
+  // (what follows a separator: 1'000.5)
+  if (tick && s[j] === '.' && isDigit(cc(s, j + 1)) && s.slice(i, j).includes("'")) return numberEnd(s, j, true)
   return j
 }
 
@@ -133,6 +138,8 @@ interface CLike {
   doubled?: boolean
   /** quotes of names, not strings (SQL "col", `col`) */
   names?: string
+  /** SQL's own quotes: $tag$…$tag$, q'[…]', [name]; # comments */
+  sql?: boolean
   /** template literals, regular expression literals, JSX, $ in names (JavaScript) */
   tmpl?: boolean
   regex?: boolean
@@ -182,6 +189,11 @@ function clike(L: CLike): Lexer {
     let dot = false
     /** nothing but spaces so far */
     let lead = true
+    /** the last word or character of code, and whether each "(" open on this line is that of an "if (…)" */
+    let last = ''
+    const heads: boolean[] = []
+    /** a backslash escapes a quote (SQL: told by the line) */
+    const esc = !L.doubled || backslashes(line, stack[stack.length - 1] ?? '')
     // a directive: #include <x>, #define, #region
     if (L.pre && !stack.length) {
       const m = /^([ \t]*)(#[ \t]*[A-Za-z]+)/.exec(line)
@@ -237,7 +249,7 @@ function clike(L: CLike): Lexer {
       }
       if (k === 'S') {
         const q = top[1]
-        const e = quoteEnd(line, i, q, !L.doubled, !!L.doubled)
+        const e = quoteEnd(line, i, q, esc || top[2] === 'E', !!L.doubled)
         const cls = L.names?.includes(q) ? 'a' : 's'
         if (e < 0) {
           put(out, cls, line.slice(i))
@@ -272,6 +284,17 @@ function clike(L: CLike): Lexer {
           break
         }
         put(out, 's', line.slice(i, e + close.length))
+        stack.pop()
+        i = e + close.length
+        value = true
+        continue
+      }
+      if (k === 'U') {
+        // text up to what closes it, whatever is in it
+        const close = top.slice(1)
+        const e = line.indexOf(close, i)
+        put(out, 's', line.slice(i, e < 0 ? n : e + close.length))
+        if (e < 0) break
         stack.pop()
         i = e + close.length
         value = true
@@ -345,6 +368,9 @@ function clike(L: CLike): Lexer {
           i = j
           continue
         }
+        // "name=": a value follows, maybe on the next line
+        const eq = top.endsWith('=')
+        if (eq) setTop(top.slice(0, -1))
         if (ch === '/' && line[i + 1] === '>') {
           put(out, 't', '/>')
           stack.pop()
@@ -372,6 +398,7 @@ function clike(L: CLike): Lexer {
         if (ch === '"' || ch === "'") {
           const e = quoteEnd(line, i + 1, ch, false)
           put(out, 's', line.slice(i, e < 0 ? n : e))
+          if (e < 0 && eq && valueGoesOn(line, i)) push('U' + ch)
           i = e < 0 ? n : e
           continue
         }
@@ -385,6 +412,7 @@ function clike(L: CLike): Lexer {
         }
         if (ch === '=') {
           put(out, '', ch)
+          if (named) setTop(stack[stack.length - 1] + '=')
           i++
           continue
         }
@@ -401,7 +429,9 @@ function clike(L: CLike): Lexer {
       }
       const wasLead = lead
       lead = false
-      if (L.line && lineComment(L.line, line, i)) {
+      const before = last
+      last = ch
+      if ((L.line && lineComment(L.line, line, i)) || (L.sql && ch === '#' && !value && (!i || isSpace(cc(line, i - 1))) && (i + 1 >= n || isSpace(cc(line, i + 1))))) {
         put(out, 'c', line.slice(i))
         break
       }
@@ -420,6 +450,54 @@ function clike(L: CLike): Lexer {
         push('B')
         i++
         continue
+      }
+      if (L.sql && ch === '$' && stack[0] !== 'M') {
+        // $$…$$, $tag$…$tag$: text, or a program (after AS or DO, on a line of its own…) in colors as before
+        DOLLAR.lastIndex = i
+        const tag = i && (isWord(cc(line, i - 1)) || line[i - 1] === '$') ? '' : (DOLLAR.exec(line)?.[0] ?? '')
+        if (tag && stack.length < DEPTH_MAX) {
+          const from = i + tag.length
+          if (!wasLead && DOLLAR_TEXT.has(before)) {
+            put(out, 's', tag)
+            push('U' + tag)
+            i = from
+            continue
+          }
+          const e = line.indexOf(tag, from)
+          push('D' + tag)
+          put(out, '', tag)
+          i = from
+          value = false
+          if (e >= 0) {
+            sql(line.slice(from, e), stack.join(S1), out)
+            put(out, '', tag)
+            stack.pop()
+            i = e + tag.length
+            value = true
+          }
+          continue
+        }
+      }
+      if (L.sql && ch === '[' && !(value && i && !isSpace(cc(line, i - 1)))) {
+        // [a name] of SQL Server (an index or an array's items follow the array's name at once)
+        BRACKETED.lastIndex = i
+        const m = BRACKETED.exec(line)
+        if (m) {
+          put(out, 'a', m[0])
+          i += m[0].length
+          value = true
+          dot = false
+          continue
+        }
+      }
+      if (L.raw === 'cs' && (ch === '"' || ch === '$')) {
+        // C# """raw""", $$"""raw""": no escapes, closed by as many quotes
+        const m = /^\$*("{3,})/.exec(line.slice(i, i + 40))
+        if (m && push('U' + m[1])) {
+          put(out, 's', m[0])
+          i += m[0].length
+          continue
+        }
       }
       if (L.triple?.includes(ch) && line.startsWith(ch + ch + ch, i) && push('T' + ch)) {
         put(out, 's', ch + ch + ch)
@@ -441,16 +519,18 @@ function clike(L: CLike): Lexer {
           continue
         }
       }
-      if (L.lifetimes && ch === "'" && isAlpha(cc(line, i + 1)) && line[i + 2] !== "'") {
+      if (L.lifetimes && ch === "'" && line[i + 1] !== '\\' && line[i + 1 + (line.codePointAt(i + 1)! > 0xffff ? 2 : 1)] !== "'") {
+        // not one character in quotes: a lifetime ('a), or a macro's ('$a)
         const j = wordEnd(line, i + 1)
-        put(out, 'k', line.slice(i, j))
+        put(out, j > i + 1 ? 'k' : '', line.slice(i, j))
         i = j
         continue
       }
       if (L.quotes.includes(ch)) {
-        const e = quoteEnd(line, i + 1, ch, !L.doubled, !!L.doubled)
+        const e = quoteEnd(line, i + 1, ch, esc && !(L.doubled && ch === '`'), !!L.doubled)
         const cls = L.names?.includes(ch) ? 'a' : 's'
         value = true
+        dot = false
         if (e >= 0) {
           put(out, cls, line.slice(i, e))
           i = e
@@ -511,7 +591,7 @@ function clike(L: CLike): Lexer {
         continue
       }
       if (isDigit(c) || (ch === '.' && isDigit(cc(line, i + 1)))) {
-        const j = numberEnd(line, i)
+        const j = numberEnd(line, i, L.raw === 'cpp')
         put(out, 'n', line.slice(i, j))
         i = j
         value = true
@@ -533,6 +613,7 @@ function clike(L: CLike): Lexer {
           }
         }
         const key = L.ci ? w.toLowerCase() : w
+        last = dot ? '' : key
         let cls = ''
         if (!dot && L.kw.has(key)) cls = 'k'
         else if (!dot && L.consts?.has(key)) cls = 'n'
@@ -562,9 +643,21 @@ function clike(L: CLike): Lexer {
           continue
         }
       }
+      if (L.regex && value && ((ch === '!' && line[i + 1] !== '=') || ((ch === '+' || ch === '-') && line[i + 1] === ch))) {
+        // i++, n--, x!: still a value
+        const j = ch === '!' ? i + 1 : i + 2
+        put(out, '', line.slice(i, j))
+        i = j
+        continue
+      }
       put(out, '', ch)
       i++
       value = ch === ')' || ch === ']'
+      if (L.regex) {
+        // the ")" of "if (…)": a statement follows, not a division
+        if (ch === '(') heads.push(HEAD_JS.has(before))
+        else if (ch === ')' && heads.pop()) value = false
+      }
       dot = ch === '.'
       pending = ''
     }
@@ -577,11 +670,20 @@ function lineComment(openers: string[], line: string, i: number): boolean {
   return false
 }
 
+/**
+ * Whether the quote opened at `i` in a tag may close on a later line. One that a tag closes after (`<a href="x>y</a>`)
+ * lost its end: it stays on its line.
+ */
+function valueGoesOn(line: string, i: number): boolean {
+  const e = line.indexOf('>', i)
+  return e < 0 || !/<\/[A-Za-z]/.test(line.slice(e))
+}
+
 /** a string written with a prefix name (`w`, from `i` to `j`); returns where it ends, or -1 when it is not one */
 function prefixed(L: CLike, line: string, i: number, j: number, w: string, stack: string[], out: Token[]): number {
   const n = line.length
   const q = line[j]
-  if (L.raw === 'rust' && (w === 'r' || w === 'br')) {
+  if (L.raw === 'rust' && (w === 'r' || w === 'br' || w === 'cr')) {
     let h = j
     while (line[h] === '#') h++
     if (line[h] !== '"') return -1
@@ -612,6 +714,24 @@ function prefixed(L: CLike, line: string, i: number, j: number, w: string, stack
     if (stack.length < DEPTH_MAX) stack.push('Q' + delim)
     return n
   }
+  if (L.sql) {
+    // PostgreSQL E'it\'s'; Oracle q'[it's]'
+    if (q === "'" && (w === 'E' || w === 'e')) {
+      const e = quoteEnd(line, j + 1, q, true, true)
+      put(out, 's', line.slice(i, e < 0 ? n : e))
+      if (e < 0 && stack.length < DEPTH_MAX) stack.push("S'E")
+      return e < 0 ? n : e
+    }
+    if (q === "'" && /^n?q$/i.test(w) && j + 2 < n && cc(line, j + 1) > 32) {
+      const open = '[{(<'.indexOf(line[j + 1])
+      const close = (open < 0 ? line[j + 1] : ']})>'[open]) + "'"
+      const e = line.indexOf(close, j + 2)
+      put(out, 's', line.slice(i, e < 0 ? n : e + 2))
+      if (e < 0 && stack.length < DEPTH_MAX) stack.push('U' + close)
+      return e < 0 ? n : e + 2
+    }
+    return -1
+  }
   const ok = L.prefixes ? L.prefixes.test(w) : (L.raw === 'rust' && w === 'b') || (L.raw === 'cpp' && /^(?:u8|[uUL])$/.test(w))
   if (!ok || q === '#') return -1
   if (L.triple?.includes(q) && line.startsWith(q + q + q, j)) {
@@ -631,6 +751,8 @@ function prefixed(L: CLike, line: string, i: number, j: number, w: string, stack
 }
 
 const JS_KW = 'break case catch class const continue debugger default delete do else export extends finally for function if import in instanceof let new return super switch this throw try typeof var void while with yield async await of static get set from as'
+/** those whose "(…)" a statement follows */
+const HEAD_JS = words('if while for with')
 const JS_CONST = words('true false null undefined NaN Infinity')
 const FN_JS = words('function')
 const TYPE_JS = words('class interface type enum extends implements namespace')
@@ -696,14 +818,104 @@ const csharp = clike({
   line: ['//'], block: true, quotes: `"'`, triple: '"', raw: 'cs', pre: true, caps: true, typeKw: words('class struct interface enum record namespace'),
 })
 
-const sql = clike({
+/** $$, $tag$ */
+const DOLLAR = /\$(?:[A-Za-z_\u0080-\uffff][\w\u0080-\uffff]{0,62})?\$/y
+/** what a value follows: the $$…$$ after it is text */
+const DOLLAR_TEXT = words('( , = | is select return like ilike when then else')
+/** [Owner's name], [Order]; not [1], [a, b], ['a'], [f(x)], [NULL] */
+const BRACKETED = /\[(?!(?:null|true|false)\])[A-Za-z_\u0080-\uffff][\w\u0080-\uffff #$@&./-]{0,127}(?:'[\w\u0080-\uffff #$@&./-]{0,127})?\]/iy
+
+/** what goes on after a string that ends in a backslash ('C:\' + x, 'C:\', x): not how a text goes on after a quote */
+const JOINED = /[ \t]*(?:[+,;)]|\|\||(?:as|from|and|or|then|else|end|collate)\b)/iy
+/** what stands right before the quote that opens a string, when it is a word: N'…', E'…', _utf8'…', date'…', and'…' */
+const BEFORE_QUOTE = /(?:^|\W)(?:[nebxqr]|nq|br|rb|_\w+|date|time|timestamp|interval|as|in|and|or|not|like|select|then|else|when|values|by|is)$/i
+
+/**
+ * Whether a backslash escapes a quote in this line of SQL. MySQL, BigQuery: 'O\'Neil'. Standard SQL, PostgreSQL, SQL
+ * Server, Oracle, SQLite: it does not, 'C:\' is a whole string. Nothing in a file says which one it is, so the line
+ * is read both ways, and the more likely one is taken: a wrong guess is a string left open to the end of the file.
+ * Against a reading are, the heavier first: text out of the strings (a word that touches one, a backslash), an escaped
+ * quote that code follows ('C:\' + x + '…), a string left open. As good as each other: the standard.
+ */
+function backslashes(line: string, top: string): boolean {
+  if (!line.includes("\\'") && !line.includes('\\"')) return false
+  const odd = (esc: boolean) => {
+    let q = top[0] === 'S' ? top[1] : ''
+    let own = top[2] === 'E'
+    let text = 0
+    let joined = 0
+    for (let j = 0; j < line.length; j++) {
+      const c = line[j]
+      if (q) {
+        if (c === '\\' && (own || (esc && q !== '`'))) {
+          j++
+          JOINED.lastIndex = j + 1
+          if (!own && q === "'" && line[j] === q && JOINED.test(line)) joined = 1
+        } else if (c === q) {
+          if (line[j + 1] === q) j++
+          else {
+            q = ''
+            if (isWord(cc(line, j + 1))) text++
+          }
+        }
+      } else if (c === "'" || c === '"' || c === '`') {
+        q = c
+        const word = line.slice(Math.max(0, j - 12), j)
+        own = c === "'" && /(?:^|\W)e$/i.test(word)
+        if (c === "'" && /[\w.!?)\]}]$/.test(word) && !BEFORE_QUOTE.test(word)) text++
+      } else if (c === '\\') text++
+      else if (c === '-' && line[j + 1] === '-') break
+      else if (c === '/' && line[j + 1] === '*') {
+        const e = line.indexOf('*/', j + 2)
+        if (e < 0) break
+        j = e + 1
+      }
+    }
+    return text * 4 + joined * 2 + (q ? 1 : 0)
+  }
+  return odd(true) < odd(false)
+}
+
+const sqlCode = clike({
   kw: words(
     'select from where and or not insert into values update set delete create alter drop table view index trigger procedure function database schema if exists primary key foreign references unique check default constraint join inner left right full outer cross on using group by order asc desc having limit offset union intersect except all distinct as case when then else end is like ilike in between returning with recursive begin commit rollback transaction grant revoke truncate replace declare cursor fetch over partition window rows range current row lateral natural top merge matched cascade restrict add column rename to temporary temp materialized do return returns language',
   ),
   consts: words('true false null'),
   types: words('int integer smallint bigint tinyint serial bigserial decimal numeric real float double precision char varchar nvarchar nchar text clob blob bytea boolean bool date time timestamp timestamptz interval json jsonb uuid xml money bit varbinary binary'),
-  line: ['--'], block: true, quotes: `'"\``, multi: `'`, names: '"`', doubled: true, ci: true, vars: '@$', constCaps: false,
+  line: ['--'], block: true, quotes: `'"\``, multi: `'`, names: '"`', doubled: true, sql: true, ci: true, vars: '@$', constCaps: false,
 })
+
+/** a line of MySQL's client: what ends a statement from here on (alone on it: not COPY's DELIMITER ',', nor a column: delimiter = 'x') */
+const DELIMITER = /^\s*delimiter\s+([^\s\w'",=()]+)\s*(?:$|--|#|\/\*)/i
+
+/**
+ * SQL, and the programs in $tag$…$tag$: what one opens and leaves open ends with it. After "DELIMITER $$", $$ is a
+ * separator and opens nothing (M, the first of the state), up to the next "DELIMITER ;".
+ */
+const sql: Lexer = (line, st, out) => {
+  const own = st === '' || st === 'M' ? DELIMITER.exec(line) : null
+  if (own) {
+    sqlCode(line, 'M', out)
+    return own[1].includes('$') ? 'M' : ''
+  }
+  let i = 0
+  while (st.includes('D$')) {
+    // the first tag in the line that closes a program open since an earlier line
+    const stack = st.split(S1)
+    let at = -1
+    let end = line.length
+    stack.forEach((f, k) => {
+      const e = f[0] === 'D' ? line.indexOf(f.slice(1), i) : -1
+      if (e >= 0 && e < end) [at, end] = [k, e]
+    })
+    if (at < 0) break
+    sqlCode(line.slice(i, end), st, out)
+    put(out, '', stack[at].slice(1))
+    i = end + stack[at].length - 1
+    st = stack.slice(0, at).join(S1)
+  }
+  return sqlCode(i ? line.slice(i) : line, st, out)
+}
 
 // ---------------------------------------------------------------- JSON
 
@@ -940,7 +1152,10 @@ const html: Lexer = (line, st, out) => {
   const n = line.length
   let mode = st ? st[0] : ''
   let inner = mode === 'J' || mode === 'Y' ? st.slice(2) : ''
-  let tag = mode === 'T' ? st.slice(1) : ''
+  // in a tag: "T", then "=" when a value follows, the quote of the value that is open
+  let eq = mode === 'T' && st[1] === '='
+  let quote = mode === 'T' && (st[1] === '"' || st[1] === "'") ? st[1] : ''
+  let tag = mode === 'T' ? st.slice(eq || quote ? 2 : 1) : ''
   let i = 0
   while (i < n) {
     if (mode === 'c' || mode === 'd') {
@@ -969,6 +1184,14 @@ const html: Lexer = (line, st, out) => {
     const ch = line[i]
     if (mode === 'T') {
       // inside a tag: attributes up to its end
+      if (quote) {
+        const e = line.indexOf(quote, i)
+        put(out, 's', line.slice(i, e < 0 ? n : e + 1))
+        if (e < 0) break
+        quote = ''
+        i = e + 1
+        continue
+      }
       const c = cc(line, i)
       if (isSpace(c)) {
         const j = spaceEnd(line, i)
@@ -976,6 +1199,8 @@ const html: Lexer = (line, st, out) => {
         i = j
         continue
       }
+      const valued = eq
+      eq = false
       if (ch === '>' || (ch === '/' && line[i + 1] === '>') || (ch === '?' && line[i + 1] === '>')) {
         const end = ch === '>' ? '>' : ch + '>'
         put(out, 't', end)
@@ -986,11 +1211,13 @@ const html: Lexer = (line, st, out) => {
       if (ch === '"' || ch === "'") {
         const e = quoteEnd(line, i + 1, ch, false)
         put(out, 's', line.slice(i, e < 0 ? n : e))
+        if (e < 0 && valued && valueGoesOn(line, i)) quote = ch
         i = e < 0 ? n : e
         continue
       }
       if (ch === '=') {
         put(out, '', ch)
+        eq = true
         i++
         // an unquoted value
         const j0 = spaceEnd(line, i)
@@ -999,6 +1226,7 @@ const html: Lexer = (line, st, out) => {
           while (j < n && !isSpace(cc(line, j)) && line[j] !== '>') j++
           put(out, '', line.slice(i, j0))
           put(out, 's', line.slice(j0, j))
+          eq = false
           i = j
         }
         continue
@@ -1059,7 +1287,7 @@ const html: Lexer = (line, st, out) => {
     mode = 'T'
     i = e
   }
-  return mode === 'J' || mode === 'Y' ? mode + S2 + inner : mode === 'T' ? 'T' + tag : mode
+  return mode === 'J' || mode === 'Y' ? mode + S2 + inner : mode === 'T' ? 'T' + (quote || (eq ? '=' : '')) + tag : mode
 }
 
 const CSS = css(false)
@@ -1072,10 +1300,10 @@ const YAML_NUM = /^[-+]?(?:\d[\d_]*(?:\.\d*)?(?:[eE][-+]?\d+)?|\.\d+|0x[0-9a-fA-
 const yaml: Lexer = (line, st, out) => {
   const n = line.length
   const ind = spaceEnd(line, 0)
-  // a block scalar (| or >): the lines indented more than its key, and blank lines
+  // a block scalar (| or >): the lines indented more than its key, and blank lines (all up to the next, of a document)
   if (st) {
     const base = Number(st.slice(1))
-    if (ind >= n || ind > base) {
+    if (ind >= n || (ind > base && !(base < 0 && /^(?:---|\.\.\.)(?:\s|$)/.test(line)))) {
       put(out, 's', line)
       return st
     }
@@ -1087,11 +1315,14 @@ const yaml: Lexer = (line, st, out) => {
     i = 3
   }
   let block = ''
+  /** the column its lines are indented from: that of the key, of the "-" when there is none ("- run: |", "- |") */
+  let base = i === ind ? ind : -1
   // "- " items
   while (line[i] === '-' && (i + 1 >= n || isSpace(cc(line, i + 1)))) {
     const j = spaceEnd(line, i + 1)
     put(out, 'o', '-')
     put(out, '', line.slice(i + 1, j))
+    base = i
     i = j
   }
   // a key: a quoted or plain scalar followed by ": " (or ":" at the end)
@@ -1101,6 +1332,7 @@ const yaml: Lexer = (line, st, out) => {
     if (k >= 0 && line[k] === ':' && (k + 1 >= n || isSpace(cc(line, k + 1)))) {
       put(out, 'a', line.slice(i, e))
       put(out, '', line.slice(e, k + 1))
+      base = i
       i = k + 1
     }
   } else if (i < n && line[i] !== '#' && !'[{&*!|>%@`'.includes(line[i])) {
@@ -1109,6 +1341,7 @@ const yaml: Lexer = (line, st, out) => {
     if (line[j] === ':') {
       put(out, 'a', line.slice(i, j))
       put(out, '', ':')
+      base = i
       i = j + 1
     }
   }
@@ -1143,7 +1376,7 @@ const yaml: Lexer = (line, st, out) => {
       const m = /^[|>][-+0-9]*/.exec(line.slice(i))!
       put(out, 'o', m[0])
       i += m[0].length
-      block = 'B' + ind
+      block = 'B' + base
       continue
     }
     if (',[]{}'.includes(ch)) {
@@ -1169,40 +1402,63 @@ const yaml: Lexer = (line, st, out) => {
 const SH_KW = words('if then else elif fi for while until do done case esac in function select time coproc return break continue export local declare readonly typeset unset shift source alias set trap exit eval exec let')
 /** after these a command name comes */
 const SH_CMD = words('then do else elif if while until time ! { (')
-const HEREDOC = /^<<(-?)[ \t]*(['"]?)([\w.-]+)\2/
+/** <<EOF, <<-EOF, <<'EOF', <<"END OF FILE", <<\EOF, <<! */
+const HEREDOC = /^<<(-?)[ \t]*(?:'([^'\u0001]{1,100})'|"([^"\u0001]{1,100})"|((?:\\?[\w.!%@+:~,/-])+))/
 
+/**
+ * The state: what is open, the innermost last. q '…', Q "…", D $'…' ; ` a command in backquotes that goes on past its
+ * line; c a $(…) and A an arithmetic $((…)) or ((…)), each with the number of its open parentheses; H the
+ * here-documents that follow the line ("-" when their tabs are left out, then the delimiter), the first of them last;
+ * K a "case … esac" in a $(…), whose patterns end in ")".
+ */
 const shell: Lexer = (line, st, out) => {
   const n = line.length
-  let i = 0
-  let next = ''
+  const stack = st ? st.split(S1) : []
+  const doc = stack[stack.length - 1] ?? ''
   // a here-document: its lines up to the delimiter
-  if (st[0] === 'H') {
-    const strip = st[1] === '-'
-    const delim = st.slice(2)
-    if ((strip ? line.replace(/^\t+/, '') : line) === delim) {
+  if (doc[0] === 'H') {
+    if ((doc[1] === '-' ? line.replace(/^\t+/, '') : line) === doc.slice(2)) {
       put(out, 'k', line)
-      return ''
+      return stack.slice(0, -1).join(S1)
     }
     put(out, 's', line)
     return st
   }
-  let quote = st === 'q' ? "'" : st === 'Q' ? '"' : ''
-  let cmd = !quote
+  let i = 0
+  const docs: string[] = []
+  /** a command name may come */
+  let cmd = !doc || !'qQDA'.includes(doc[0])
+  /** in "…": the end of a `…` in it, whose quotes are its own */
+  let tick = 0
+  /** where the code of a $( starts, or that after a pattern: a command name is not colored there, but may come */
+  let start = -1
+  /** the end of an old $[…] */
+  let sum = 0
+  const open = (f: string) => void (stack.length < DEPTH_MAX && stack.push(f))
   while (i < n) {
-    if (quote) {
-      // a string that goes on: "…$var…" or '…'
+    const top = stack.length ? stack[stack.length - 1] : ''
+    const k = top[0]
+    if (k === 'q' || k === 'Q' || k === 'D') {
+      // a string: "…$var…", '…', $'…'
+      const quote = k === 'Q' ? '"' : "'"
       let j = i
-      while (j < n && line[j] !== quote && !(quote === '"' && line[j] === '$')) j += quote === '"' && line[j] === '\\' ? 2 : 1
-      put(out, 's', line.slice(i, Math.min(j, n)))
+      while (j < n && (line[j] !== quote || j < tick) && !(k === 'Q' && (line[j] === '$' || (line[j] === '`' && j >= tick)))) j += k !== 'q' && line[j] === '\\' ? 2 : 1
+      put(out, 's', line.slice(i, j))
       i = j
       if (i >= n) break
-      if (line[i] === '$') {
-        i = shVar(line, i, out)
-        continue
+      if (line[i] === '`') {
+        tick = quoteEnd(line, i + 1, '`')
+        put(out, 's', '`')
+        i++
+      } else if (line[i] === '$') {
+        if (line[i + 1] === '(') open(line[i + 2] === '(' ? 'A2' : 'c1')
+        start = i = shVar(line, i, out, true)
+        cmd = false
+      } else {
+        put(out, 's', quote)
+        stack.pop()
+        i++
       }
-      put(out, 's', quote)
-      quote = ''
-      i++
       continue
     }
     const ch = line[i]
@@ -1210,52 +1466,80 @@ const shell: Lexer = (line, st, out) => {
     if (isSpace(c)) {
       const j = spaceEnd(line, i)
       put(out, '', line.slice(i, j))
+      if (start === i) start = j
       i = j
       continue
     }
-    if (ch === '#' && (i === 0 || isSpace(cc(line, i - 1)) || ';|&('.includes(line[i - 1]))) {
+    if (ch === '#' && k !== 'A' && (i === 0 || isSpace(cc(line, i - 1)) || ';|&('.includes(line[i - 1]))) {
       put(out, i === 0 && line[1] === '!' ? 'm' : 'c', line.slice(i))
       break
     }
     if (ch === "'" || ch === '"') {
       put(out, 's', ch)
-      quote = ch
+      stack.push(ch === '"' ? 'Q' : 'q')
       i++
       cmd = false
       continue
     }
     if (ch === '$') {
-      i = shVar(line, i, out)
       cmd = false
+      if (line[i + 1] === "'") {
+        put(out, 's', "$'")
+        stack.push('D')
+        i += 2
+        continue
+      }
+      if (line[i + 1] === '(') open(line[i + 2] === '(' ? 'A2' : 'c1')
+      else if (line[i + 1] === '[') sum = line.indexOf(']', i)
+      start = i = shVar(line, i, out)
       continue
     }
     if (ch === '`') {
-      const e = line.indexOf('`', i + 1)
-      put(out, 's', line.slice(i, e < 0 ? n : e + 1))
-      i = e < 0 ? n : e + 1
+      const e = k === '`' ? i + 1 : quoteEnd(line, i + 1, '`')
+      put(out, 's', line.slice(i, e < 0 ? i + 1 : e))
+      if (k === '`') stack.pop()
+      else if (e < 0) open('`')
+      i = e < 0 ? i + 1 : e
       continue
     }
-    if (ch === '<' && line[i + 1] === '<' && line[i + 2] !== '<') {
+    if (ch === '<' && line[i + 1] === '<' && line[i + 2] !== '<' && k !== 'A' && i >= sum) {
       const m = HEREDOC.exec(line.slice(i, i + 200))
       if (m) {
         put(out, 'o', m[0])
-        next = 'H' + (m[1] ? '-' : '+') + m[3]
+        if (docs.length < DEPTH_MAX) docs.push('H' + (m[1] ? '-' : '+') + (m[2] ?? m[3] ?? m[4].replace(/\\/g, '')))
         i += m[0].length
         continue
       }
     }
+    if (ch === '(' && line[i + 1] === '(') {
+      put(out, '', '((')
+      open('A2')
+      cmd = false
+      i += 2
+      continue
+    }
     if ('|&;<>()'.includes(ch)) {
       let j = i + 1
-      while (j < n && j < i + 3 && '|&;<>'.includes(line[j])) j++
+      while (j < n && j < i + 3 && '|&;<>'.includes(line[j]) && !(ch !== '<' && line.startsWith('<<', j))) j++
       put(out, ch === '(' || ch === ')' ? '' : 'o', line.slice(i, j))
-      cmd = ch !== ')' && ch !== '>' && ch !== '<'
+      // ($(x);; esac: the ")" and what ends the command are one token)
+      cmd = (ch !== ')' || ';&|'.includes(line[j - 1])) && ch !== '>' && ch !== '<' && (k !== 'A' || (ch === ')' && top === 'A1'))
+      if ((ch === '(' || ch === ')') && (k === 'c' || k === 'A' || k === 'K')) {
+        const d = Number(top.slice(1)) + (ch === '(' ? 1 : -1)
+        if (d < 0) start = j
+        else if (d || k === 'K') stack[stack.length - 1] = k + d
+        else stack.pop()
+      }
       i = j
       continue
     }
-    // a word: up to a space, a quote, $ or an operator
+    // a word: up to a space, a quote, $ or an operator (a backslash takes what follows it)
     let j = i
-    while (j < n && !isSpace(cc(line, j)) && !'\'"$`|&;<>()'.includes(line[j])) j++
+    while (j < n && !isSpace(cc(line, j)) && !'\'"$`|&;<>()'.includes(line[j])) j += line[j] === '\\' ? 2 : 1
+    j = Math.min(j, n)
     const w = line.slice(i, j)
+    if (w === 'case' && (k === 'c' || k === 'K') && (cmd || start === i)) open('K0')
+    else if (w === 'esac' && k === 'K' && (cmd || start === i)) stack.pop()
     const eq = w.indexOf('=')
     if (cmd && eq > 0 && /^[A-Za-z_]\w*(?:\[[^\]]*\])?$/.test(w.slice(0, eq))) {
       // NAME=value
@@ -1273,17 +1557,55 @@ const shell: Lexer = (line, st, out) => {
     } else put(out, /^-?\d+$/.test(w) ? 'n' : '', w)
     i = j
   }
-  return next || (quote === "'" ? 'q' : quote === '"' ? 'Q' : '')
+  return stack.concat(docs.reverse()).join(S1)
+}
+
+/** ${name-…}, ${name:=…}, + and ?: in "…" the apostrophes of what follows are characters ("${v:-it's}"), not quotes ("${v#'{'}") */
+const WORD_OP = /[!#]?(?:\w{1,100}(?:\[[^\]]{0,100}\])?|[@*#?$!-]):?[-+=?]/y
+
+/**
+ * Past the "}" of a ${…} whose text starts at `from` (`dq`: in "…"): not that of a ${…} or a command in it, nor one that
+ * is quoted. A "{" alone counts for nothing. When it is not found, or is far: the first "}".
+ */
+function braceEnd(line: string, from: number, dq: boolean): number {
+  const end = Math.min(line.length, from + 1000)
+  const body = (at: number, inQ: boolean) => ((WORD_OP.lastIndex = at), inQ && WORD_OP.test(line) ? 'w' : 'b')
+  // what is open, the innermost last: b a ${…} (w: its apostrophes are characters), ( a command, ` " ' $
+  const open = [body(from, dq)]
+  for (let j = from; j < end; j++) {
+    const c = line[j]
+    const top = open[open.length - 1]
+    if (top === "'") {
+      if (c === "'") open.pop()
+    } else if (c === '\\') j++
+    else if (top === '$') {
+      if (c === "'") open.pop()
+    } else if (c === "'") {
+      if (top !== '"' && top !== 'w') open.push(line[j - 1] === '$' ? '$' : c)
+    } else if (c === '"' || c === '`') {
+      if (top === c) open.pop()
+      else open.push(c)
+    } else if (c === '$' && line[j + 1] === '{') {
+      open.push(body(j + 2, top === '"' || top === 'w'))
+      j++
+    } else if (c === '(' && (top === '(' || line[j - 1] === '$')) open.push(c)
+    else if (c === ')' && top === '(') open.pop()
+    else if (c === '}' && (top === 'b' || top === 'w')) {
+      open.pop()
+      if (!open.length) return j + 1
+    }
+  }
+  const e = line.indexOf('}', from)
+  return e < 0 ? line.length : e + 1
 }
 
 /** $name, ${…}, $( / $(( , $1, $@ */
-function shVar(line: string, i: number, out: Token[]): number {
-  const n = line.length
+function shVar(line: string, i: number, out: Token[], dq = false): number {
   const d = line[i + 1]
   if (d === '{') {
-    const e = line.indexOf('}', i + 2)
-    put(out, 'a', line.slice(i, e < 0 ? n : e + 1))
-    return e < 0 ? n : e + 1
+    const e = braceEnd(line, i + 2, dq)
+    put(out, 'a', line.slice(i, e))
+    return e
   }
   if (d === '(') {
     const two = line[i + 2] === '('

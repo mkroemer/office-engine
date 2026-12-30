@@ -588,9 +588,8 @@ describe('section breaks of joined paragraphs, several editors', () => {
     }
   })
 
-  // A known limit: the editors show the table before the break. In the file only a paragraph can hold a break, and none
-  // is left after the table, so it is written with the one before the table: opened again, the table is after the break.
-  test('one joins two paragraphs while the other puts a table between them: the file has the break, but before the table', async () => {
+  // (the paragraphs are on both sides of the table then: the one after it holds the break, in the file too)
+  test('one joins two paragraphs while the other puts a table between them: the table is between them, and the file has the break after it', async () => {
     for (const first of [0, 1]) {
       const r = await room(await doc())
       ;(r.all[1].ed.input as { sel: () => Sel | null }).sel = () => at(0, 3)
@@ -602,9 +601,9 @@ describe('section breaks of joined paragraphs, several editors', () => {
       const files = await Promise.all(r.all.map(async (x) => body(await x.client.call('save'))))
       expect(files[1]).toBe(files[0])
       expect(sects(files[0]).slice(0, 2)).toEqual([A, B])
-      expect(shows(r.all[0])).toEqual(['OneTwo', '[]', '§10000', ...TAIL])
+      expect(shows(r.all[0])).toEqual(['One', '[]', 'Two', '§10000', ...TAIL])
       const again = await load(await r.all[0].client.call('save'))
-      expect(shows(again)).toEqual(['OneTwo', '§10000', '[]', ...TAIL])
+      expect(shows(again)).toEqual(['One', '[]', 'Two', '§10000', ...TAIL])
       again.client.destroy()
       // (a join undone, or one more paragraph: the break is where it is shown again)
       r.all[0].ed.undo()

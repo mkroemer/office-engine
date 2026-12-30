@@ -189,9 +189,10 @@ describe('N3-008 syntax errors are reported', () => {
     ]
     for (const s of ok) expect(renderDiagrams('mermaid', s).length).toBe(1)
   })
-  test('Mermaid sequence', () => {
-    failsWith('mermaid', 'sequenceDiagram\nA->>B: ok\nA->>', /line 3/)
-    failsWith('mermaid', 'sequenceDiagram\nparticipant A\nwhat is this', /line 3/)
+  test('Mermaid sequence: what can be read is drawn, and the line named under it', () => {
+    expect(renderDiagrams('mermaid', 'sequenceDiagram\nA->>B: ok\nA->>')[0].note).toBe('Not drawn: line 3 “A->>”')
+    expect(renderDiagrams('mermaid', 'sequenceDiagram\nparticipant A\nwhat is this')[0].note).toBe('Not drawn: line 3 “what is this”')
+    failsWith('mermaid', 'sequenceDiagram\nwhat is this', /line 2/)
   })
   test('Mermaid sequence: valid syntax stays valid', () => {
     const s = 'sequenceDiagram\n%% c\nautonumber\ntitle: T\nparticipant A as Alice\nactor B\nA->>+B: hi\nB-->>-A: yo\nNote over A,B: n\nNote right of A: r\nloop every\nA->>B: x\nend\nalt a\nA-)B: z\nelse b\nA-xB: q\nend\nrect rgb(1,2,3)\nA->>B: w\nend\nactivate A\ndeactivate A\ncreate participant C\nA->>C: n\ndestroy C\nlinks A: {"x": "http://a"}\nopt o\nB->>A: m\nend\npar p\nA->>B: 1\nand q\nA->>B: 2\nend\ncritical c\nA->>B: 1\noption o\nA->>B: 2\nend\nbreak b\nA->>B: 1\nend'

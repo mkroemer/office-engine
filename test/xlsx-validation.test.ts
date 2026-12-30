@@ -34,7 +34,7 @@ const failure = async (p: Promise<unknown>) => p.then(() => null, (e: Error) => 
 describe('xlsx data validation', () => {
   test('the lists of a file are read: what a cell takes, typed in the rule or held by cells', async () => {
     const o = await open()
-    expect(await rule(o, 'B3')).toEqual({ type: 'list', dropdown: true, values: ['Red', 'Green', 'Blue'], strict: true })
+    expect(await rule(o, 'B3')).toEqual({ type: 'list', prompt: { title: 'Color', text: 'One of three' }, dropdown: true, values: ['Red', 'Green', 'Blue'], strict: true })
     expect(await rule(o, 'C2')).toEqual({ type: 'list', dropdown: true, source: '$E$1:$E$5', strict: false })
     // the other kinds are told, and nothing more
     expect(await rule(o, 'G4')).toEqual({ type: 'whole' })
@@ -220,6 +220,50 @@ describe('xlsx data validation', () => {
     expect(rulesOf(await sheetXml(o))).toContain(`<formula1>'Wood kinds'!$A$1:$A$2</formula1>`)
   })
 
+  test("a typed formula over one of Excel's limits is refused with the limit named", async () => {
+    const o = await open()
+    const nest = (n: number) => `=${'IF(1,'.repeat(n)}1${')'.repeat(n)}`
+    const args = (n: number) => `=SUM(${Array(n).fill('1').join(',')})`
+    const text = (n: number) => `=IF(A2="","${'y'.repeat(n)}")`
+    // over each limit: refused as typed, the cell left as it was
+    expect(await failure(type(o, 'H1', `=${'1+ '.repeat(3000)}1`))).toContain('8,192')
+    expect(await failure(type(o, 'H1', nest(70)))).toContain('64')
+    expect(await failure(type(o, 'H1', args(300)))).toContain('255')
+    expect(await failure(type(o, 'H1', text(300)))).toContain('255')
+    expect(await o.shown(0, 0, 7)).toBe('')
+    // at each limit: let through
+    expect(await failure(type(o, 'H1', nest(64)))).toBeNull()
+    expect(await failure(type(o, 'H1', args(255)))).toBeNull()
+    expect(await failure(type(o, 'H1', text(255)))).toBeNull()
+    // what comes with a file is not typed: it goes in as it is
+    expect(await failure(o.set(0, 'H2', nest(70)))).toBeNull()
+  })
+
+  test('a formula over a limit is refused also where it is not read, is asked about as it was typed, and is text in a cell of text', async () => {
+    const o = await open()
+    const refused = (ref: string, input: string) => o.engine.call('xlsx.refused', [0, [{ ...at(ref), input }]]) as Promise<{ r: number; c: number; message: string } | null>
+    const nest = (n: number, open = 'IF(1,') => `=${open.repeat(n)}1${')'.repeat(n)}`
+    // deeper than the parser reads: named all the same, but parentheses are no functions
+    expect(await failure(type(o, 'H1', nest(300)))).toContain('64')
+    expect(await failure(type(o, 'H1', nest(300, '(')))).toBeNull()
+    // left open, as a person may leave it: closed as it is entered
+    expect(await failure(type(o, 'H1', `=${'ABS('.repeat(65)}1`))).toContain('64')
+    // what does not read is a text, unless it is longer than a formula may be
+    expect(await failure(type(o, 'H1', `=1+"${'y'.repeat(300)}`))).toBeNull()
+    expect(await failure(type(o, 'H1', `=1+"${'y'.repeat(9000)}`))).toContain('8,192')
+    // a formula begun with another sign, and a long text begun with one
+    expect(await failure(type(o, 'H1', `+LEN("${'y'.repeat(256)}")`))).toContain('255')
+    expect(await failure(type(o, 'H1', `- ${'y'.repeat(9000)}`))).toBeNull()
+    // the view asks what was refused, to give back what was typed: the first such cell
+    expect(await refused('H1', nest(70))).toEqual({ r: 0, c: 7, message: expect.stringContaining('64') })
+    expect(await refused('H1', nest(64))).toBeNull()
+    // a cell formatted as Text holds it as it is typed
+    await o.engine.call('xlsx.format', [0, { r0: 8, c0: 7, r1: 8, c1: 7 }, { numFmt: '@' }])
+    const long = `=${'1+ '.repeat(3000)}1`
+    expect(await failure(type(o, 'H9', long))).toBeNull()
+    expect(await o.shown(0, 8, 7)).toBe(long)
+  })
+
   test('only what is typed is checked: a paste, a program, go in as they are', async () => {
     const o = await open()
     expect(await failure(o.set(0, 'B2', 'Purple'))).toBeNull()
@@ -252,6 +296,17 @@ describe('xlsx data validation', () => {
     await op(o, { op: 'deleteRows', at: 1, n: 1 })
     expect((await list(o, 'B2')).values).toEqual(['Iron', 'Zinc'])
     expect(rulesOf(await sheetXml(o))).toContain(`sqref="B2:B4"><formula1>INDIRECT("Lists!"&amp;A2)</formula1>`)
+  })
+
+  test('a formula that compares a cell with the one above keeps comparing when the first row is deleted', async () => {
+    const tail = `<dataValidations count="1"><dataValidation type="custom" sqref="C2:C6"><formula1>C2&gt;C1</formula1></dataValidation></dataValidations>`
+    const o = await open(tail)
+    await op(o, { op: 'deleteRows', at: 1, n: 1 })
+    expect(rulesOf(await sheetXml(o))).toContain('sqref="C2:C5"><formula1>C2&gt;C1</formula1>')
+
+    const startsAtOne = await open(tail)
+    await op(startsAtOne, { op: 'deleteRows', at: 0, n: 1 })
+    expect(rulesOf(await sheetXml(startsAtOne))).toContain('sqref="C1:C5"><formula1>C1&gt;#REF!</formula1>')
   })
 
   test('a named range as long as its column is filled is read, also when its sheet was never shown', async () => {

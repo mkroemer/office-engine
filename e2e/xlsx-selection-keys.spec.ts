@@ -99,17 +99,19 @@ describe('Enter and Tab in a selected block (#203)', () => {
     expect(v.errors).toEqual([])
   })
 
-  test('a view that cannot edit goes round the block as well; one cell goes on as before', async () => {
+  test('a view that cannot edit goes round the block as well; from one cell Tab leaves the grid', async () => {
     const v = await serve([sheet([[1, 2, 3], [4, 5, 6]])], false)
     await v.selectRange('A1', 'B2')
     await keys(v, 'Tab', 'Tab')
     await active(v, 'A2')
     expect(await ref(v)).toBe('A1:B2')
     await v.clickCell('A1')
-    await keys(v, 'Tab', 'Tab')
-    expect(await ref(v)).toBe('C1')
     await keys(v, 'Enter')
     expect(await ref(v)).toBe('A2')
+    // (#370: nothing else gets the keyboard out of a read-only sheet)
+    await keys(v, 'Tab')
+    expect(await ref(v)).toBe('A2')
+    expect(await v.page.evaluate(() => !!document.activeElement?.closest('.de-grid'))).toBe(false)
   })
 })
 
@@ -255,4 +257,17 @@ describe('Ctrl/⌘+D and Ctrl/⌘+R on one row or column (#203)', () => {
     expect(await ref(v)).toBe('A4')
     expect(v.errors).toEqual([])
   })
+})
+
+test('from a hidden cell, as a sheet with its first row and column hidden opens on, every arrow goes to one that shows', async () => {
+  const hidden: SheetSpec = { ...sheet([['a', 'b', 'c'], ['d', 'e', 'f'], ['g', 'h', 'i']]), head: '<cols><col min="1" max="1" width="9" hidden="1"/></cols>' }
+  hidden.rows = hidden.rows!.replace('<row r="1"', '<row r="1" hidden="1"')
+  for (const key of ['ArrowUp', 'ArrowLeft', 'ArrowDown', 'ArrowRight']) {
+    const v = await serve([hidden])
+    await v.waitShown('B2', 'e')
+    await v.page.locator('.de-grid').focus()
+    await keys(v, key)
+    await active(v, 'B2')
+    expect(v.errors).toEqual([])
+  }
 })

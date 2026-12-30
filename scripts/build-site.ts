@@ -1,6 +1,6 @@
 // GitHub Pages site -> dist-site/
 //   index.html   README.md
-//   docs/*.html  docs/*.md (+ docs/screenshots)
+//   docs/*.html  docs/*.md (+ docs/screenshots, docs/sponsors)
 //   demo/        playground (run `bun run build:playground` first)
 // Usage: bun run build:site
 import { cp, exists, mkdir, rm } from 'node:fs/promises'
@@ -87,6 +87,7 @@ table{border-collapse:collapse;font-size:14px;width:100%}
 th,td{border:1px solid var(--line);padding:6px 10px;text-align:left;vertical-align:top}
 th{background:var(--soft)}
 img{max-width:100%;border:1px solid var(--line);border-radius:6px;display:block}
+img[src*="/sponsors/"]{border:0;border-radius:0}
 @media (max-width:760px){.layout{grid-template-columns:1fr;padding:0 16px}aside nav{position:static;flex-direction:row;flex-wrap:wrap;padding:12px 0 0}aside ul{display:none}main{padding:16px 0 60px}.top{padding:10px 16px}}
 `
 
@@ -97,12 +98,12 @@ for (const p of PAGES) {
   const body = Bun.markdown
     .html(await Bun.file(p.src).text(), { headings: { ids: true } })
     .replace(/\b(href|src)="([^"]*)"/g, (_, attr, url) => `${attr}="${rewrite(url, root)}"`)
-    .replace(/<img src="([^"]+)"[^>]*>/g, '<a href="$1">$&</a>') // full-size on click, like GitHub
+    .replace(/(<a\b[^>]*>)?<img src="([^"]+)"[^>]*>/g, (img, link, src) => (link ? img : `<a href="${src}">${img}</a>`)) // full-size on click, like GitHub; a linked picture keeps its link
     .replace(/<table>/g, '<div class="table"><table>')
     .replace(/<\/table>/g, '</table></div>')
   await Bun.write(`${OUT}/${p.out}`, page(p, body))
 }
-await cp('docs/screenshots', `${OUT}/docs/screenshots`, { recursive: true })
+for (const dir of ['docs/screenshots', 'docs/sponsors']) await cp(dir, `${OUT}/${dir}`, { recursive: true })
 if (await exists('dist-playground')) await cp('dist-playground', `${OUT}/demo`, { recursive: true })
 else console.warn('dist-playground missing -> no demo/ (run `bun run build:playground`)')
 console.log(`${OUT}/: ${PAGES.map((p) => p.out).join(', ')}`)

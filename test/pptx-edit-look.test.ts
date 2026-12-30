@@ -10,8 +10,8 @@ import { BlobSource } from '../src/core/source'
 import type { DocumentClient } from '../src/core/worker/client'
 import { Engine } from '../src/core/worker/engine'
 import { ZipArchive } from '../src/core/zip'
-import { opBackspace, opEnter, opInsert, ordered } from '../src/react/edit/input'
-import { plen, runAt, type Sel } from '../src/react/edit/rich'
+import { lookTyped, opBackspace, opEnter, opInsert, ordered } from '../src/react/edit/input'
+import { plen, type Sel } from '../src/react/edit/rich'
 import { PptxEditor } from '../src/react/pptx/PptxEditor'
 
 const SAMPLE = unzipSync(new Uint8Array(readFileSync(`${import.meta.dir}/../playground/public/samples/sample.pptx`)))
@@ -86,9 +86,19 @@ async function session(box: number, readBack: boolean) {
     const whole = sel.a.pa === sel.f.pa && sel.a.o === sel.f.o
     const at = whole ? a.o : a.o + 1
     const pending = (editor as unknown as { pend: { s: { sz?: number } } | null }).pend?.s.sz
-    if (whole && pending !== undefined) return pending
-    // (in a text read shrunk to fit its box the toolbar says the run's own size, as with nothing read back)
-    if (el.text!.fontScale) return runAt(p.runs, at)?.s ? (runAt(p.runs, at)!.s as { sz?: number }).sz : undefined
+    // (in a box that shrinks its text the size is told as the file counts it, without the shrinking)
+    const file = (drawn: number) => Math.round((drawn / (el.text!.fontScale ?? 1)) * 100) / 100
+    // (what the editor holds is in the file's sizes; what it draws, `text()`, is shrunk)
+    if (whole && pending !== undefined) return Math.round(pending * 100) / 100
+    // (text was deleted there: what is typed goes on in its look, #745. The size that is drawn at once typed)
+    const kept = whole ? lookTyped(editor, a) : undefined
+    if (kept?.text === '') {
+      const was = editor.paras
+      editor.paras = was.map((q) => (q === p ? { ...p, runs: [{ ...kept, text: 'x' }] } : q))
+      const { sz } = editor.text()!.paras[Number(a.pa)].runs[0]
+      editor.paras = was
+      return file(sz)
+    }
     // the text run before `at`, as `runAt` picks it
     let from = 0
     let i = -1
@@ -96,7 +106,9 @@ async function session(box: number, readBack: boolean) {
       if (r.t === 'text' && (i < 0 || from < at)) i = k
       from += plen([r])
     }
-    return i < 0 ? undefined : editor.text()!.paras[Number(a.pa)].runs[i].sz
+    const drawn = editor.text()!.paras[Number(a.pa)]
+    // (a paragraph without text has the size of its end)
+    return file(i < 0 ? drawn.endSz : drawn.runs[i].sz)
   }
 
   /** `step`: the size a press of the size buttons sets, when it is not reckoned from what is drawn here */
@@ -109,7 +121,14 @@ async function session(box: number, readBack: boolean) {
     else if (k === 'enter') opEnter(editor, sel)
     else if (k === 'backspace') opBackspace(editor, sel)
     else if (k === 'tab' || k === 'shiftTab') {
-      if (!editor.tab(sel, k === 'shiftTab') && k === 'tab') opInsert(editor, sel, '\t')
+      // (Tab is a level at the start of an item, and with lines selected: within one it types a tab, #380)
+      const where = sel.a.pa === sel.f.pa ? at(sel.a.pa, 0) : sel
+      editor.input.lastSel = where
+      const level = editor.tab(where, k === 'shiftTab')
+      editor.input.lastSel = sel
+      // (the caret stays where it was)
+      if (level) editor.pendingSel = editor.pendingSel && sel
+      else if (k === 'tab') opInsert(editor, sel, '\t')
     } else if (k === 'left') editor.input.lastSel = o > 0 ? at(pa, o - 1) : editor.prev(pa) ? at(editor.prev(pa)!, plen(editor.para(editor.prev(pa)!)!.runs)) : sel
     else if (k === 'right') editor.input.lastSel = o < plen(editor.para(pa)!.runs) ? at(pa, o + 1) : editor.next(pa) ? at(editor.next(pa)!, 0) : sel
     else if (k === 'extend') editor.input.lastSel = o > 0 ? { a: sel.a, f: { pa, o: o - 1 } } : sel
@@ -223,7 +242,8 @@ describe('what is read back after a write is only drawn', () => {
     await keys(e, ['shiftTab'])
     expect(drawnAt(e)).toEqual([[32], [32]])
     // nor when a paragraph read at level 2 is joined to one of level 1
-    await keys(e, ['tab', 'pause', 'left', 'backspace'])
+    // (the first Backspace takes the bullet, the second joins)
+    await keys(e, ['tab', 'pause', 'left', 'backspace', 'backspace'])
     expect(drawnAt(e)).toEqual([[32, 32]].map((x) => expect.arrayContaining(x)))
     expect(drawnAt(e)[0]).not.toContain(18)
   })
@@ -258,11 +278,14 @@ describe('what is read back after a write is only drawn', () => {
     expect(c.editor.state()!.sz).toBe(18)
   })
 
-  test('in a text shrunk to fit its box the toolbar says what it did: the sizes read there are the shrunk ones', async () => {
+  test('in a text shrunk to fit its box the toolbar says the size of the file, the text drawn shrunk', async () => {
     const s = await session(7, true)
     await keys(s, ['pause'])
     expect(s.editor.text()!.paras[0].runs[0].sz).toBe(16)
+    expect(s.editor.state()!.sz).toBe(32)
+    // level 2 is 18 pt, drawn at half
     await keys(s, ['tab', 'pause'])
-    expect(s.editor.state()!.sz).toBe(16)
+    expect(s.editor.text()!.paras[0].runs[0].sz).toBe(9)
+    expect(s.editor.state()!.sz).toBe(18)
   })
 })

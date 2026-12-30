@@ -85,14 +85,15 @@ export async function compact(client: DocumentClient, opts: CompactOptions): Pro
   for (const b of batches) if ((b.rev ?? 0) > rev) rev = b.rev!
   const needs = needsRev(client.info)
   if (needs && (batches.some((b) => (b.rev ?? 0) < needs) || (from.seq > 0 && (from.rev ?? 0) < needs))) {
-    throw new Error(`compact: the history of this Markdown file was made with an older version of the editor (before revision ${needs}), which read it as another document: compact it with that version`)
+    throw new Error(`compact: the history of this ${client.info?.imported === 'markdown' ? 'Markdown' : client.info?.imported === 'html' ? 'HTML' : client.info?.readAnew ? 'delimited' : 'diagram'} file was made with an older version of the editor (before revision ${needs}), which read it as another document: compact it with that version`)
   }
   if (rev > OPS_REV) throw new Error(`compact: the room is edited with a newer version of the editor (revision ${rev}) than this one (${OPS_REV})`)
   // (the upload as read: what the new `init` changes, and the fingerprint a copy that joins checks its file against)
   const initial = host?.st.blocks.slice()
   let origin = from.origin
-  if (host && origin === undefined) {
-    await docxWritten(host)
+  // (the upload's: a snapshot of any kind says which file its history began with)
+  if (from.seq === 0 && origin === undefined) {
+    if (host) await docxWritten(host)
     origin = (await client.direct('collab.digest')) ?? undefined
   }
   const init = from.init ? { init: from.init, ...(from.origin !== undefined ? { origin: from.origin } : {}) } : {}
@@ -100,7 +101,7 @@ export async function compact(client: DocumentClient, opts: CompactOptions): Pro
   const transport = new ReplayTransport({ t: 'welcome', site: 0, seq, from: from.seq, log: batches, peers: [], ctx: from.ctx, ...init })
   // (a deletion can be taken back after the snapshot: its file keeps what one removes, for those who join from it)
   if (client.kind === 'pptx') await client.direct('collab.pptx.keep', true)
-  const collab = startCollab(client, { transport, room: '', user: { name: 'compact' }, base: from.seq })
+  const collab = startCollab(client, { transport, room: '', user: { name: 'compact' }, base: from.seq, keepUnsent: false })
   try {
     await new Promise<void>((resolve, reject) => {
       const check = () => {
@@ -121,9 +122,9 @@ export async function compact(client: DocumentClient, opts: CompactOptions): Pro
       const read = new Set(initial)
       const final = host.st.blocks.map((b) => (read.has(host.editor.unnumbered(b)) ? host.editor.unnumbered(b) : b))
       snap.init = docxInit(initial!, final, ops, await client.direct('collab.docx.places'))
-      if (origin !== undefined) snap.origin = origin
-      if (opts.fresh) await checkInit(client, snap, opts.fresh)
     }
+    if (origin !== undefined) snap.origin = origin
+    if (host && opts.fresh) await checkInit(client, snap, opts.fresh)
     return snap
   } finally {
     collab.close()

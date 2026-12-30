@@ -29,12 +29,16 @@ const paraOf = (model: any, text: string) =>
     .flatMap((e: any) => e.text?.paras ?? [])
     .find((p: any) => p.runs.map((r: any) => r.text).join('').includes(text))
 
+/** to the start of the line: Tab changes the level there, and types a tab elsewhere (#380) */
+const toStart = (v: Viewer) => v.page.keyboard.press(process.platform === 'darwin' ? 'Meta+ArrowLeft' : 'Home')
+
 describe('N2-022 / N2-023 Tab and Shift+Tab in a bullet', () => {
   test('Tab raises the level of the bullet (no tab character), Shift+Tab lowers it', async () => {
     const v = await open()
     await goTo(v, 2)
     await frame(v, 2).getByText('Streaming XML').first().click()
     await v.page.locator('.de-txt-edit').waitFor()
+    await toStart(v)
     await v.page.keyboard.press('Tab')
     await v.page.waitForFunction(() => document.querySelector('.de-txt-edit')?.textContent?.includes('Streaming XML'))
     expect(await v.page.locator('.de-txt-edit').evaluate((e) => e.textContent)).not.toContain('\t')
@@ -46,6 +50,7 @@ describe('N2-022 / N2-023 Tab and Shift+Tab in a bullet', () => {
 
     await frame(v, 2).getByText('Streaming XML').first().click()
     await v.page.locator('.de-txt-edit').waitFor()
+    await toStart(v)
     await v.page.keyboard.press('Shift+Tab')
     await v.page.keyboard.press('Escape')
     await v.page.waitForTimeout(300)
@@ -59,6 +64,7 @@ describe('N2-022 / N2-023 Tab and Shift+Tab in a bullet', () => {
     await goTo(v, 2)
     await frame(v, 2).getByText('Streaming XML').first().click()
     await v.page.locator('.de-txt-edit').waitFor()
+    await toStart(v)
     await v.page.keyboard.press('Shift+Tab')
     await v.page.keyboard.press('Tab')
     await v.page.keyboard.press('Tab')

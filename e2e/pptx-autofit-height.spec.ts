@@ -7,8 +7,8 @@ import { openFile, SAMPLES, useBrowser, viewer, type Viewer } from './harness'
 useBrowser()
 
 const emu = (px: number) => Math.round(px * 9525)
-const sp = (id: number, [x, y, w, h]: number[], body: string, text: string, fit = '<a:spAutoFit/>', rot = '', algn = 'l') =>
-  `<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="B${id}"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm${rot}><a:off x="${emu(x)}" y="${emu(y)}"/><a:ext cx="${emu(w)}" cy="${emu(h)}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="DDEEFF"/></a:solidFill></p:spPr>` +
+const sp = (id: number, [x, y, w, h]: number[], body: string, text: string, fit = '<a:spAutoFit/>', rot = '', algn = 'l', geom = 'rect') =>
+  `<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="B${id}"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm${rot}><a:off x="${emu(x)}" y="${emu(y)}"/><a:ext cx="${emu(w)}" cy="${emu(h)}"/></a:xfrm><a:prstGeom prst="${geom}"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="DDEEFF"/></a:solidFill></p:spPr>` +
   `<p:txBody><a:bodyPr${body}>${fit}</a:bodyPr><a:lstStyle/><a:p><a:pPr algn="${algn}"/><a:r><a:rPr lang="en-US" sz="1800"/><a:t>${text}</a:t></a:r></a:p></p:txBody></p:sp>`
 
 const open = (shapes: string) => {
@@ -109,3 +109,33 @@ test('Undo inside the text gives the box the size it had; the caret and an input
   expect(await v.page.locator('.de-txt-edit').innerText()).toBe('tall box')
   expect(v.errors).toEqual([])
 })
+
+// (the height of the text rectangle of a box `w` × `h`: of an ellipse 1 / √2 of it; rounded corners take 0.29289 of a
+// corner's radius, 1/6 of the shorter side, above and below)
+for (const [geom, size, room] of [
+  ['ellipse', [220, 60], (_w: number, h: number) => h * Math.SQRT1_2],
+  ['roundRect', [300, 50], (w: number, h: number) => h - 2 * 0.29289 * 0.16667 * Math.min(w, h)],
+] as const) {
+  test(`typed into a ${geom} over several commits: the text ends inside, the height is that of the lines and stays`, async () => {
+    const v = await open(sp(901, [200, 40, ...size], ' anchor="ctr"', 'x', undefined, '', 'ctr', geom))
+    await edit(v, 901)
+    for (let i = 0; i < 8; i++) {
+      if (i) await v.page.keyboard.press('Enter')
+      await v.page.keyboard.type(`line ${i + 1}`)
+      // (longer than the pause after which an edit is written)
+      await v.page.waitForTimeout(700)
+      const now = await sizes(v, 901)
+      // no more room than the lines take, and no less
+      expect(Math.abs(now.text - room(now.w, now.h))).toBeLessThan(4)
+    }
+    const full = await sizes(v, 901)
+    await v.page.keyboard.type('!')
+    await v.page.waitForTimeout(700)
+    expect((await sizes(v, 901)).h).toBe(full.h)
+    await v.page.keyboard.press('Escape')
+    const { engine } = await openFile((await v.save()).bytes)
+    const slide = (await engine.call('pptx.slide', [0])) as { els: { top?: number; box: { h: number } }[] }
+    expect(Math.abs(slide.els.find((e) => e.top === 901)!.box.h - full.h)).toBeLessThan(1)
+    expect(v.errors).toEqual([])
+  })
+}

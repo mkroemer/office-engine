@@ -106,8 +106,8 @@ export const samePanes = (a: Pane[], b: Pane[]) => a.length === b.length && a.ev
  * it as set. After a render in which a pane was drawn anew (a scroll, an edit: its elements are new, or kept from cells
  * said otherwise) every painted cell is set; after one that only moved the selection, those that left it or entered it.
  */
-export function useAriaSelected(root: RefObject<HTMLElement | null>, panes: Pane[], rect: Range, id: (r: number, c: number) => string) {
-  const said = useRef<{ root: HTMLElement; panes: Pane[]; rect: Range; cells: Map<string, Element> } | null>(null)
+export function useAriaSelected(root: RefObject<HTMLElement | null>, panes: Pane[], rects: Range[], id: (r: number, c: number) => string) {
+  const said = useRef<{ root: HTMLElement; panes: Pane[]; rects: Range[]; cells: Map<string, Element> } | null>(null)
   useLayoutEffect(() => {
     const el = root.current
     if (!el) return
@@ -123,15 +123,17 @@ export function useAriaSelected(root: RefObject<HTMLElement | null>, panes: Pane
         else x.removeAttribute('aria-selected')
       }
     }
-    const selected = (r: number, c: number) => r >= rect.r0 && r <= rect.r1 && c >= rect.c0 && c <= rect.c1
+    const selected = (r: number, c: number) => rects.some((g) => r >= g.r0 && r <= g.r1 && c >= g.c0 && c <= g.c1)
     const say = (r: number, c: number) => {
       const x = cells.get(id(r, c))
       const now = selected(r, c) ? 'true' : 'false'
       if (x && x.getAttribute('aria-selected') !== now) x.setAttribute('aria-selected', now)
     }
     if (drawn) for (const p of panes) for (const [r, cols] of p.cells) for (const c of cols) say(r, c)
-    else {
-      const old = was.rect
+    else if (rects.length > 1 || was.rects.length > 1) {
+      if (rects !== was.rects) for (const p of panes) for (const [r, cols] of p.cells) for (const c of cols) say(r, c)
+    } else {
+      const [old, rect] = [was.rects[0], rects[0]]
       if (old.r0 !== rect.r0 || old.r1 !== rect.r1 || old.c0 !== rect.c0 || old.c1 !== rect.c1)
         for (const p of panes)
           for (const [r, cols] of p.cells) {
@@ -143,6 +145,6 @@ export function useAriaSelected(root: RefObject<HTMLElement | null>, panes: Pane
               for (let k = firstFrom(cols, from, (c) => c); k < cols.length && cols[k] < to; k++) say(r, cols[k])
           }
     }
-    said.current = { root: el, panes: [...panes], rect, cells }
+    said.current = { root: el, panes: [...panes], rects, cells }
   })
 }

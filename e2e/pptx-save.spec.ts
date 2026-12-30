@@ -10,6 +10,8 @@ declare global {
   interface Window {
     __pptxSave: {
       holdEdit?: boolean
+      /** the first edit is sent, and its answer kept back */
+      holdAnswer?: boolean
       failEdit?: boolean
       failSave?: boolean
       holdHost?: boolean
@@ -21,7 +23,7 @@ declare global {
 }
 
 /** Gate actual worker calls, without relying on debounce timing or worker speed. */
-async function controlledViewer(mode: 'holdEdit' | 'failEdit' | 'holdHost') {
+async function controlledViewer(mode: 'holdEdit' | 'holdAnswer' | 'failEdit' | 'holdHost') {
   const v = await viewer({ editable: true, onSave: true })
   await v.page.evaluate((mode) => {
     window.__pptxSave = { [mode]: true, calls: [] }
@@ -32,12 +34,18 @@ async function controlledViewer(mode: 'holdEdit' | 'failEdit' | 'holdHost') {
         const call = client.call.bind(client)
         client.call = (async (method: string, ...args: unknown[]) => {
           const state = window.__pptxSave
-          if (method === 'pptx.setText' || method === 'save') state.calls.push(method)
+          if (method === 'pptx.setText' || method === 'pptx.slides' || method === 'save') state.calls.push(method)
           if (method === 'pptx.setText') {
             if (state.failEdit) throw new Error('Slide commit rejected')
             if (state.holdEdit) {
               state.holdEdit = false
               await new Promise<void>((resolve) => { state.release = resolve })
+            }
+            if (state.holdAnswer) {
+              state.holdAnswer = false
+              const answer = await Reflect.apply(call, client, [method, ...args])
+              await new Promise<void>((resolve) => { state.release = resolve })
+              return answer
             }
           }
           if (method === 'save' && state.failSave) throw new Error('Serialization rejected')
@@ -116,6 +124,61 @@ test('save awaits an in-flight commit and newer active edits; repeated shortcuts
   await v.page.waitForFunction(() => !document.querySelector('.de-save-dirty'))
   expect(await v.page.evaluate(() => window.__pptxSave.calls)).toEqual(['pptx.setText', 'pptx.setText', 'save'])
   expect(v.errors).toEqual([])
+})
+
+const calls = (v: Viewer) => v.page.evaluate(() => window.__pptxSave.calls)
+const bar = (v: Viewer, text: string) => v.page.waitForFunction((t) => document.querySelector('.de-bar')?.textContent?.includes(t), text, { timeout: 5000 })
+
+/** the caret in the title of slide 2, all of it selected */
+async function editSecond(v: Viewer) {
+  await v.page.locator('.de-slide-frame[data-slide="2"]').getByText('Why it is fast', { exact: true }).click()
+  await v.page.locator('.de-txt-edit').waitFor()
+  await v.page.keyboard.press('ControlOrMeta+a')
+}
+
+/** the title of each slide of the saved file */
+async function savedTitles(v: Viewer) {
+  await v.page.keyboard.press('ControlOrMeta+s')
+  const { engine, info } = await openFile(fromB64((await v.waitEvent('save')).b64))
+  const slides = await Promise.all(info.pptx!.slides.map((s) => engine.call('pptx.slide', [s.index]) as Promise<SlideModel>))
+  return slides.map((s) => s.els.flatMap((e) => (e.t === 'shape' && e.text ? [e.text.paras.flatMap((p) => p.runs).map((r) => r.text).join('')] : []))[0])
+}
+
+for (const [command, status, titles] of [
+  ['Move slide down', 'Slide 3 of 5', ['office-engine', 'Shapes & images', 'First and newest', 'Table', 'Chart (placeholder)']],
+  ['Delete slide', ' of 4', ['office-engine', 'Shapes & images', 'Table', 'Chart (placeholder)']],
+] as const)
+  test(`${command} during a commit: the newest text is written to its own slide, before the command`, async () => {
+    const v = await controlledViewer('holdAnswer')
+    await editSecond(v)
+    await v.page.keyboard.type('First')
+    await v.page.waitForFunction(() => !!window.__pptxSave.release)
+    await v.page.keyboard.type(' and newest')
+    await v.pick('Slide', command)
+    await v.page.evaluate(() => window.__pptxSave.release!())
+    await bar(v, status)
+    expect(await savedTitles(v)).toEqual([...titles])
+    expect((await calls(v)).slice(0, 3)).toEqual(['pptx.setText', 'pptx.setText', 'pptx.slides'])
+    // the command was the last edit: it is undone first, and the text is still there
+    await v.page.keyboard.press('ControlOrMeta+z')
+    await v.page.locator('.de-slide-frame[data-slide="2"]').getByText('First and newest', { exact: true }).waitFor({ timeout: 5000 })
+    await bar(v, ' of 5')
+    expect(v.errors).toEqual([])
+  })
+
+test('the slides stay as they are while the text typed before is refused', async () => {
+  const v = await controlledViewer('failEdit')
+  await editSecond(v)
+  await v.page.keyboard.type('Written later')
+  const refused = v.page.waitForEvent('console', { predicate: (m) => m.text().includes('slides not changed'), timeout: 5000 })
+  await v.pick('Slide', 'Duplicate slide')
+  await refused
+  expect(await calls(v)).not.toContain('pptx.slides')
+  await v.page.evaluate(() => { window.__pptxSave.failEdit = false })
+  await v.pick('Slide', 'Duplicate slide')
+  await bar(v, ' of 6')
+  expect((await savedTitles(v)).slice(0, 4)).toEqual(['office-engine', 'Written later', 'Written later', 'Shapes & images'])
+  expect(v.errors.every((e) => /Slide commit rejected/.test(e))).toBe(true)
 })
 
 test('failed slide commits survive ending text editing; failed serialization also stays dirty for retry', async () => {

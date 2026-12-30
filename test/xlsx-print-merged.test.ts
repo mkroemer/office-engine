@@ -19,7 +19,7 @@ async function printed(rows: number, cols: number, merges: Merge[], hiddenRows: 
   const [rowAxis, colAxis] = [new Axis(20), new Axis(64)]
   for (const r of hiddenRows) rowAxis.set(r, 0)
   for (const c of hiddenCols) colAxis.set(c, 0)
-  const out = await sheetPrintable(client, () => 0, { rows, cols, rowAxis, colAxis, merges, colStyles: [], gridLines: true, done: true }, { ...meta, styles: [{}], baseFont: {} }, en)
+  const out = await sheetPrintable(client, () => 0, { rows, cols, rowAxis, colAxis, merges, colStyles: [], gridLines: true, done: true }, { ...meta, sheets: [], styles: [{}], baseFont: {} }, en)
   const at: string[][] = []
   let r = 0
   for (const [tr] of renderToStaticMarkup(out.node as never).matchAll(/<tr[\s>].*?<\/tr>/g)) {

@@ -314,12 +314,160 @@ describe('syntax: other languages', () => {
   })
 })
 
+describe('syntax: what opens a string or a block ends where the language ends it (#394)', () => {
+  /** for each language a line, a word of it and its class: read as code when nothing before it is open */
+  const AFTER: Record<string, [string, string, string]> = {
+    shell: ['if true # end', 'if', 'k'], sql: ['UPDATE t -- end', 'UPDATE', 'k'], yaml: ['zz: 1 # end', 'zz', 'a'], xml: ['<zz y="1"/>', '<zz', 't'], html: ['<zz y="1">', '<zz', 't'],
+    javascript: ['let zz // end', 'let', 'k'], typescript: ['let zz // end', 'let', 'k'], tsx: ['let zz // end', 'let', 'k'], rust: ['let zz; // end', 'let', 'k'], cpp: ['int zz; // end', 'int', 'y'], csharp: ['int zz; // end', 'int', 'y'],
+  }
+  /** the line after `code` is code, and each piece of `code` (its nth occurrence) has its class */
+  const check = (lang: string, code: string, ...pieces: [string, string, number?][]) => {
+    const [line, word, c] = AFTER[lang]
+    const text = code + '\n' + line
+    const last = highlightLines(lang, text).at(-1)!
+    expect([code, last.find((t) => t[1] === word)?.[0]]).toEqual([code, c])
+    if (line.includes(' end')) expect(last.at(-1)![0]).toBe('c')
+    for (const [piece, want, nth] of pieces) expect([piece, cls(lang, text, piece, nth)]).toEqual([piece, want])
+  }
+
+  test('shell: a shift is not a here-document', () => {
+    check('shell', 'size=$((1<<20))', ['<<', 'o'], ['20', 'n'])
+    check('shell', '(( x = 1<<y ))')
+    check('shell', 'x=$[1<<n]')
+    check('shell', "x=$((\n  (1 + 2) <<n\n))\ncat <<E\nit's\nE", ["it's", 's'])
+  })
+
+  test('shell: here-documents, their delimiters, several on a line, in $( )', () => {
+    check('shell', "cat <<\\EOF\nit's\nEOF", ['<<\\EOF', 'o'], ["it's", 's'], ['EOF', 'k', 1])
+    check('shell', 'cat <<"END OF IT"\nit\'s\nEND\nEND OF IT', ['END', 's', 1], ['END OF IT', 'k', 1])
+    check('shell', "cat <<A <<-'B'\none's\nB\nA\n\ttwo's\n\tB", ['B', 's', 1], ['A', 'k', 1], ["two's", 's'], ['\tB', 'k'])
+    check('shell', 'x="$(cat <<EOF\nsay "it\'s\nEOF\n)"', ['cat ', ''], ['say "it\'s', 's'], ['EOF', 'k', 1])
+    check('shell', "x=`cat <<EOF\nit's\nEOF\n`", ["it's", 's'])
+    check('shell', 'cat <<<"it\'s"', ['"it\'s"', 's'])
+    check('shell', "cat <<!\nit's\n!", ["it's", 's'])
+  })
+
+  test('shell: a backslash escapes a quote; quotes in $( ), ` ` and ${ } are their own', () => {
+    check('shell', "echo it\\'s \\\" \\` \\$x", ["it\\'s", ''], ['\\$x', ''])
+    check('shell', "echo $'it\\'s'", ["$'it\\'s'", 's'])
+    check('shell', `x="$(echo "$y" | sed 's/"//g') z"`, ["'s/\"//g'", 's'], [' z"', 's'])
+    check('shell', `x="$(( (1 + 2) * 3 ))'"`, ["'\"", 's'])
+    check('shell', `x="a \`sed 's/"//'\` b"`, [' b"', 's'])
+    check('shell', "x=`sed '\n  s/a/b/\n'`", ['  s/a/b/', 's'])
+    check('shell', `echo "\${dir#"\${root}"/}" \${x%'}'} "\${y:-"a"}" \${z:-$(awk '{print $1}' f)}`, ['${dir#"${root}"/}', 'a'], ["${x%'}'}", 'a'])
+    check('shell', `x="$(case $y in a) echo "it's";; (b|c) echo "$(d)";; esac) z"`, ["it's", 's'], [' z"', 's'])
+    check('shell', 'x="$(echo case)"')
+    // (a command that ends in ")" right before the ";;" of its branch)
+    check('shell', `v="$(case $a in x) echo $(b);; *) echo $(c);; esac)" # it's\nif true`, ["# it's", 'c'], ['if', 'k'])
+    check('shell', `v=$(case $a in x) n=$((1+2));; y) arr=(1 2);; esac) # it's\nif true`, ["# it's", 'c'], ['if', 'k'])
+    check('shell', 'find . -exec rm {} \\; -print', ['\\; -print', ''])
+  })
+
+  test('shell: the end of ${…} is found past quoted braces, a lone "{", commands and apostrophes', () => {
+    const rest = `; [ -z "$v" ] && { echo empty; }`
+    for (const v of [`"\${v#'{'}"`, `\${v#'{'}`, `"\${v#"{"}"`, '"${v#\\{}"', '"${v#{}"', '"${v%\\}}"', `"\${v%'}'}"`, `\${v%$'\\'}'}`, '"${v:-`echo "}"`}"', `"\${v:-it's}"`, `"\${v//'{'/\${w:-'}'}}"`, `"\${v:-\${w:-it's}}"`, `"\${v:-$(awk '{print $1}' f)}"`, `\${v:-$(f; { echo '}'; })}`]) {
+      check('shell', `v=${v}${rest}`, ['[', 'f', v.split('[').length - 1], ['&&', 'o'], ['empty', ''])
+    }
+  })
+
+  test('SQL: a backslash escapes a quote where the line says so', () => {
+    check('sql', "INSERT INTO t VALUES ('O\\'Neil', 1);", ["'O\\'Neil'", 's'], ['1', 'n'])
+    check('sql', "SELECT 'the boys\\' house', '\\'', '\\\\';", ["'the boys\\' house'", 's'], ["'\\''", 's'])
+    check('sql', 'SELECT "say \\"hi\\"" x;', ['"say \\"hi\\""', 'a'])
+    // standard SQL, SQL Server, Oracle: a path that ends in one
+    check('sql', "SELECT 'C:\\' AS a, 'D:\\', x FROM t;", ["'C:\\'", 's'], ['AS', 'k'], ["'D:\\'", 's'])
+    check('sql', "SELECT x LIKE 'a\\%' ESCAPE '\\' AND y = 'b';", ['AND', 'k'])
+    check('sql', "SELECT 'C:\\';")
+    // (the word after a quoted name is not one of its members)
+    check('sql', 'SELECT t."x" FROM t', ['FROM', 'k'])
+    // a string over two lines
+    check('sql', "SELECT 'one\nit\\'s two', 3;", ["it\\'s two'", 's'], ['3', 'n'])
+    check('sql', "SELECT E'it\\'s\nit\\'s', 3;", ["E'it\\'s", 's'], ['3', 'n'])
+  })
+
+  test('SQL: a string that ends in a backslash, on a line that opens one over several lines; the same signs in MySQL', () => {
+    check('sql', "SET @cmd = 'dir C:\\' + @d + '\n  /b';", ["'dir C:\\'", 's'], ['@d', 'a'], ["  /b'", 's'])
+    check('sql', "SELECT '\\' || x || '\n';", [' || x || ', ''])
+    check('sql', "SET @s = 'C:\\' + @a + ' and\nb';", ['@a', 'a'])
+    check('sql', "SET @s = N'\n  COPY ''C:\\' + @f + N'''\n  WITH x';", ['@f', 'a'], ["  WITH x'", 's'])
+    check('sql', "INSERT INTO t VALUES ('C:\\', '\nline');", ["'C:\\'", 's'], [', ', ''], ["line'", 's'])
+    check('sql', "INSERT INTO t VALUES ('C:\\','\nline');", ["'C:\\'", 's'], ["line'", 's'])
+    check('sql', "SELECT 'C:\\' AS a, '\nx';", ['AS', 'k'])
+    check('sql', "SELECT 'C:\\' /* don't */ + '\nx';", ["/* don't */", 'c'])
+    // MySQL: a comma, a bracket, an operator after an escaped quote, a string left open after one
+    check('sql', "SELECT '(\\')', '\\'', 'dogs\\', cats', 2;", ["'(\\')'", 's'], ["'dogs\\', cats'", 's'], ['2', 'n'])
+    check('sql', "SELECT 'the boys\\' and girls' FROM t;", ["'the boys\\' and girls'", 's'], ['FROM', 'k'])
+    check('sql', "SELECT REPLACE(x, '\\'');", ["'\\''", 's'])
+    check('sql', "SELECT '{\\'a\\' + \\'b\\'}', 2;", ["'{\\'a\\' + \\'b\\'}'", 's'], ['2', 'n'])
+    check('sql', "INSERT INTO t VALUES ('O\\'Neil', '\nx');", ["'O\\'Neil'", 's'], ["x'", 's'])
+  })
+
+  test("SQL: $tag$, [name], q'[ ]', # comments", () => {
+    check('sql', "SELECT $$it's$$, $q$a $$ b's$q$;", ["$$it's$$", 's'], ["$q$a $$ b's$q$", 's'])
+    check('sql', "SELECT f($$it's\nnot 'done$$, 1);", ["not 'done$$", 's'], ['1', 'n'])
+    // a function's body is code, and ends what it left open
+    check('sql', "CREATE FUNCTION f() RETURNS int AS $body$\nBEGIN -- don't\n  RAISE 'open;\n$body$ LANGUAGE plpgsql;", ['BEGIN', 'k'], ["-- don't", 'c'], ['LANGUAGE', 'k'])
+    check('sql', "DO $$ BEGIN x := 'a'; END $$;", ['BEGIN', 'k'], ["'a'", 's'])
+    check('sql', "DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 'a'; END $$\nDELIMITER ;", ['SELECT', 'k'], ["'a'", 's'])
+    check('sql', 'SELECT $1, v$session', ['$1', 'a'])
+    check('sql', "SELECT [Owner's], t.[Order] FROM [My Table];", ["[Owner's]", 'a'], ['[Order]', 'a'], ['FROM', 'k'], ['[My Table]', 'a'])
+    check('sql', "SELECT arr[1], arr[n], ARRAY['a', 'b'], ['c'];", ['1', 'n'], ['[n], ARRAY[', ''], ["'a'", 's'], ["'c'", 's'])
+    check('sql', "SELECT q'[it's]', nq'!don't!';", ["q'[it's]'", 's'], ["nq'!don't!'", 's'])
+    check('sql', "# don't\nSELECT a # b, c #>> '{a}';", ["# don't", 'c'], ["'{a}'", 's'])
+  })
+
+  test('MySQL: after "DELIMITER $$", $$ opens nothing up to the next DELIMITER', () => {
+    const routine = "CREATE PROCEDURE p()\nBEGIN\n-- $$ isn't needed below\nSELECT CONCAT('$$', x), $$;\nEND $$"
+    check('sql', `DELIMITER $$\n${routine}`, ["-- $$ isn't needed below", 'c'], ["'$$'", 's'])
+    check('sql', `delimiter $$\n${routine}\n\n${routine}\nDELIMITER ;`, ["'$$'", 's', 1])
+    check('sql', `DELIMITER $\nCREATE TRIGGER t\n/* $$ isn't\n*/ SELECT = $$ $`, ["$$ isn't", 'c'])
+    // (other signs are those of the statements; the text of $$…$$ is one again after "DELIMITER ;", and with COPY's)
+    check('sql', "DELIMITER //\nSELECT 'a'//\nDELIMITER ;\nSELECT $$it's$$;", ["'a'", 's'], ["$$it's$$", 's'])
+    check('sql', "DELIMITER $$\nSELECT 1 $$\nDELIMITER ;;\nSELECT $$it's$$;;", ["$$it's$$", 's'])
+    check('sql', "COPY t FROM STDIN\n  DELIMITER ',' CSV;\nSELECT $$it's$$;", ["$$it's$$", 's'])
+    // a column of that name, its value over two lines
+    check('sql', "UPDATE t SET\n  delimiter = '\n', a = 1;", ['a', ''])
+    check('sql', 'DELIMITER $$ -- of the routines\nSELECT 1; -- $$ isn\'t\nEND $$', ["-- $$ isn't", 'c'])
+  })
+
+  test('YAML: a block scalar ends at the next key of its item', () => {
+    check('yaml', 'steps:\n  - run: |\n      make\n\n      # it\n    env:\n      A: 1 # c', ['      make', 's'], ['      # it', 's'], ['env', 'a'], ['A', 'a'], ['# c', 'c'])
+    check('yaml', '- - a: >2- # c\n        text: x\n    b: 2', ['        text: x', 's'], ['b', 'a'])
+    check('yaml', '- |+\n  a: 1\n\n  b: 2\n- c: 3', ['  b: 2', 's'], ['c', 'a'])
+    check('yaml', '--- |\na: 1\n---', ['a: 1', 's'])
+  })
+
+  test('JSX, HTML, XML: a value over several lines', () => {
+    check('tsx', 'const a = <div className="row\n    it\'s wide" lang="x">it\'s</div>', ["    it's wide\"", 's'], ['lang', 'a'], ["it's", '', 1], ['</', 't'])
+    check('javascript', "const a = <A b=\n  'c\n  d' />", ["  d'", 's'], ['/>', 't'])
+    check('xml', '<path d="M0 0\nL1 1\nZ"/>', ['L1 1', 's'], ['Z"', 's'], ['/>', 't'])
+    check('html', '<a class=\n  "x\n y" href=z>it\'s</a>', [' y"', 's'], ['href', 'a'], ["it's", ''])
+    // a value that lost its end stays on its line
+    check('html', '<a href="x>y</a>\n<p>z</p>\n<b>c</b>', ['<b', 't'])
+  })
+
+  test('JavaScript: a division after x++, x--, x!; a regular expression after "if (…)"', () => {
+    check('typescript', "x = i++ / total; // don't", [' / total', ''], ["// don't", 'c'])
+    check('typescript', 'x = i-- / a + b! / c // `', ['// `', 'c'])
+    check('typescript', 'if (f(a)) /[`]/.test(b)\nx = !/`/.test(c)', ['/[`]/', 's'], ['/`/', 's'])
+    check('javascript', 'const s = `a ${i++ / 2} ${`b ${n-- / 2}`} c`', [' c`', 's'])
+    check('tsx', 'for (; i++ <n; ) a = b! <c')
+  })
+
+  test('Rust characters and lifetimes; C++ digit separators; C# raw strings', () => {
+    check('rust', "let c = ('😀', 'é', '\\'', '\"', '\\u{1F600}'); fn f<'a>(x: &'static str) {}", ["'😀'", 's'], ["'\\''", 's'], ["'a", 'k'], ["'static", 'k'])
+    check('rust', "macro_rules! m { ($a:lifetime) => { &'$a \"s\" } }", ['"s"', 's'])
+    check('cpp', "int a = 1'000'000 + 0xFF'FF + 1'000.5f + 'a';", ["1'000'000", 'n'], ["0xFF'FF", 'n'], ["1'000.5f", 'n'], ["'a'", 's'])
+    check('csharp', 'var a = $"""\n  it\'s "q" \\\n  """;\nvar b = """C:\\""";', ['  it\'s "q" \\', 's'], ['"""C:\\"""', 's'])
+  })
+})
+
 describe('syntax: bounded', () => {
   const LANGS = ['javascript', 'typescript', 'tsx', 'json', 'python', 'css', 'scss', 'html', 'xml', 'yaml', 'shell', 'sql', 'go', 'rust', 'java', 'c', 'cpp', 'csharp', 'markdown', 'mermaid', 'plantuml', 'graphviz', 'diff', 'toml', 'ini']
 
   test('the tokens always put the text back together, whatever the text', () => {
     // pieces that open and close what the scanners follow, in random order
-    const pieces = ['"', "'", '`', '${', '}', '{', '/*', '*/', '//', '#', '<', '>', '</', '/>', '<!--', '-->', '\n', ' ', 'a', '1', '.', '\\', 'r#"', '"""', "'''", '[', ']', '(', ')', ':', '- ', '|', '@x', '$x', '```', '~~~', '<script>', '</script>', 'R"x(', ')x"', '@"', '\t', '\r\n', 'é', '😀']
+    const pieces = ['"', "'", '`', '${', '}', '{', '/*', '*/', '//', '#', '<', '>', '</', '/>', '<!--', '-->', '\n', ' ', 'a', '1', '.', '\\', 'r#"', '"""', "'''", '[', ']', '(', ')', ':', '- ', '|', '@x', '$x', '```', '~~~', '<script>', '</script>', 'R"x(', ')x"', '@"', '\t', '\r\n', 'é', '😀', '$(', '((', '<<E ', '\nE\n', '$$', '$a$', ' as ', "E'", "q'[", '=', '|\n', '++', '!']
     let seed = 7
     const rnd = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff)
     for (let round = 0; round < 40; round++) {
@@ -355,7 +503,7 @@ describe('syntax: bounded', () => {
     // long lines of what opens a string, a comment, a tag, a link, an emphasis… and never closes it: a scanner that
     // looks ahead to the end of the line from each of them is quadratic (seconds here), a linear one takes milliseconds
     const text = (s: string) => Array.from({ length: 2 }, () => s.repeat(Math.floor(9_000 / s.length))).join('\n')
-    const inputs = ['"', '"\\', '`', '/', '/*', '<a', '<!--', '[', '**x ', '_x ', '[x](', '<<', '-'.repeat(50), '${', 'r#', 'R"', '"""', '<http://', '#', 'a:b ']
+    const inputs = ['"', '"\\', '`', '/', '/*', '<a', '<!--', '[', '**x ', '_x ', '[x](', '<<', '-'.repeat(50), '${', 'r#', 'R"', '"""', '<http://', '#', 'a:b ', '$(', '`\\`', '${{}', '<<"', '$a$ ', 'as $$', "'\\'", '[a', '<a b="', '<a b=">', "1'"]
     let worst = 0
     let what = ''
     for (const s of inputs) {
@@ -419,6 +567,22 @@ describe('the lines of a text being edited (#458)', () => {
       s = s.slice(0, at) + (rand(3) ? bits[rand(bits.length)] : '') + s.slice(at + rand(4))
       if (s.length > 400) s = s.slice(200)
       expect(update(s).toks).toEqual(highlightLines('javascript', s))
+    }
+  })
+
+  test('in the languages with a state of several parts too', () => {
+    const bits = ['a', ' ', '\n', '"', "'", '`', '$(', '((', ')', '<<E\n', '\nE\n', '$$', '$a$', ' as ', "\\'", '{', '}', '${', '<a b=', '<a b="', '/>', '>', '- a: |\n', '    ', '"""', '\nDELIMITER $$\n', '\nDELIMITER ;\n']
+    let seed = 5
+    const rand = (n: number) => (seed = (seed * 48271) % 2147483647) % n
+    for (const lang of ['shell', 'sql', 'yaml', 'html', 'tsx', 'csharp']) {
+      const update = lineHighlighter(lang)
+      let s = ''
+      for (let i = 0; i < 1500; i++) {
+        const at = rand(s.length + 1)
+        s = s.slice(0, at) + (rand(4) ? bits[rand(bits.length)] : '') + s.slice(at + rand(4))
+        if (s.length > 300) s = s.slice(150)
+        expect(update(s).toks).toEqual(highlightLines(lang, s))
+      }
     }
   })
 

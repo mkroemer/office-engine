@@ -5,7 +5,7 @@
 import { StyleSheetBuilder } from '../../ooxml'
 import { escAttr } from '../../raw'
 import { toHex, toPt, type OdfStyles, type StyleProps } from './common'
-import { excelFormat } from './ods-format'
+import { excelFormat, formatFacts, formatNeeds, type FormatNeeds } from './ods-format'
 import { dict } from '../../dict'
 
 export interface Font {
@@ -38,6 +38,10 @@ export interface Look {
   shrink?: boolean
   rotate?: number
   indent?: number
+  /** a cell that can be edited on a protected sheet (cells are locked unless a style says not) */
+  unlocked?: boolean
+  /** its formula is not shown on a protected sheet */
+  formulaHidden?: boolean
 }
 
 /** an ODF border ("0.06pt solid #000000") as an Excel border side */
@@ -160,6 +164,12 @@ export function lookOf(styles: OdfStyles, name: string | undefined, base: Font):
     if (!look.indent) look.indent = undefined
     else look.h ??= 'left'
   }
+  // "none", "protected" (the default), "formula-hidden", "protected formula-hidden", "hidden-and-protected"
+  const protect = cp['style:cell-protect']
+  if (protect) {
+    look.unlocked = !/protected/.test(protect)
+    look.formulaHidden = /hidden/.test(protect)
+  }
   look.numFmt = excelFormat(styles, dataStyleOf(styles, name ?? 'Default'))
   return look
 }
@@ -212,20 +222,28 @@ export class StyleTable extends StyleSheetBuilder {
       (l.wrap ? ' wrapText="1"' : '') +
       (l.indent ? ` indent="${l.indent}"` : '') +
       (l.shrink ? ' shrinkToFit="1"' : '')
+    const prot = (l.unlocked ? ' locked="0"' : '') + (l.formulaHidden ? ' hidden="1"' : '')
+    const inner = (al ? `<alignment${al}/>` : '') + (prot ? `<protection${prot}/>` : '')
     return this.addXf(
       `<xf numFmtId="${fmt}" fontId="${font}" fillId="${fill}" borderId="${border}" xfId="0"` +
         `${fmt ? ' applyNumberFormat="1"' : ''}${font ? ' applyFont="1"' : ''}${fill ? ' applyFill="1"' : ''}${border ? ' applyBorder="1"' : ''}` +
-        (al ? ` applyAlignment="1"><alignment${al}/></xf>` : '/>'),
+        `${al ? ' applyAlignment="1"' : ''}${prot ? ' applyProtection="1"' : ''}` +
+        (inner ? `>${inner}</xf>` : '/>'),
     )
   }
 }
 
 /** cell formats of ODF cell styles (with a fallback number format for values whose style has none) */
+const MAX_PERIODS = 100
+
 export class CellFormats {
   readonly table: StyleTable
   readonly base: Font
   private looks = new Map<string, Look>()
   private cache = new Map<string, number>()
+  private needs = new Map<string, FormatNeeds | null>()
+  /** the codes written for one quarter or week each */
+  private periods = new Set<string>()
 
   constructor(private styles: OdfStyles) {
     const def = lookOf(styles, 'Default', { name: 'Liberation Sans', sz: 10 })
@@ -240,20 +258,30 @@ export class CellFormats {
     return l
   }
 
-  /** whether a style gives a value a number format */
-  hasFormat(name: string): boolean {
-    return !!this.look(name).numFmt
+  private needsOf(name: string): FormatNeeds | null {
+    let n = this.needs.get(name)
+    if (n === undefined) this.needs.set(name, (n = formatNeeds(this.styles, dataStyleOf(this.styles, name)) ?? null))
+    return n
   }
 
   /**
    * The cell format index of a style, `fallback` being the number format to use when the style has none;
    * `wrap` for text of several lines (shown so even when the style does not wrap).
    */
-  xf(name: string, fallback?: string, wrap = false): number {
-    const key = fallback || wrap ? `${name}\u0000${fallback ?? ''}\u0000${wrap}` : name
+  xf(name: string, fallback?: string, wrap = false, value?: { n: number; date1904: boolean; currency?: string }): number {
+    const needs = value && this.needsOf(name)
+    const facts = needs ? formatFacts(needs, value.n, value.date1904, value.currency) : undefined
+    if (facts?.period) {
+      // Excel takes a few hundred formats in a workbook: past a cap, dates of further quarters and weeks show whole
+      const code = `${name}\u0000${facts.period.from}\u0000${facts.period.to}`
+      if (this.periods.has(code) || this.periods.size < MAX_PERIODS) this.periods.add(code)
+      else delete facts.period
+    }
+    const key = fallback || wrap || facts ? `${name}\u0000${fallback ?? ''}\u0000${wrap}\u0000${facts ? JSON.stringify(facts) : ''}` : name
     let id = this.cache.get(key)
     if (id === undefined) {
       let l = this.look(name)
+      if (facts) l = { ...l, numFmt: excelFormat(this.styles, dataStyleOf(this.styles, name), facts) }
       if (fallback && !l.numFmt) l = { ...l, numFmt: fallback }
       if (wrap && !l.wrap && l.h !== 'fill') l = { ...l, wrap: true }
       id = this.table.xf(l)

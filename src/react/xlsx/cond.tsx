@@ -6,7 +6,7 @@ import type { CSSProperties, ReactNode } from 'react'
 import { ICON_SETS } from '../../core/xlsx/cond-icons'
 import { parseBorder } from '../../core/xlsx/borders'
 import type { CellCss, CondLook, CondRun, RowOut } from '../../core/xlsx/types'
-import type { Strings } from '../strings/en'
+import { langOf, type Strings } from '../strings'
 
 /** an icon is this large where its cell has the room, and takes this much of its width */
 export const ICON = 16
@@ -87,7 +87,7 @@ export function condDecor(look: CondLook, h: number, align: string | undefined, 
       ...(valign === 'flex-start' ? { top: 1 } : valign === 'center' ? { top: `calc(50% - ${size / 2}px)` } : { bottom: 1 }),
     }
     out.push(
-      <svg key="icon" className="de-cf-icon" viewBox="0 0 16 16" style={style} role="img" aria-label={label}>
+      <svg key="icon" className="de-cf-icon" lang={langOf(t)} viewBox="0 0 16 16" style={style} role="img" aria-label={label}>
         <title>{label}</title>
         {ICON_SETS[look.icon.set]?.[look.icon.i]?.map((x, i) => <path key={i} d={x.d} fill={x.fill} stroke={x.stroke} strokeWidth={x.stroke ? 0.8 : undefined} />)}
       </svg>,

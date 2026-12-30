@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import type { Block, Paragraph, Table } from '../src/core/docx/types'
 import { isMsg, mailTextFormat, openMail, readEml, readEmlx, readMsg } from '../src/core/mail'
 import { lcidCodepage } from '../src/core/mail/msg'
-import { binary, decodeWords, parseAddresses, parseParams, signedContent, unenrich, unflow } from '../src/core/mail/mime'
+import { binary, decodeCharset, decodeWords, metaCharset, parseAddresses, parseDate, parseParams, quotedPrintable, signedContent, unenrich, unflow } from '../src/core/mail/mime'
 import { pictureSize } from '../src/core/mail/picture'
 import { decompressRtf, unwrapRtf } from '../src/core/mail/rtf'
 import { BlobSource } from '../src/core/source'
@@ -100,6 +100,53 @@ describe('mail: Internet message headers', () => {
     expect(unflow('A line that \r\ngoes on.\r\n> quoted \r\n> more\r\n plain', false)).toBe('A line that goes on.\n> quoted more\nplain')
     expect(unflow('one \r\ntwo', true)).toBe('onetwo')
   })
+
+  test('format=flowed: the line that starts the signature is one of its own, also after a line that flows', () => {
+    expect(unflow('reply flows \r\n-- \r\nsig', false)).toBe('reply flows \n-- \nsig')
+    expect(unflow('> quoted \r\n> -- \r\n> sig', false)).toBe('> quoted \n> -- \n> sig')
+    // (two dashes with no blank after them are text)
+    expect(unflow('one \r\n--', false)).toBe('one --')
+  })
+
+  test('quoted-printable: a soft line break with blanks after it; blanks inside a line and in encoded words are kept', () => {
+    expect(quotedPrintable('This is a long li= \r\nne.')).toBe('This is a long line.')
+    expect(quotedPrintable('a=\t \nb =\r\nc = d=20\r\ne')).toBe('ab c = d \r\ne')
+    expect(decodeWords('=?utf-8?Q?one_?= =?utf-8?Q?two?=')).toBe('one two')
+  })
+
+  test('utf-16: the byte order mark says which way round, in a part and in a header', () => {
+    expect(decodeCharset(new Uint8Array([0xfe, 0xff, 0, 0x48, 0, 0x69]), 'utf-16')).toBe('Hi')
+    expect(decodeCharset(new Uint8Array([0xff, 0xfe, 0x48, 0, 0x69, 0]), 'utf-16')).toBe('Hi')
+    expect(decodeCharset(new Uint8Array([0x48, 0, 0x69, 0]), 'utf-16le')).toBe('Hi')
+    expect(decodeWords('=?utf-16?B?/v8ASABp?=')).toBe('Hi')
+  })
+
+  test('dates: a day its month does not have is no date', () => {
+    const iso = (s: string) => parseDate(s)?.toISOString()
+    expect(iso('Tue, 31 Feb 2026 09:15:00 +0100')).toBeUndefined()
+    expect(iso('31-Apr-2026 09:15:00 +0100')).toBeUndefined()
+    expect(iso('29 Feb 26 09:15:00 +0100')).toBeUndefined()
+    expect(iso('2026-02-31T10:00:00Z')).toBeUndefined()
+    expect(iso('2026-02-28T10:00:00Z')).toBe('2026-02-28T10:00:00.000Z')
+    expect(iso('Tue Feb 31 10:00:00 2026')).toBeUndefined()
+    expect(iso('Sun Feb 29 10:00:00 +0100 2026')).toBeUndefined()
+    expect(iso('Thu Feb 29 10:00:00 +0000 2024')).toBe('2024-02-29T10:00:00.000Z')
+    expect(iso('Thu, 29 Feb 2024 00:15:00 +0100')).toBe('2024-02-28T23:15:00.000Z')
+    expect(iso('Sat, 31 Jan 26 23:15:00 -0500 (EST)')).toBe('2026-02-01T04:15:00.000Z')
+  })
+
+  test('the charset an HTML document names: both forms of <meta>, a byte order mark first, UTF-16 is not believed', () => {
+    expect(metaCharset(latin1('<html><head><meta charset="windows-1251">'))).toBe('windows-1251')
+    expect(metaCharset(latin1("<META http-equiv='Content-Type' content='text/html; charset=koi8-r'>"))).toBe('koi8-r')
+    expect(metaCharset(concat([Uint8Array.of(0xef, 0xbb, 0xbf), latin1('<meta charset=iso-8859-1>')]))).toBe('utf-8')
+    for (const label of ['utf-16', 'UTF-16BE', 'unicode', 'ucs-2', 'iso-10646-ucs-2', 'csunicode', 'unicodefeff', 'unicodefffe']) expect(metaCharset(latin1(`<meta charset=${label}>`))).toBe('utf-8')
+    // (one in a comment names nothing, also in one that is not closed; `<!-->` is a whole comment)
+    expect(metaCharset(latin1('<!-- <meta charset=koi8-r> --><meta charset=utf-8>'))).toBe('utf-8')
+    expect(metaCharset(latin1('<!--[if !mso]><!--><meta charset=koi8-r><!--<![endif]-->'))).toBe('koi8-r')
+    expect(metaCharset(latin1('<!--><meta charset=koi8-r><!-- x -->'))).toBe('koi8-r')
+    expect(metaCharset(latin1('<!-- <meta charset=koi8-r>'))).toBeUndefined()
+    expect(metaCharset(latin1('<p>charset=koi8-r</p>'))).toBeUndefined()
+  })
 })
 
 describe('mail: Internet message structure', () => {
@@ -173,6 +220,36 @@ describe('mail: Internet message structure', () => {
     const odd = readEml(eml(['Subject: x', 'Date: sometime soon'], 'x'))
     expect(odd.date).toBeUndefined()
     expect(odd.dateText).toBe('sometime soon')
+    const impossible = readEml(eml(['Subject: x', 'Date: Tue, 31 Feb 2026 09:15:00 +0100'], 'x'))
+    expect(impossible.date).toBeUndefined()
+    expect(impossible.dateText).toBe('Tue, 31 Feb 2026 09:15:00 +0100')
+  })
+
+  test('an HTML part with no charset is read in the one its <meta> names; one on the part goes before it', () => {
+    // "Привет" in windows-1251
+    const hello = '<meta charset="windows-1251"><p>\xcf\xf0\xe8\xe2\xe5\xf2</p>'
+    const html = (type: string, body: string) => {
+      const [b] = readEml(eml(['Subject: x', `Content-Type: ${type}`], body)).body
+      return 'html' in b ? b.html : undefined
+    }
+    expect(html('text/html', hello)).toContain('<p>Привет</p>')
+    expect(html('text/html; charset=iso-8859-1', hello)).toContain('<p>Ïðèâåò</p>')
+    // a label nobody knows: UTF-8, else Windows-1252, as with none
+    expect(html('text/html', '<meta charset="x-none"><p>caf\xe9</p>')).toContain('<p>café</p>')
+    expect(html('text/html', '<p>caf\xc3\xa9</p>')).toBe('<p>café</p>')
+    // a label for UTF-16 on a part that can be read as it is
+    expect(html('text/html', '<meta charset=unicode><p>Hello there</p>')).toContain('<p>Hello there</p>')
+  })
+
+  test('no-break spaces of an HTML message are kept, other white space collapses', async () => {
+    const body = '<div>Name:&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;Ann</div>\r\n<div>&nbsp;&nbsp;&nbsp;&nbsp;indented</div>\r\n<div>one  \t\r\n two &nbsp; three</div>\r\n<div>&#x3000;&#x3000;wide</div>'
+    const { blocks } = await open(eml(['From: a@x.org', 'To: b@y.org', 'Subject: Spaces', 'Content-Type: text/html; charset=utf-8'], body), 'a.eml')
+    const lines = paras(blocks).map(textOf)
+    expect(lines).toContain(`Name:${'\u00a0'.repeat(6)}Ann`)
+    expect(lines).toContain(`${'\u00a0'.repeat(4)}indented`)
+    expect(lines).toContain('one two \u00a0 three')
+    // (the indent of Chinese or Japanese text)
+    expect(lines).toContain('\u3000\u3000wide')
   })
 
   test('a boundary that starts another one: a delimiter is a line of its own, blanks after it are padding', () => {

@@ -27,6 +27,8 @@ export interface LEdge {
   w: number
   minlen: number
   weight: number
+  /** the edge takes no part in ranking: it goes from wherever its ends are put (Graphviz `constraint=false`) */
+  free?: boolean
   label?: { w: number; h: number }
 }
 
@@ -95,7 +97,7 @@ export function layered(nodes: LNode[], edges: LEdge[], clusters: LCluster[], o:
   const outs: number[][] = Array.from({ length: N }, () => [])
   const isSource = new Array(N).fill(true)
   edges.forEach((e, i) => {
-    if (e.v === e.w) return
+    if (e.v === e.w || e.free) return
     outs[e.v].push(i)
     isSource[e.w] = false
   })
@@ -134,7 +136,7 @@ export function layered(nodes: LNode[], edges: LEdge[], clusters: LCluster[], o:
   const inE: number[][] = Array.from({ length: N }, () => [])
   const outE: number[][] = Array.from({ length: N }, () => [])
   E.forEach((e, i) => {
-    if (e.v === e.w) return
+    if (e.v === e.w || edges[i].free) return
     outE[e.v].push(i)
     inE[e.w].push(i)
   })
@@ -196,6 +198,12 @@ export function layered(nodes: LNode[], edges: LEdge[], clusters: LCluster[], o:
       if (!changed) break
     }
   }
+  // an edge that ranks nothing may point up the ranks: laid out from its upper end, drawn back to front
+  E.forEach((e, i) => {
+    if (!edges[i].free || rank[e.v] <= rank[e.w]) return
+    ;[e.v, e.w] = [e.w, e.v]
+    reversed[i] = !reversed[i]
+  })
   const minRank = rank.reduce((a, b) => Math.min(a, b), 0)
   for (let v = 0; v < N; v++) rank[v] -= minRank
   let maxRank = rank.reduce((a, b) => Math.max(a, b), 0)

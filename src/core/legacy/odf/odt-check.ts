@@ -12,7 +12,7 @@ import { BlobSource } from '../../source'
 import { ZipArchive } from '../../zip'
 import { OdfPackage } from './common'
 import { odtToDocx } from './odt'
-import { OdtRecord } from './odt-record'
+import { OdtRecord, TARGET_BOOKMARK } from './odt-record'
 
 /** numbers as the formats round them, and nothing for what is not there */
 const plain = (v: unknown) => JSON.stringify(v, (_, x) => (typeof x === 'number' ? Math.round(x) || undefined : x === false || x === 'none' || x === '' ? undefined : x))
@@ -25,7 +25,7 @@ interface Line {
 }
 
 /** a line for each thing a document shows; the texts of `replies` are collected */
-async function shownBy(docx: Blob, replies: Set<string>): Promise<Line[]> {
+async function shownBy(docx: Blob, replies: Set<string>, dead: ReadonlySet<string>): Promise<Line[]> {
   const pkg = new OpcPackage(await ZipArchive.open(new BlobSource(docx)))
   const doc = await DocxDocument.open(pkg, (await pkg.mainPart()).path)
   const blocks: Block[] = []
@@ -43,7 +43,10 @@ async function shownBy(docx: Blob, replies: Set<string>): Promise<Line[]> {
     if (r.t === 'img') return { look: plain([pictures.get(r.target), r.w, r.h, r.alt, notes]), text: '\ufffc' }
     if (r.t !== 'text') return { look: r.t === 'field' ? r.kind : r.t, text: r.t === 'ref' ? r.text : '\ufffc' }
     const { b, i, u, strike, color, sz, font, va, caps, smallCaps } = r.s
-    return { look: plain([b, i, u, strike, color, sz, font, r.s.hl ?? r.s.shd, va, caps, smallCaps, r.href, notes]), text: r.text }
+    // a link to a heading, a table… goes by that name in the saved file: the bookmark made for it is numbered anew, and
+    // there is none once the heading has other words, as in the program the file is from
+    const to = r.href?.startsWith(`#${TARGET_BOOKMARK}`) || (r.href?.startsWith('#') && dead.has(r.href.slice(1))) ? '#' : r.href
+    return { look: plain([b, i, u, strike, color, sz, font, r.s.hl ?? r.s.shd, va, caps, smallCaps, to, notes]), text: r.text }
   }
   const paragraph = (p: Paragraph, inner: boolean) => {
     const pieces: { look: string; text: string }[] = []
@@ -102,7 +105,7 @@ export async function differsAt(odt: Blob, docx: Blob): Promise<string | undefin
   const rec = new OdtRecord()
   const again = await odtToDocx(await OdfPackage.open(await ZipArchive.open(new BlobSource(odt))), rec)
   const replies = new Set<string>()
-  const [a, b] = [await shownBy(docx, replies), await shownBy(again, replies)]
+  const [a, b] = [await shownBy(docx, replies, rec.dead), await shownBy(again, replies, rec.dead)]
   const i = a.findIndex((x, k) => x.said !== b[k]?.said || !sameLetters(x.text, b[k].text, rec.turned))
   if (i < 0 && a.length === b.length) return undefined
   return (a[i] ?? b[a.length])?.text ?? ''

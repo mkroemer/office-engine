@@ -8,9 +8,11 @@
  * `cm:<id>`); `fixCommentMarks` then turns the marks of the whole body into one range per thread when the document is
  * saved, with the replies' ranges at the same place, as Word writes them.
  */
-import { CommentStore, initialsOf, mentionsIn, paraIdFrom, type CommentUser, type DocComment } from '../comments'
+import { asDateTime, CommentStore, hasZone, initialsOf, mentionsIn, momentOf, paraIdFrom, wallTime, type CommentUser, type DocComment } from '../comments'
 import { relOfType, type OpcPackage, type Rels } from '../opc'
+import { vMergeOf } from './changes'
 import { escAttr, escText, getAttr, isNode, kidOf, local, parseRaw, prefixOf, serialize, walkOoxml, type RChild, type RNode } from '../raw'
+import { isSymbolFont, symbolChar } from '../symbol'
 import { DOCX_UNDERSTOOD, kid, kids, parseXml, type XEl } from '../xml'
 
 const REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments'
@@ -37,6 +39,9 @@ export interface DocxCommentOrig {
   /** its <w:comment> element, as read */
   xml: string
   text: string
+  /** its time as read, and the w:date it was read from */
+  time: string
+  date?: string
   /** w14:paraId of its last paragraph */
   paraId?: string
   /** the root of the thread it is a reply in */
@@ -52,6 +57,15 @@ export class DocxComments extends CommentStore<DocxCommentOrig> {
   rootTag?: string
   /** the parts were found in the package (paths) */
   paths: { comments?: string; ex?: string; ids?: string; ext?: string; people?: string } = {}
+  /** the time in UTC where its zone is known, with that zone; as the file can say it */
+  protected override canon(c: DocComment): DocComment {
+    // (the w:date of the file as an older version took it, `Z` and all, from a room's history or a host that kept it: no moment)
+    const o = this.orig.get(c.id)
+    const time = o && c.time === o.date && !hasZone(o.time) ? o.time : asDateTime(c.time)
+    if (!hasZone(time) || time.endsWith('Z')) return time === c.time ? c : { ...c, time }
+    const [, sign, h, m] = /([+-])(\d\d):(\d\d)$/.exec(time)!
+    return { zone: (sign === '-' ? -1 : 1) * (Number(h) * 60 + Number(m)), ...c, time: momentOf(undefined, time) }
+  }
   /**
    * w:id of a comment in the body as read → its thread root (replies mark nothing themselves). As the file has it, also
    * for a reply deleted since: a paragraph written from its model as read is kept, and must not say what was deleted then.
@@ -63,19 +77,33 @@ export class DocxComments extends CommentStore<DocxCommentOrig> {
   }
 }
 
+/** what a w:sym shows as (as the body reads one): '' for a code that is no character */
+function symText(font: string | undefined, char: string | undefined): string {
+  const code = parseInt(char ?? '', 16)
+  const c = isSymbolFont(font) || !(code >= 0xf000 && code <= 0xf0ff) ? code : code - 0xf000
+  // (a control character, half of a pair, a number past the last character)
+  if (!(c >= 0x20 && c <= 0x10ffff) || (c >= 0xd800 && c <= 0xdfff)) return ''
+  return isSymbolFont(font) && c <= 0xffff ? symbolChar(font!, c) : String.fromCodePoint(c)
+}
+
 const paraText = (p: XEl): string => {
   let s = ''
   const rec = (n: XEl) => {
     for (const c of n.c) {
       if (c.n === 't') s += c.t
-      else if (c.n === 'tab') s += '\t'
+      else if (c.n === 'tab' || c.n === 'ptab') s += '\t'
       else if (c.n === 'br' || c.n === 'cr') s += '\n'
+      else if (c.n === 'noBreakHyphen') s += '\u2011'
+      else if (c.n === 'softHyphen') s += '\u00AD'
+      else if (c.n === 'sym') s += symText(c.a.font, c.a.char)
       else if (c.n !== 'rPr' && c.n !== 'pPr' && c.n !== 'del' && c.n !== 'instrText') rec(c)
     }
   }
   rec(p)
   return s
 }
+/** the text of a w:comment as the list of comments shows it */
+export const commentText = (c: XEl): string => kids(c, 'p').map(paraText).join('\n')
 
 /** a durable id for a comment the file gives none (the same every time the file is read) */
 const synthId = (num: number) => (0x10000000 + (num % 0x60000000)).toString(16).toUpperCase()
@@ -137,16 +165,16 @@ export async function readDocxComments(pkg: OpcPackage, mainPath: string, rels: 
     const paraId = paras.length ? paras[paras.length - 1].a.paraId?.toUpperCase() : undefined
     const id = (paraId && durable.get(paraId)) || synthId(num)
     if (store.map.has(id)) continue
-    const text = paras.map(paraText).join('\n')
+    const text = commentText(c)
     const name = c.a.author || 'Unknown'
     const author: DocComment['author'] = { name }
     if (c.a.initials) author.initials = c.a.initials
     const uid = people.get(name)
     if (uid) author.id = uid
-    const dateUtc = ext.get(id)
+    const time = momentOf(c.a.date, ext.get(id) ?? c.a.dateUtc)
     const mentions = mentionsIn(text, persons)
-    store.map.set(id, { id, author, time: dateUtc ?? c.a.date ?? '', text, ...(mentions ? { mentions } : {}) })
-    store.orig.set(id, { num, xml: raw.get(num) ?? '', text, paraId })
+    store.map.set(id, { id, author, time, text, ...(mentions ? { mentions } : {}) })
+    store.orig.set(id, { num, xml: raw.get(num) ?? '', text, time, date: c.a.date, paraId })
     store.byNum.set(num, id)
     if (paraId) byPara.set(paraId, id)
   }
@@ -348,8 +376,7 @@ function placeRefs(xml: string, found: Set<string>, lost: Lost[], store: DocxCom
     }
     if (inPara) return l === 'txbxContent'
     // (a cell merged into the one above it is not shown)
-    const merge = l === 'tc' ? kidOf(kidOf(n, 'tcPr'), 'vMerge') : undefined
-    return !BLOCKS_IN.has(l) || (!!merge && getAttr(merge, 'val', true) !== 'restart')
+    return !BLOCKS_IN.has(l) || (l === 'tc' && vMergeOf(kidOf(n, 'tcPr')) === 'continue')
   }
   for (const n of nodes) if (isNode(n)) walkOoxml(n, visit(false), DOCX_UNDERSTOOD)
   let had: Set<number> | undefined
@@ -395,17 +422,46 @@ export function numbering(store: DocxComments): (id: string) => number {
   }
 }
 
-function commentXml(c: DocComment, n: number, paraIds: string[]): string {
+/** the w:date of a comment: the file's, or the time its author's clock said (see `momentOf`; in UTC where nobody knows its zone) */
+function dateOf(c: DocComment, o: DocxCommentOrig | undefined): string | undefined {
+  if (o && o.time === c.time) return o.date
+  if (!hasZone(c.time)) return c.time && `${c.time}Z`
+  return c.zone === undefined ? c.time : wallTime(Date.parse(c.time), c.zone)
+}
+
+/** the fonts of the symbols in a comment as read that only their font has a picture for (U+F0xx in its text), by that character */
+function symFonts(xml: string | undefined): Map<string, string> {
+  const out = new Map<string, string>()
+  if (xml?.includes('sym'))
+    each(parseRaw(xml), (n, l) => {
+      const font = l === 'sym' ? getAttr(n, 'font', true) : undefined
+      const c = font && symText(font, getAttr(n, 'char', true))
+      if (c && /^[\uF000-\uF0FF]$/.test(c) && !out.has(c)) out.set(c, font)
+    })
+  return out
+}
+
+/** the runs of a line of a comment: what Word has an element for is written as that, a symbol of `syms` with its font */
+const lineRuns = (line: string, syms: Map<string, string>): string =>
+  line
+    .split(/([\t\u2011\u00AD\uF000-\uF0FF])/)
+    .map((s, k) => {
+      if (!s) return ''
+      const font = k % 2 ? syms.get(s) : undefined
+      const el = s === '\t' ? '<w:tab/>' : s === '\u2011' ? '<w:noBreakHyphen/>' : s === '\u00AD' ? '<w:softHyphen/>' : font && `<w:sym w:font="${escAttr(font)}" w:char="${s.charCodeAt(0).toString(16).toUpperCase()}"/>`
+      return `<w:r>${el || `<w:t xml:space="preserve">${escText(s)}</w:t>`}</w:r>`
+    })
+    .join('')
+
+/** `w`: its w:date; `was`: the comment as read, when it is one the file had */
+function commentXml(c: DocComment, n: number, paraIds: string[], w: string | undefined, was?: string): string {
   const lines = c.text.split('\n')
   const ini = c.author.initials ?? initialsOf(c.author.name)
-  const date = c.time ? ` w:date="${escAttr(c.time)}"` : ''
+  const date = w ? ` w:date="${escAttr(w)}"` : ''
+  const syms = symFonts(was)
   let body = ''
   lines.forEach((line, i) => {
-    const runs = line
-      .split('\t')
-      .map((s, k) => (k ? '<w:r><w:tab/></w:r>' : '') + (s ? `<w:r><w:t xml:space="preserve">${escText(s)}</w:t></w:r>` : ''))
-      .join('')
-    body += `<w:p w14:paraId="${paraIds[i]}" w14:textId="77777777">${i === 0 ? '<w:r><w:annotationRef/></w:r>' : ''}${runs}</w:p>`
+    body += `<w:p w14:paraId="${paraIds[i]}" w14:textId="77777777">${i === 0 ? '<w:r><w:annotationRef/></w:r>' : ''}${lineRuns(line, syms)}</w:p>`
   })
   return `<w:comment w:id="${n}" w:author="${escAttr(c.author.name)}"${date} w:initials="${escAttr(ini)}">${body}</w:comment>`
 }
@@ -464,7 +520,7 @@ export function docxCommentFiles(store: DocxComments, num: (id: string) => numbe
     } else {
       const ids = c.text.split('\n').map((_, k) => paraIdOf(c.id, k))
       paraOf.set(c.id, ids[ids.length - 1])
-      comments += commentXml(c, n, ids)
+      comments += commentXml(c, n, ids, dateOf(c, o), o?.xml)
     }
   }
   const decl = (keys: (keyof typeof NS)[]) => keys.map((k) => ` xmlns:${k}="${NS[k]}"`).join('')

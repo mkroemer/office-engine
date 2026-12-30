@@ -30,7 +30,7 @@ office-convert serve -p 3000                    # the HTTP service
 | Option              | Default                                                                                                         |
 | ------------------- | --------------------------------------------------------------------------------------------------------------- |
 | `-t, --to`          | the Office format the file opens as (.doc → .docx, .csv → .xlsx)                                                |
-| `-o, --out`         | next to each input; a file (one input, `-` for stdout) or a directory                                           |
+| `-o, --out`         | next to each input; a file (one input, `-` for stdout) or a directory: one that exists, or a path ending in `/`  |
 | `--sheet`           | CSV / TSV: the sheet the file was saved on; PDF: every sheet but the hidden ones. Its name, or its index from 0 |
 | `--encoding`        | text files: a guess (UTF-8, UTF-16, Windows-1252…)                                                              |
 | `--password-file`   | protected .docx, .xlsx, .pptx, .doc, .xls, .ppt: a file whose first line is their password (not an option of its own: a command line is seen by others and kept in the shell's history) |
@@ -46,6 +46,8 @@ office-convert serve -p 3000                    # the HTTP service
 | `--fonts`           | PDF: a font file or folder to set text in, before the system's (again for more)                                 |
 | `--no-system-fonts` | PDF: the system's fonts are used                                                                                |
 
+An output's extension that cannot be written (`result.doc`, `.odt`, `.rtf`) is refused, with the formats that can be, also where it is the second of two names and no file is there; with `--to` the name may have any extension. Folders of an output that are not there are made.
+
 The exit status is 1 when a file failed (the others are still written), 2 for a wrong command line.
 
 ## What converts to what
@@ -60,7 +62,7 @@ A PDF file is not converted (it is shown as it is): the service tells this from 
 
 A password-protected .docx, .xlsx, .pptx, .doc, .xls or .ppt is converted when its password is given (the `password` option or field, `--password-file`; one for all the files of a request or a command, and files without protection ignore it). **What is written has no password.** Other protected files (OpenDocument, Pages…) are not opened, with or without one.
 
-The format is read from the file's bytes; the name only helps for text formats. An Office file keeps its variant (a `.docm` stays `.docm`). CSV output has the values as shown (formats applied), formulas computed when the file has no value for them, and a byte order mark so Excel reads it as UTF-8.
+The format is read from the file's bytes; the name only helps for text formats. An Office file keeps its variant (a `.docm` stays `.docm`). CSV output has the values as shown (formats applied), formulas computed when the file has no value for them, and a byte order mark so Excel reads it as UTF-8. A CSV converted to CSV (or a TSV to TSV) keeps its own form: separator, decimal mark, quotes, line breaks, encoding.
 
 ## HTTP service
 

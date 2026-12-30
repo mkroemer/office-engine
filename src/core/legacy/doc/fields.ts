@@ -1,4 +1,5 @@
 /** Fields of a Word binary document: their instructions, HYPERLINK targets, form field values; revision dates. */
+import type { FormField } from '../word'
 import type { Bytes } from './bin'
 
 export interface FieldInfo {
@@ -16,8 +17,12 @@ export interface Frame {
   link?: string
   /** the instruction was written whole at the start: its characters are skipped */
   skip?: boolean
-  /** a form field's data (FFData offset in the Data stream) */
-  form?: number
+  /** a check box or drop-down */
+  form?: FormField
+  /** the embedded object bound to the field: the number of its storage in ObjectPool */
+  object?: number
+  /** the field has a separator with nothing after it */
+  empty?: boolean
   instr?: string
 }
 
@@ -29,32 +34,42 @@ export const FLT: Record<number, string> = {
 }
 export const FIELD_NAMES = new Set([...Object.values(FLT), 'IF', 'SET', 'ASK', 'FILLIN', 'SYMBOL', 'EQ', 'QUOTE', 'MACROBUTTON', 'GOTOBUTTON', 'LISTNUM', 'TC', 'XE', 'INDEX', 'TOA', 'TA', 'RD', 'PRINTDATE', 'EDITTIME', 'TITLE', 'SUBJECT', 'KEYWORDS', 'COMMENTS', 'LASTSAVEDBY', 'NUMWORDS', 'NUMCHARS', 'TEMPLATE', 'USERNAME', 'USERINITIALS', 'DOCVARIABLE', 'FILESIZE', 'SECTION', 'ADVANCE', 'BIDIOUTLINE', 'PRIVATE', 'ADDIN', 'CONTROL', 'LINK', 'INFO', 'REVNUM', 'NEXT', 'NEXTIF', 'SKIPIF', 'MERGEREC', 'MERGESEQ', 'DDE', 'DDEAUTO', 'AUTONUM', 'AUTONUMLGL', 'AUTONUMOUT', 'AUTOTEXT', 'AUTOTEXTLIST', 'BARCODE', 'COMPARE', 'DATABASE', 'GREETINGLINE', 'ADDRESSBLOCK', 'HTMLCONTROL', 'IMPORT', 'INCLUDE', 'GLOSSARY', 'PRINT', 'USERADDRESS'])
 
-/** a form field's shown value: a check box's glyph, a drop-down's chosen entry (FFData in the Data stream) */
-export function formValue(data: Bytes | undefined, fc: number): string | undefined {
-  if (!data) return undefined
+/** a check box or drop-down (FFData in the Data stream; undefined for a text field or damaged data) */
+export function formField(data: Bytes | undefined, fc: number): FormField | undefined {
+  if (!data || fc < 0 || fc + 6 > data.length) return undefined
   const p0 = fc + data.u16(fc + 4)
   if (data.u32(p0) !== 0xffffffff) return undefined
   const bits = data.u16(p0 + 4)
   const type = bits & 3
-  let res = (bits >> 2) & 0x1f
+  const res = (bits >> 2) & 0x1f
   let p = p0 + 10
-  const skipXstz = () => (p += 2 + data.u16(p) * 2 + 2)
-  skipXstz()
+  const xstz = () => {
+    const n = data.u16(p)
+    const s = data.utf16(p + 2, Math.min(n, 1024))
+    p += 2 + n * 2 + 2
+    return s
+  }
+  const name = xstz()
   if (type === 0) return undefined
   const def = data.u16(p)
   p += 2
-  if (res === 25) res = def
-  if (type === 1) return res ? '☒' : '☐'
-  for (let k = 0; k < 5; k++) skipXstz()
+  // (25: no value of its own, the default shows)
+  const value = res === 25 ? undefined : res
+  if (type === 1) {
+    const size = bits & 0x400 ? data.u16(p0 + 8) : 0
+    return { kind: 'check', name, def: def ? 1 : 0, res: value === undefined ? undefined : value ? 1 : 0, ...(size ? { size } : {}), items: [] }
+  }
+  for (let k = 0; k < 5; k++) xstz()
   if (data.u16(p) !== 0xffff) return undefined
   const n = data.u16(p + 2)
   p += 6
-  for (let k = 0; k < n && k < 1000; k++) {
+  const items: string[] = []
+  for (let k = 0; k < n && k < 25 && p + 2 <= data.length; k++) {
     const cch = data.u16(p)
-    if (k === res) return data.utf16(p + 2, cch)
+    items.push(data.utf16(p + 2, Math.min(cch, 1024)))
     p += 2 + cch * 2
   }
-  return undefined
+  return { kind: 'list', name, def, res: value, items }
 }
 
 /** DTTM (packed minutes / hours / day / month / year) → ISO date */

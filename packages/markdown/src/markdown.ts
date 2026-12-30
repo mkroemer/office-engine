@@ -1,5 +1,6 @@
 /**
- * Markdown → HTML for showing in a page: CommonMark, and GitHub's tables, task lists, strikethrough and bare links.
+ * Markdown → HTML for showing in a page: CommonMark, and GitHub's tables, task lists, footnotes,
+ * strikethrough and bare links.
  * The text is read into a tree (blocks.ts, inline.ts, tree.ts) and written from it. The HTML is safe to set as
  * innerHTML: every string of the tree is escaped where it is written, raw HTML in the source is shown as text, and
  * links / images keep only harmless URLs.
@@ -11,7 +12,7 @@ import { highlight, languageOf } from '../../../src/core/syntax'
 import { safeHref } from '../../../src/core/url'
 import { parseMarkdown } from '../../../src/core/markdown/blocks'
 import { encodeUrl, esc } from '../../../src/core/markdown/inline'
-import type { Block, Inline } from '../../../src/core/markdown/tree'
+import type { Block, Inline, NoteText } from '../../../src/core/markdown/tree'
 
 export interface MarkdownOptions {
   /** Draw ```mermaid, ```plantuml / ```puml and ```dot / ```graphviz code blocks as SVG. Default true. */
@@ -20,6 +21,10 @@ export interface MarkdownOptions {
   headingIds?: boolean
   /** `$…$` and `$$…$$` TeX math as MathML (the TeX kept in an annotation). Default true. */
   math?: boolean
+  /** `[^1]` with a line `[^1]: text` as a footnote: a raised number, and the text in a list at the end. Default true. */
+  footnotes?: boolean
+  /** `\(…\)` and `\[…\]` too are math, inline and display (in plain Markdown they are escaped brackets). Default false. */
+  bracketMath?: boolean
   /** Color code blocks in a known language: `<span class="hl-keyword">` and the like around their tokens. Default false. */
   highlight?: boolean
 }
@@ -31,6 +36,9 @@ interface Ctx {
   highlight: boolean
   written: Written
 }
+
+/** marks written so far of each footnote: a second one has an `id` of its own */
+type Marks = Map<NoteText, number>
 
 /** the class of each token kind (see src/core/syntax) */
 const HL: Record<string, string> = {
@@ -62,6 +70,7 @@ interface Target {
 
 /** the targets of the definitions already written: an address is checked and encoded once, however often it is used */
 interface Written {
+  marks: Marks
   links: Map<object, Target>
   images: Map<object, Target>
 }
@@ -87,6 +96,7 @@ function plainText(nodes: Inline[]): string {
     const n = todo.pop()!
     if (n.t === 'text' || n.t === 'code') out += n.text
     else if (n.t === 'br') out += '\n'
+    else if (n.t === 'note') out += `[^${n.note.label}]`
     else if (n.t === 'math') out += n.display ? `$$${n.tex}$$` : `$${n.tex}$`
     else for (let k = n.children.length - 1; k >= 0; k--) todo.push(n.children[k])
   }
@@ -112,6 +122,13 @@ function inlineHtml(nodes: Inline[], written: Written): string {
     else if (n.t === 'br') out += '<br>\n'
     else if (n.t === 'code') out += `<code>${esc(n.text)}</code>`
     else if (n.t === 'math') out += texMathml(n.tex, n.display)
+    else if (n.t === 'note') {
+      const k = (written.marks.get(n.note) ?? 0) + 1
+      written.marks.set(n.note, k)
+      // (no link in a link)
+      const id = noteId(n.note)
+      out += `<sup class="footnote-ref">${links ? n.note.number : `<a href="#fn-${id}" id="fnref-${id}${k > 1 ? `-${k}` : ''}" data-footnote-ref>${n.note.number}</a>`}</sup>`
+    }
     else if (n.t === 'image') {
       const { address, title } = target(n.def, written.images, n.src, n.title, safeSrc)
       const alt = esc(plainText(n.children))
@@ -135,6 +152,7 @@ function headingHtml(level: number, html: string, ctx: Ctx): string {
   const base =
     html
       .replace(/<annotation\b[\s\S]*?<\/annotation>/g, '')
+      .replace(/<sup class="footnote-ref">.*?<\/sup>/g, '')
       .replace(/<[^>]*>/g, '')
       .replace(/&\w+;|&#\d+;/g, '')
       .toLowerCase()
@@ -200,8 +218,32 @@ function blocksHtml(blocks: Block[], ctx: Ctx, tight: boolean): string {
   return out.join('\n')
 }
 
+/** what names a footnote in the page: its label, as GitHub has it */
+const noteId = (n: NoteText) => esc(encodeUrl(n.label))
+
+/** the footnotes as GitHub has them: a list after the text, each with a way back to its marks */
+function notesHtml(notes: NoteText[], ctx: Ctx): string {
+  const items = notes.map((n) => {
+    const id = noteId(n)
+    const back = Array.from({ length: ctx.written.marks.get(n) ?? 0 }, (_, k) => {
+      const [more, idx] = k ? [`-${k + 1}`, `${n.number}-${k + 1}`] : ['', String(n.number)]
+      return `<a href="#fnref-${id}${more}" class="footnote-backref" data-footnote-backref data-footnote-backref-idx="${idx}" aria-label="Back to reference ${idx}">↩${k ? `<sup class="footnote-ref">${k + 1}</sup>` : ''}</a>`
+    }).join(' ')
+    const html = blocksHtml(n.blocks, ctx, false)
+    // (at the end of its last paragraph)
+    const body = n.blocks[n.blocks.length - 1]?.t === 'paragraph' ? `${html.slice(0, -'</p>'.length)} ${back}</p>` : `${html}${html && '\n'}${back}`
+    return `<li id="fn-${id}">\n${body}\n</li>`
+  })
+  return `<section class="footnotes" data-footnotes>\n<ol>\n${items.join('\n')}\n</ol>\n</section>`
+}
+
 /** Markdown text → HTML. */
 export function markdownToHtml(md: string, opts: MarkdownOptions = {}): string {
-  const ctx: Ctx = { diagrams: opts.diagrams !== false, ids: opts.headingIds !== false, slugs: new Map(), highlight: !!opts.highlight, written: { links: new Map(), images: new Map() } }
-  return blocksHtml(parseMarkdown(md, opts.math !== false), ctx, false)
+  const notes: NoteText[] | undefined = opts.footnotes === false ? undefined : []
+  const blocks = parseMarkdown(md, opts.math === false ? false : opts.bracketMath ? 'brackets' : true, notes)
+  const ctx: Ctx = { diagrams: opts.diagrams !== false, ids: opts.headingIds !== false, slugs: new Map(), highlight: !!opts.highlight, written: { links: new Map(), images: new Map(), marks: new Map() } }
+  // (no heading takes their names)
+  for (const n of notes ?? []) for (const name of ['fn-', 'fnref-']) ctx.slugs.set(name + noteId(n), 0)
+  const html = blocksHtml(blocks, ctx, false)
+  return notes?.length ? `${html}\n${notesHtml(notes, ctx)}` : html
 }

@@ -8,13 +8,14 @@
 import { THEME } from '../../convert'
 import { OoxmlPack, Part, PML_CLRMAP as CLRMAP, PML_CT as PML, PML_GRP as GRP, PML_NS as NS, pmlLayoutXml, pmlMasterXml, pmlPresentationXml, pmlSlideXml, THEME_CT, XML_HEAD } from '../../ooxml'
 import { escAttr, escText } from '../../raw'
-import { child, children, descendants, textContent, toHex, toPt, type ONode, type OdfPackage } from './common'
+import { child, children, descendants, textContent, toHex, toPt, odfProps, type ONode, type OdfPackage } from './common'
 import { Drawer, styleOf, xfrm, type DrawEnv } from './odp-draw'
 import { frameBox, RECT, type Box } from './odp-geom'
 import { Media } from './odp-media'
 import { emu, fillXml, fontName, isDark, OdpStyles, solid, type Props } from './odp-style'
 import { bodyPrXml, lvlXml, rPrXml, type TextEnv } from './odp-text'
 import { dict } from '../../dict'
+import { addDocProps } from '../props'
 
 const MAX_SLIDES = 5000
 const MAX_MASTERS = 200
@@ -505,6 +506,7 @@ export class OdpConverter {
     }
     this.pack.addMain(pres, pmlPresentationXml({ masterIds, sldIds, cx, cy, notesIds }))
     for (const [name, bytes] of this.media.files) this.pack.addMedia(`ppt/media/${name}`, bytes)
+    addDocProps(this.pack, odfProps(this.pkg.meta))
     return this.pack.pack()
   }
 }

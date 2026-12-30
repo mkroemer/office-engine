@@ -1,6 +1,7 @@
 /** Shapes, pictures and cells of a slide as the browser paints them: colors, fills, hidden objects, effects, paths. */
 import { describe, expect, test } from 'bun:test'
 import { readFileSync, writeFileSync } from 'node:fs'
+import type { Locator } from 'playwright-core'
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
 import { decodePng } from '../src/core/draw/image'
 import { png } from '../test/iwork-builder'
@@ -55,15 +56,30 @@ const SLIDE =
   pic(64, xfrm(800, 440), '<a:alphaModFix amt="20000"/>', prst('rect'), '<a:effectLst><a:outerShdw dist="95250" dir="2700000"><a:srgbClr val="000000"/></a:outerShdw></a:effectLst>') +
   TABLE
 
-const open = async () => {
+const open = async (shapes = SLIDE) => {
   const z = unzipSync(new Uint8Array(readFileSync(`${SAMPLES}/sample.pptx`)))
   const s = 'ppt/slides/slide1.xml'
-  z[s] = strToU8(strFromU8(z[s]).replace(/(<p:grpSpPr\/>).*<\/p:spTree>/s, `$1${SLIDE}</p:spTree>`))
+  z[s] = strToU8(strFromU8(z[s]).replace(/(<p:grpSpPr\/>).*<\/p:spTree>/s, `$1${shapes}</p:spTree>`))
   const rels = 'ppt/slides/_rels/slide1.xml.rels'
   z[rels] = strToU8(strFromU8(z[rels]).replace('</Relationships>', '<Relationship Id="rIdP" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/p.png"/></Relationships>'))
   z['ppt/media/p.png'] = png(64, 44, [220, 40, 40], [30, 90, 220]) as Uint8Array<ArrayBuffer>
   const file = Buffer.from(zipSync(z))
   return viewer({ src: 'gen/paint.pptx' }, { setup: (v) => v.page.route('**/gen/paint.pptx', (r) => r.fulfill({ body: file })) })
+}
+
+/** the color of a place of a slide drawn in `frame` (px of the slide), from a screenshot of it */
+async function colors(frame: Locator, file?: string) {
+  const shot = await frame.screenshot()
+  if (file) writeFileSync(file, shot)
+  const px = await decodePng(new Uint8Array(shot))
+  const inner = frame.locator('.de-slide-inner')
+  const slide = (await inner.boundingBox())!
+  const f = (await frame.boundingBox())!
+  const k = slide.width / (await inner.evaluate((e) => (e as HTMLElement).offsetWidth))
+  return (x: number, y: number) => {
+    const i = (Math.round(y * k + slide.y - f.y) * px.w + Math.round(x * k + slide.x - f.x)) * px.channels
+    return [px.color[i], px.color[i + 1], px.color[i + 2]]
+  }
 }
 
 describe('the paint of a slide', () => {
@@ -72,18 +88,9 @@ describe('the paint of a slide', () => {
     const frame = v.page.locator('.de-slide-frame').first()
     await frame.locator('[data-top="59"] img').waitFor()
     await v.page.waitForTimeout(300)
-    const shot = await frame.screenshot()
-    if (process.env.PAINT_SHOT) writeFileSync(process.env.PAINT_SHOT, shot)
     expect(await frame.textContent()).not.toContain('HIDDEN SHAPE')
     expect(await frame.locator('[data-top="10"]').count()).toBe(0)
-    const px = await decodePng(new Uint8Array(shot))
-    const slide = (await frame.locator('.de-slide-inner').boundingBox())!
-    const f = (await frame.boundingBox())!
-    const k = slide.width / (await frame.locator('.de-slide-inner').evaluate((e) => (e as HTMLElement).offsetWidth))
-    const at = (x: number, y: number) => {
-      const i = (Math.round(y * k + slide.y - f.y) * px.w + Math.round(x * k + slide.x - f.x)) * px.channels
-      return [px.color[i], px.color[i + 1], px.color[i + 2]]
-    }
+    const at = await colors(frame, process.env.PAINT_SHOT)
     // grpFill: the group's green
     expect(at(230, 40)).toEqual([0, 176, 80])
     // gray; transparent (nearly the white under it); cut to a triangle (white beside its top)
@@ -113,6 +120,45 @@ describe('the paint of a slide', () => {
     const ids = await v.page.evaluate(() => [...document.querySelectorAll('filter')].map((e) => e.id))
     expect(ids.length).toBeGreaterThanOrEqual(4)
     expect(new Set(ids).size).toBe(ids.length)
+    expect(v.errors).toEqual([])
+  })
+
+  test('a flipped rectangle without an outline is filled as one that has it (#833)', async () => {
+    const flips = ['', ' flipH="1"', ' flipV="1"', ' flipH="1" flipV="1"']
+    // red to blue, across or down
+    const lin = (ang: number, attr: string) => `<a:gradFill${attr}><a:gsLst><a:gs pos="0">${rgb('FF0000')}</a:gs><a:gs pos="100000">${rgb('0000FF')}</a:gs></a:gsLst><a:lin ang="${ang}"/></a:gradFill>`
+    const img = (attr: string) => `<a:blipFill${attr}><a:blip r:embed="rIdP"/><a:stretch><a:fillRect/></a:stretch></a:blipFill>`
+    const rows = [lin(0, ' rotWithShape="1"'), lin(0, ' rotWithShape="0"'), lin(5400000, ''), lin(5400000, ' rotWithShape="0"'), img(' rotWithShape="1"'), img(' rotWithShape="0"')]
+    const line = `<a:ln w="9525">${solid('000000')}</a:ln>`
+    const put = (id: number, x: number, y: number, flip: string, spPr: string) => sp(id, xfrm(x, y, 100, 60).replace('<a:xfrm', `<a:xfrm${flip}`), spPr, id === 101 ? text('ABC') : '')
+    const v = await open(rows.flatMap((f, i) => flips.flatMap((flip, j) => [put(100 + i * 10 + j, 20 + j * 260, 20 + i * 90, flip, f), put(200 + i * 10 + j, 140 + j * 260, 20 + i * 90, flip, f + line)])).join(''))
+    const frame = v.page.locator('.de-slide-frame').first()
+    await frame.locator('[data-top="253"]').waitFor()
+    await v.page.waitForFunction(() => !document.querySelector('.de-slide-frame [data-de-painting]'))
+    await v.page.waitForTimeout(300)
+    /** where the red is: the corners, from the top left, with more red than blue */
+    const corners = (at: (x: number, y: number) => number[], x: number, y: number) => [[10, 8], [90, 8], [10, 52], [90, 52]].map(([dx, dy]) => (at(x + dx, y + dy)[0] > at(x + dx, y + dy)[2] ? 'R' : 'B')).join('')
+    // (the thumbnail is drawn the same way)
+    for (const [k, at] of [await colors(frame, process.env.FLIP_SHOT), await colors(v.page.locator('.de-thumb').first())].entries()) {
+      const seen = rows.map((_, i) => flips.map((_, j) => corners(at, 20 + j * 260, 20 + i * 90)))
+      expect([k, seen]).toEqual([k, [
+        ['RBRB', 'BRBR', 'RBRB', 'BRBR'],
+        ['RBRB', 'RBRB', 'RBRB', 'RBRB'],
+        ['RRBB', 'RRBB', 'BBRR', 'BBRR'],
+        ['RRBB', 'RRBB', 'RRBB', 'RRBB'],
+        ['RBRB', 'BRBR', 'RBRB', 'BRBR'],
+        ['RBRB', 'RBRB', 'RBRB', 'RBRB'],
+      ]])
+      // with an outline: the same (a picture that does not turn with its shape is left out)
+      for (const i of [0, 1, 2, 3, 4]) expect(flips.map((_, j) => corners(at, 140 + j * 260, 20 + i * 90))).toEqual(seen[i])
+    }
+    // its text is not mirrored
+    const mirrored = await frame.locator('[data-top="101"] .de-txt span').first().evaluate((e) => {
+      let m = new DOMMatrix()
+      for (let x: Element | null = e; x && !x.matches('.de-slide-frame'); x = x.parentElement) m = new DOMMatrix(getComputedStyle(x).transform).multiply(m)
+      return m.a * m.d - m.b * m.c < 0
+    })
+    expect(mirrored).toBe(false)
     expect(v.errors).toEqual([])
   })
 })

@@ -3,6 +3,9 @@ import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
 import { startCollab } from '../src/collab'
+import type { DrawItem } from '../src/core/draw/types'
+import { FontBook } from '../src/core/font'
+import { slidePage } from '../src/core/pptx/draw'
 import { CollabHub } from '../src/collab/hub'
 import { MemoryTransport } from '../src/collab/transport'
 import type { TextSize } from '../src/core/pptx/fit'
@@ -67,7 +70,8 @@ describe('the box of the text', () => {
       const was = boxOf(await read(e))
       const now = boxOf(await type(e, { h: 150 }))
       expect(now).toMatchObject({ rot: 45, flipV: true })
-      near([now.h, ...point(now, 0, fy), ...point(now, 1, fy)], [150, ...point(was, 0, fy), ...point(was, 1, fy)])
+      // (flipped vertically the text is upside down: it is anchored to the opposite side)
+      near([now.h, ...point(now, 0, 1 - fy), ...point(now, 1, 1 - fy)], [150, ...point(was, 0, 1 - fy), ...point(was, 1, 1 - fy)])
     }
   })
 
@@ -80,12 +84,12 @@ describe('the box of the text', () => {
     expect(round(boxOf(await type(wraps, { w: 300, h: 80 })))).toEqual([100, 100, 200, 80])
   })
 
-  test('of a shape Office keeps the text inside of: the height that gives the text its room, and never less than it had', async () => {
+  test('of a shape Office keeps the text inside of: the height that gives the text its room', async () => {
     // (the text of an ellipse has 1 / √2 of its sides, that of a diamond the half)
     for (const [geom, share] of [['ellipse', Math.SQRT1_2], ['diamond', 0.5]] as const) {
       const e = await open(box({ geom }))
       expect(Math.abs(boxOf(await type(e, { h: 100 })).h - 100 / share)).toBeLessThan(0.2)
-      expect(Math.abs(boxOf(await type(e, { h: 60 })).h - 100 / share)).toBeLessThan(0.2)
+      expect(Math.abs(boxOf(await type(e, { h: 60 })).h - 60 / share)).toBeLessThan(0.2)
     }
     // a letter typed in one PowerPoint has sized: the height is that of the same lines
     const e = await open(box({ geom: 'ellipse', xywh: [100, 100, 200, 60 * Math.SQRT2] }))
@@ -166,14 +170,17 @@ describe('in a group', () => {
   test('turned, flipped and in another group: nothing else moves, and each frame holds what is in it', async () => {
     for (const attrs of ['', ' rot="1800000"', ' flipV="1"', ' flipH="1" rot="5400000"', ' flipH="1" flipV="1" rot="4000000"']) {
       for (const [own, body, fy] of [['', '', 0], [' rot="16200000"', ' anchor="b"', 1], [' rot="900000"', ' anchor="ctr"', 0.5]] as const) {
-        const inner = group(951, [10, 10, 300, 90], [100, 100, 200, 60], box({ xfrm: own, body }) + other, attrs)
-        const e = await open(group(950, [200, 150, 300, 90], [10, 10, 300, 90], inner, ' rot="1200000"'))
+        // (frames that hold what is in them from the start, however it is turned: a square about the middle of each)
+        const inner = group(951, [10, 10, 315, 315], [95, 25, 210, 210], box({ xfrm: own, body }) + other, attrs)
+        const e = await open(group(950, [200, 150, 448, 448], [-56.5, -56.5, 448, 448], inner, ' rot="1200000"'))
         const was = await read(e)
         const now = await type(e, { h: 260 })
         const [a, b] = [boxOf(was), boxOf(now)]
-        near([b.h, b.w, ...point(b, 0, fy), ...point(b, 1, fy)], [260, a.w, ...point(a, 0, fy), ...point(a, 1, fy)], 0.02)
+        const side = a.flipV ? 1 - fy : fy
+        near([b.h, b.w, ...point(b, 0, side), ...point(b, 1, side)], [260, a.w, ...point(a, 0, side), ...point(a, 1, side)], 0.02)
         near(round(boxOf(now, 901)), round(boxOf(was, 901)), 0.02)
-        expect(over(now)).toBeLessThan(over(was) + 0.1)
+        expect(over(was)).toBeLessThan(0.1)
+        expect(over(now)).toBeLessThan(0.1)
       }
     }
   })
@@ -208,4 +215,79 @@ test('in a room every copy gives the box the size measured where it was typed; U
     x.collab.close()
     x.client.destroy()
   }
+})
+
+describe('text that shrinks to fit its shape: the scale is written with the text (#228)', () => {
+  const norm = (fit = '<a:normAutofit/>') => box({ fit })
+  const bodyOf = async (e: Engine) => {
+    const blob = (await e.call('save', [])) as Blob
+    const xml = strFromU8(unzipSync(new Uint8Array(await blob.arrayBuffer()))['ppt/slides/slide1.xml'])
+    return /<a:bodyPr[^>]*?(\/>|>.*?<\/a:bodyPr>)/.exec(xml.slice(xml.indexOf('name="B"')))![0]
+  }
+  const textOfBox = async (e: Engine) => ((await read(e)).els.find((x) => x.t === 'shape' && x.sid === 900) as Extract<SlideModel['els'][number], { t: 'shape' }>).text!
+
+  test('into the shape’s own body properties, and Undo takes it back with the text', async () => {
+    const e = await open(norm())
+    await type(e, { shrink: [0.85, 0.2] })
+    expect(await bodyOf(e)).toBe('<a:bodyPr><a:normAutofit fontScale="85000" lnSpcReduction="20000"/></a:bodyPr>')
+    const text = await textOfBox(e)
+    expect([text.fontScale, text.lnReduce, text.paras[0].runs[0].sz]).toEqual([0.85, 0.2, 18 * 0.85])
+    await e.call('pptx.undo', [])
+    expect(await bodyOf(e)).toBe('<a:bodyPr><a:normAutofit/></a:bodyPr>')
+  })
+
+  test('nothing is written for the scale the text is drawn by, for numbers that are none, or for another kind of box', async () => {
+    const file = '<a:normAutofit fontScale="62500"/>'
+    for (const [fit, shrink] of [[file, [0.625, 0]], [file, [0, 0]], [file, [2, 0]], [file, [0.5, 1]], [file, 'x'], ['<a:spAutoFit/>', [0.5, 0]], ['', [0.5, 0]]] as const) {
+      const e = await open(norm(fit))
+      const was = await bodyOf(e)
+      await type(e, { shrink: shrink as unknown as [number, number] })
+      expect(await bodyOf(e)).toBe(was)
+    }
+    // back to full size: the attributes go
+    const e = await open(norm(file))
+    await type(e, { shrink: [1, 0] })
+    expect(await bodyOf(e)).toBe('<a:bodyPr><a:normAutofit/></a:bodyPr>')
+  })
+
+  test('in a room every copy writes the scale said where the text was typed; Undo takes both back', async () => {
+    const hub = new CollabHub()
+    const join = async (name: string) => {
+      const client = await DocumentClient.open(deck(norm()), { worker: false })
+      return { client, collab: startCollab(client, { transport: new MemoryTransport(hub, () => 2), room: 'r', user: { name } }) }
+    }
+    const [a, b] = [await join('Ann'), await join('Bo')]
+    const same = async () => {
+      for (let i = 0; i < 300; i++) {
+        await new Promise((r) => setTimeout(r, 10))
+        if ([a, b].every((x) => x.collab.pending === 0 && x.collab.status === 'live') && a.collab.session.rev === b.collab.session.rev) break
+      }
+      expect(await b.client.call('collab.digest')).toBe((await a.client.call('collab.digest'))!)
+      const m = (await b.client.call('pptx.slide', 0)) as SlideModel
+      return (m.els.find((x) => x.t === 'shape' && x.sid === 900) as Extract<SlideModel['els'][number], { t: 'shape' }>).text!.fontScale
+    }
+    await same()
+    await a.client.call('pptx.setText', 0, 900, TEXT, undefined, true, { shrink: [0.7, 0.2] })
+    expect(await same()).toBe(0.7)
+    await a.client.call('pptx.undo')
+    expect(await same()).toBeUndefined()
+    for (const x of [a, b]) {
+      x.collab.close()
+      x.client.destroy()
+    }
+  })
+
+  test('a PDF of a file nobody touched draws by the file’s own factor, a step of ours or not', async () => {
+    const e = await open(box({ fit: '<a:normAutofit fontScale="90000" lnSpcReduction="10000"/>' }))
+    const model = await read(e)
+    const z = unzipSync(new Uint8Array(await ((await e.call('save', [])) as Blob).arrayBuffer()))
+    const page = await slidePage({ ...model, els: model.els.filter((x) => x.t === 'shape' && x.sid === 900) }, { fonts: new FontBook([]), part: async (n) => z[n] ?? null, onWarning: () => undefined })
+    const sizes: number[] = []
+    const walk = (items: DrawItem[]) => items.forEach((it) => (it.t === 'group' ? walk(it.items) : it.t === 'text' ? sizes.push(it.size) : undefined))
+    walk(page.items)
+    // (18 pt is 24 px)
+    expect(sizes.length).toBe(1)
+    expect(sizes[0]).toBeCloseTo(21.6, 6)
+  })
+
 })

@@ -4,11 +4,12 @@
  * the way to the next column that is a multiple of 4 where it helps make a block, and is kept everywhere else.
  * The text of the blocks is read after all of them, when every link definition is known.
  *
- * Added to CommonMark: GitHub's tables and task lists, and `$$` formulas over several lines.
+ * Added to CommonMark: GitHub's tables, task lists and footnotes, and `$$` formulas over several lines.
  */
 import { displayEnd } from '../math/scan'
+import type { MathMode } from './inline'
 import { destination, labelEnd, linkTitle, normalizeLabel, parseInline, unescapeText, type References } from './inline'
-import type { Align, Block, Construct, Inline, ListItem } from './tree'
+import type { Align, Block, Construct, Inline, ListItem, NoteText } from './tree'
 
 /**
  * Quotes and list items inside one another, at most: every line is matched against each of them, and what writes the
@@ -34,7 +35,7 @@ interface Span {
 type Leaf = Span &
   (
     | { t: 'paragraph'; lines: string[]; /** the last line of a `$$` formula in it */ mathTo: number }
-    | { t: 'heading'; level: number; text: string }
+    | { t: 'heading'; level: number; text: string; atx?: boolean }
     | { t: 'rule' }
     | { t: 'fence'; mark: string; indent: number; lang: string; lines: string[] }
     | { t: 'indented'; lines: string[] }
@@ -47,6 +48,8 @@ type Container = Span & { children: Node[] } & (
     | { t: 'document' }
     | { t: 'quote' }
     | { t: 'list'; ordered: boolean; delimiter: string; from: number }
+    /** a footnote's text: `[^label]:` and what is indented by four columns under it */
+    | { t: 'note'; note: NoteText }
     | { t: 'item'; /** the columns its lines are indented by */ width: number; checked?: boolean }
   )
 
@@ -57,6 +60,7 @@ const ATX_OPEN = /^#{1,6}(?=[ \t]|$)/
 const SETEXT = /^(=+|-+)[ \t]*$/
 const MARKER = /^(?:[-*+]|(\d{1,9})[.)])(?=[ \t]|$)/
 const DELIMITER_ROW = /^\|?[ \t]*:?-+:?(?:[ \t]*\|[ \t]*:?-+:?)*[ \t]*(?:\|[ \t]*)?$/
+const NOTE = /^(\[\^[^\]\s]{1,200}\]):/
 const TASK = /^\[([ xX])\][ \t]+/
 
 /**
@@ -181,6 +185,14 @@ class Parser {
   at: Map<object, [first: number, last: number]> | null = null
   /** for each line: where the text of its block begins, past the quote marks and indents (-1: no block's text) */
   cut: Int32Array | null = null
+  /** the labels (see `References.notes`) whose first definition is a footnote; any other is read as text */
+  labels: Set<string> | null = null
+  /** footnotes are read: `[^1]: word` defines no link, also where it is text */
+  footnotes = false
+  /** the footnotes defined, in the order of the text, and their blocks */
+  private noted: (Container & { t: 'note' })[] = []
+  /** the footnotes, by their numbers: see `NoteText` */
+  notes: NoteText[] = []
   /** when asked for: the lines that are a block of HTML, which this reader otherwise reads as Markdown */
   html: Set<number> | null = null
   /** see parseInline */
@@ -194,7 +206,7 @@ class Parser {
 
   constructor(
     private lines: string[],
-    private math: boolean,
+    private math: MathMode,
     budget: number,
   ) {
     this.refs.left = budget
@@ -204,7 +216,40 @@ class Parser {
     for (; this.ln < this.lines.length; this.ln++) this.line(new Cursor(this.lines[this.ln]))
     this.closeTo(1)
     this.closeLeaf()
-    return this.blocks(this.doc.children)
+    if (!this.noted.length) return this.blocks(this.doc.children)
+    this.refs.notes = new Map(this.noted.map((n) => [normalizeLabel('^' + n.note.label), n.note]))
+    const out = this.blocks(this.doc.children)
+    numberNotes(out, this.notes)
+    // (a mark in a footnote's own text is text, as no footnote of a document has another; and nothing of it is edited)
+    this.refs.notes = undefined
+    this.constructs = null
+    for (const n of this.noted) {
+      n.note.lines = [n.start, n.end]
+      if (n.note.number) n.note.blocks = this.blocks(n.children)
+    }
+    return out
+  }
+
+  /**
+   * The labels to read again with: those of the footnotes the text has a mark of; null: that is all of them. One whose
+   * definition is text from then on may have marks of others in it: with `slow` these are left to the next reading.
+   */
+  marked(slow: boolean): Set<string> | null {
+    if (this.notes.length === this.noted.length) return null
+    const labels = new Set(this.notes.map((n) => normalizeLabel('^' + n.label)))
+    if (!slow) return labels
+    const rest = new Map(this.noted.filter((n) => !n.note.number).map((n) => [normalizeLabel('^' + n.note.label), n]))
+    const named = new Set<string>()
+    for (const [label, n] of rest)
+      for (let k = n.start; k <= n.end; k++)
+        for (const m of this.lines[k].matchAll(/\[(\^[^\]\s]{1,200})\]/g)) {
+          const other = normalizeLabel(m[1])
+          if (other !== label) named.add(other)
+        }
+    const left = [...rest.keys()].filter((label) => named.has(label))
+    // (where each is named by another, the first goes)
+    for (const label of left.length < rest.size ? left : left.slice(1)) labels.add(label)
+    return labels
   }
 
   /** this line is part of every block that is open */
@@ -228,6 +273,11 @@ class Parser {
         c.columns(1)
         if (isSpaceOrTab(c.line[c.pos])) c.columns(1)
         quoted?.(k)
+      } else if (box.t === 'note') {
+        const { indent, blank } = c.next()
+        if (blank) c.skip()
+        else if (indent < 4) break
+        else c.columns(4)
       } else if (box.t === 'item') {
         const { indent, blank } = c.next()
         if (blank) {
@@ -332,9 +382,26 @@ class Parser {
         continue
       }
       let m: RegExpExecArray | null
+      // (not on the line of an item's marker: the item would have no line of its own; nor in another footnote's text)
+      if (first === '[' && this.labels && this.depth < MAX_NESTING && !this.open.slice(0, matched).some((b) => b.t === 'note' || (b.t === 'item' && b.start === this.ln)) && (m = NOTE.exec(s))) {
+        const key = normalizeLabel(m[1].slice(1, -1))
+        if (this.labels.delete(key)) {
+          interrupt()
+          c.skip()
+          c.columns(m[0].length)
+          c.skip()
+          const box: Container & { t: 'note' } = { t: 'note', note: { label: m[1].slice(2, -1), number: 0, uses: 0, blocks: [], lines: [0, 0] }, children: [], start: this.ln, end: this.ln }
+          this.noted.push(box)
+          this.push(box)
+          matched = this.open.length
+          continue
+        }
+        // (one that is text, under a footnote: a paragraph of its own, not more of that one's)
+        if (!opened && matched < this.open.length && this.open.slice(matched).some((b) => b.t === 'note')) interrupt()
+      }
       if (first === '#' && (m = ATX_OPEN.exec(s))) {
         interrupt()
-        this.add({ t: 'heading', level: m[0].length, text: atxText(s, m[0].length), start: this.ln, end: this.ln })
+        this.add({ t: 'heading', level: m[0].length, text: atxText(s, m[0].length), atx: true, start: this.ln, end: this.ln })
         this.closeLeaf()
         return
       }
@@ -423,15 +490,17 @@ class Parser {
       this.add(p)
     }
     // a $$ formula over several lines: they are the paragraph's, whatever they start with
-    if (this.math && indent < 4 && this.ln > p.mathTo && s.startsWith('$$') && s.indexOf('$$', 2) < 0) {
+    const brackets = this.math === 'brackets'
+    const opens = s.startsWith('$$') ? s.indexOf('$$', 2) < 0 : brackets && s.startsWith('\\[') && !s.includes('\\]')
+    if (this.math && indent < 4 && this.ln > p.mathTo && opens) {
       const ahead = [s]
       for (let j = this.ln + 1; j < this.lines.length && j < this.ln + 1000; j++) {
         const next = new Cursor(this.lines[j])
         this.match(next)
         ahead.push(next.rest())
-        if (!ahead[ahead.length - 1].trim() || ahead[ahead.length - 1].includes('$$')) break
+        if (!ahead[ahead.length - 1].trim() || ahead[ahead.length - 1].includes(s[0] === '$' ? '$$' : '\\]')) break
       }
-      const to = displayEnd(ahead, 0)
+      const to = displayEnd(ahead, 0, brackets)
       if (to > 0) p.mathTo = this.ln + to
     }
   }
@@ -532,6 +601,8 @@ class Parser {
       if (end < 0) break
       i = end
     }
+    // (their lines are lines of their own)
+    for (let k = s.indexOf('\n'); k >= 0 && k < i; k = s.indexOf('\n', k + 1)) p.start++
     let to = s.length
     while (to > i && (isSpaceOrTab(s[to - 1]) || s[to - 1] === '\n')) to--
     return s.slice(i, to)
@@ -542,7 +613,7 @@ class Parser {
     const colon = labelEnd(s, i)
     if (colon < 0 || s[colon] !== ':') return -1
     const label = normalizeLabel(s.slice(i + 1, colon - 1))
-    if (!label) return -1
+    if (!label || (this.footnotes && /^\^\S/.test(label) && !label.includes(' '))) return -1
     /** past spaces and one line break at most */
     const space = (j: number) => {
       while (isSpaceOrTab(s[j])) j++
@@ -571,9 +642,9 @@ class Parser {
   /** the blocks as the tree has them, their text read */
   private blocks(nodes: Node[]): Block[] {
     const out: Block[] = []
-    const inline = (s: string) => {
+    const inline = (s: string, head = false) => {
       const made: Construct[] | undefined = this.constructs ? [] : undefined
-      const nodes = parseInline(s, this.refs, this.math, this.tags, made)
+      const nodes = parseInline(s, this.refs, this.math, this.tags, made, head)
       if (made?.length) this.constructs!.set(nodes, made)
       return nodes
     }
@@ -582,22 +653,23 @@ class Parser {
       if (n.t === 'paragraph') {
         // (nothing is left of one that was definitions)
         if (n.lines[0]) out.push({ t: 'paragraph', children: inline(n.lines[0]) })
-      } else if (n.t === 'heading') out.push({ t: 'heading', level: n.level, children: inline(n.text) })
+      } else if (n.t === 'heading') out.push({ t: 'heading', level: n.level, children: inline(n.text, n.atx) })
       else if (n.t === 'rule') out.push({ t: 'rule' })
       else if (n.t === 'fence' || n.t === 'indented') {
         const text = n.lines.length ? n.lines.join('\n') + '\n' : ''
         out.push({ t: 'code', lang: n.t === 'fence' ? n.lang : '', text, fenced: n.t === 'fence' })
       } else if (n.t === 'table') {
-        const head = n.head.map(inline)
+        const head = n.head.map((s) => inline(s, true))
         const rows = n.rows.map((cells) => {
           // as many cells as the header's, the missing ones empty while the document has not had too many of those
           const empty = Math.min(Math.max(0, head.length - cells.length), MAX_FILLED_CELLS - this.filled)
           this.filled += empty
-          return n.head.slice(0, cells.length + empty).map((_, k) => inline(cells[k] ?? ''))
+          return n.head.slice(0, cells.length + empty).map((_, k) => inline(cells[k] ?? '', true))
         })
         out.push({ t: 'table', align: n.align, head, rows })
       } else if (n.t === 'quote') out.push({ t: 'quote', children: this.blocks(n.children) })
       else if (n.t === 'list') out.push(this.list(n))
+      // (a footnote's text is not where it is defined: see `notes`)
       if (this.at && out.length > had) this.at.set(out[had], [n.start, n.end])
     }
     return out
@@ -627,20 +699,69 @@ function linesOf(md: string): string[] {
 
 const budget = (md: string) => Math.max(10 * md.length, MIN_REFERENCE_BUDGET)
 
-/** the blocks of a Markdown text */
-export function parseMarkdown(md: string, math: boolean): Block[] {
-  return new Parser(linesOf(md), math, budget(md)).parse()
+/** gives each footnote its number by the order of the first marks, and counts them (those in a picture's alt text are words) */
+function numberNotes(blocks: Block[], out: NoteText[]): void {
+  const inline = (nodes: Inline[]) => {
+    const todo = [...nodes].reverse()
+    while (todo.length) {
+      const n = todo.pop()!
+      if (n.t === 'note') {
+        if (!n.note.uses++) n.note.number = out.push(n.note)
+      } else if (n.t !== 'image' && 'children' in n) for (let k = n.children.length - 1; k >= 0; k--) todo.push(n.children[k])
+    }
+  }
+  const walk = (blocks: Block[]) => {
+    for (const b of blocks) {
+      if (b.t === 'paragraph' || b.t === 'heading') inline(b.children)
+      else if (b.t === 'quote') walk(b.children)
+      else if (b.t === 'list') for (const item of b.items) walk(item.children)
+      else if (b.t === 'table') for (const row of [b.head, ...b.rows]) row.forEach(inline)
+    }
+  }
+  walk(blocks)
+}
+
+/**
+ * Reads a text with its footnotes: a definition that has no mark is text, as a mark without a definition is. Which have
+ * one is known once the text is read, so it is read again without the others. `make`: a parser that has read nothing.
+ */
+function readNotes(md: string, make: () => Parser): { parser: Parser; blocks: Block[] } {
+  let labels: Set<string> | null = new Set<string>()
+  for (const m of md.matchAll(/\[(\^[^\]\s]{1,200})\]:/g)) labels.add(normalizeLabel(m[1]))
+  // (without some of them the lines under these are read anew: that may leave a mark, or a definition, to text again)
+  for (let round = 0; labels?.size && round < 8; round++) {
+    const parser = make()
+    parser.labels = new Set(labels)
+    parser.footnotes = true
+    const blocks = parser.parse()
+    labels = parser.marked(round < 4)
+    if (!labels) return { parser, blocks }
+  }
+  const parser = make()
+  parser.footnotes = true
+  return { parser, blocks: parser.parse() }
+}
+
+/** the blocks of a Markdown text; `notes`: footnotes are read too, and put in it by their numbers */
+export function parseMarkdown(md: string, math: MathMode, notes?: NoteText[]): Block[] {
+  const make = () => new Parser(linesOf(md), math, budget(md))
+  if (!notes) return make().parse()
+  const { parser, blocks } = readNotes(md, make)
+  notes.push(...parser.notes)
+  return blocks
 }
 
 /** the lines of a Markdown text that CommonMark takes as a block of HTML, counted from 0 */
 export function htmlBlockLines(md: string, math: boolean): Set<number> {
   const lines = linesOf(md)
   const front = frontLines(lines)
-  const parser = new Parser(front ? lines.map((l, k) => (k < front ? '' : l)) : lines, math, budget(md))
-  parser.html = new Set()
   // (no line of HTML without a "<" somewhere)
-  if (md.includes('<')) parser.parse()
-  return parser.html
+  if (!md.includes('<')) return new Set()
+  return readNotes(md, () => {
+    const parser = new Parser(front ? lines.map((l, k) => (k < front ? '' : l)) : lines, math, budget(md))
+    parser.html = new Set()
+    return parser
+  }).parser.html!
 }
 
 /** front matter: a `---` line first, and another (or `...`) that closes it; how many lines it takes (0: none) */
@@ -659,6 +780,8 @@ export interface Source {
   cut: Int32Array
   /** what each text (a paragraph's, a heading's, a cell's) holds besides text */
   constructs: Map<Inline[], Construct[]>
+  /** the footnotes, by their numbers: their lines are no part of the tree */
+  notes: NoteText[]
   lines: string[]
   /** lines of front matter at the start, which are no part of the tree */
   front: number
@@ -668,10 +791,14 @@ export interface Source {
 export function parseSource(md: string, math: boolean): Source {
   const lines = linesOf(md)
   const front = frontLines(lines)
-  const parser = new Parser(front ? lines.map((l, k) => (k < front ? '' : l)) : lines, math, budget(md))
-  parser.at = new Map()
-  parser.tags = true
-  parser.constructs = new Map()
-  parser.cut = new Int32Array(lines.length).fill(-1)
-  return { blocks: parser.parse(), at: parser.at, cut: parser.cut, constructs: parser.constructs, lines, front }
+  const constructs = new Map<Inline[], Construct[]>()
+  const { parser, blocks } = readNotes(md, () => {
+    const parser = new Parser(front ? lines.map((l, k) => (k < front ? '' : l)) : lines, math, budget(md))
+    parser.at = new Map()
+    parser.tags = true
+    parser.constructs = constructs
+    parser.cut = new Int32Array(lines.length).fill(-1)
+    return parser
+  })
+  return { blocks, at: parser.at!, cut: parser.cut!, constructs, notes: parser.notes, lines, front }
 }

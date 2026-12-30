@@ -7,15 +7,19 @@
  * a pending column width rolled back erased the merge a collaborator made meanwhile, for good (the two documents
  * stayed apart). A delta puts back what the change changed and nothing else.
  */
-import type { ColInfo, Merge, RowAttrs } from './types'
+import { samePanes } from './panes'
+import { DEFAULT_COL_W } from './limits'
+import type { ColInfo, FrozenPanes, Merge, RowAttrs } from './types'
 import type { FilterCol, SheetData } from './workbook'
 
 export interface LayoutState {
   merges?: Merge[]
   colInfo?: ColInfo[]
   rowAttrs?: [number, RowAttrs][]
-  frozen?: { rows: number; cols: number }
+  frozen?: FrozenPanes
   gridLines?: boolean
+  /** whether the sheet hides the rows its file does not list (`zeroHeight`) */
+  zero?: boolean
   /** the sheet's filter: its cells and the criteria of its columns (null: none) */
   filter?: { range: Merge; cols: [number, FilterCol][] } | null
 }
@@ -32,8 +36,9 @@ export interface LayoutDelta {
   cols?: { min: number; max: number; before: ColProps | null; after: ColProps | null }[]
   /** rows whose attributes changed (null: the row has none) */
   rows?: { r: number; before: RowAttrs | null; after: RowAttrs | null }[]
-  frozen?: { before: { rows: number; cols: number }; after: { rows: number; cols: number } }
+  frozen?: { before: FrozenPanes; after: FrozenPanes }
   grid?: { before: boolean; after: boolean }
+  zero?: { before: boolean; after: boolean }
   filter?: { before: FilterState; after: FilterState }
 }
 
@@ -50,6 +55,7 @@ export function layoutState(d: SheetData): LayoutState {
     rowAttrs: [...d.rowAttrs].map(([k, v]) => [k, { ...v }]),
     frozen: { ...d.frozen },
     gridLines: d.gridLines,
+    zero: d.zeroHeight,
     filter: filterState(d),
   }
 }
@@ -60,12 +66,21 @@ const stable = (x?: Record<string, string>) => (x ? Object.entries(x).sort(([a],
 
 /** a key that is the same for two `<col>`s that say the same of their columns */
 export function colKey(p: ColProps | null): string {
-  return p ? JSON.stringify([p.w, p.prevW, stable(p.x)]) : ''
+  return p ? JSON.stringify([p.w, p.prevW, p.fit, stable(p.x)]) : ''
 }
 
+/**
+ * A key that is the same for two rows that say the same (also of what hides them, which no file says: `kept`). Not of
+ * what folding found (`fold`): only the copy that saw the fold has it, so nothing that every copy does may turn on it.
+ */
 export function rowKey(a: RowAttrs | null | undefined): string {
-  return a ? JSON.stringify([a.ht, a.auto, a.hidden, stable(a.x)]) : ''
+  if (!a) return ''
+  const x = stable(a.x)
+  // (a row that says nothing is as no row: one read from a file has an entry where a copy that edited it may have none)
+  return a.ht === undefined && !a.auto && !a.hidden && !a.kept && !a.shown && !x?.length ? '' : JSON.stringify([a.ht, a.auto, a.hidden, a.kept, x, ...(a.shown ? [true] : [])])
 }
+
+const withKept = ({ kept: _k, ...a }: RowAttrs, kept?: boolean): RowAttrs => (kept ? { ...a, kept } : a)
 
 const mergeKey = (m: Merge) => `${m.r0},${m.c0},${m.r1},${m.c1}`
 
@@ -134,13 +149,14 @@ export function layoutDelta(before: LayoutState, after: LayoutState): LayoutDelt
     const rows: NonNullable<LayoutDelta['rows']> = []
     for (const [r, a] of was) {
       const b = is.get(r)
-      if (rowKey(a) !== rowKey(b)) rows.push({ r, before: cloneRow(a), after: cloneRow(b ?? null) })
+      if (rowKey(a) !== rowKey(b) || a?.fold !== b?.fold) rows.push({ r, before: cloneRow(a), after: cloneRow(b ?? null) })
     }
     for (const [r, b] of is) if (!was.has(r)) rows.push({ r, before: null, after: cloneRow(b) })
     if (rows.length) out.rows = rows
   }
-  if (before.frozen && after.frozen && (before.frozen.rows !== after.frozen.rows || before.frozen.cols !== after.frozen.cols)) out.frozen = { before: { ...before.frozen }, after: { ...after.frozen } }
+  if (before.frozen && after.frozen && !samePanes(before.frozen, after.frozen)) out.frozen = { before: { ...before.frozen }, after: { ...after.frozen } }
   if (before.gridLines !== undefined && after.gridLines !== undefined && before.gridLines !== after.gridLines) out.grid = { before: before.gridLines, after: after.gridLines }
+  if (before.zero !== undefined && after.zero !== undefined && before.zero !== after.zero) out.zero = { before: before.zero, after: after.zero }
   if (before.filter !== undefined && after.filter !== undefined && JSON.stringify(before.filter) !== JSON.stringify(after.filter)) out.filter = { before: before.filter, after: after.filter }
   return Object.keys(out).length ? out : undefined
 }
@@ -204,6 +220,10 @@ export function applyDelta(d: SheetData, delta: LayoutDelta, which: 'prev' | 'ne
     d.gridLines = next ? delta.grid.after : delta.grid.before
     d.dirtyView = true
   }
+  if (delta.zero) {
+    d.zeroHeight = next ? delta.zero.after : delta.zero.before
+    d.dirtyView = true
+  }
   if (delta.filter) {
     const to = next ? delta.filter.after : delta.filter.before
     d.filter = to ? { ...to.range } : undefined
@@ -254,19 +274,30 @@ export function restoreDelta(d: SheetData, delta: LayoutDelta, which: 'prev' | '
   if (delta.rows) {
     const rows: NonNullable<LayoutDelta['rows']> = []
     for (const { r, before, after } of delta.rows) {
-      const [left, to] = next ? [before, after] : [after, before]
+      let [left, to] = next ? [before, after] : [after, before]
       const cur = d.rowAttrs.get(r) ?? null
-      if (rowKey(cur) === rowKey(left) && rowKey(cur) !== rowKey(to)) rows.push({ r, before: cloneRow(cur), after: cloneRow(to) })
+      // What hides the row (`kept`) is asked about only when the step changed it: a filter may note it later of a row this
+      // step hid, which is still the row it hid. A row that stays hidden keeps what is noted of it by now.
+      if (left && !left.kept === !to?.kept && !left.kept !== !cur?.kept) {
+        left = withKept(left, cur?.kept)
+        to = to && withKept(to, to.hidden && cur?.kept)
+      }
+      // (what folding found goes back and forth with its row, without a say in whether the row does)
+      if (rowKey(cur) === rowKey(left) && (rowKey(cur) !== rowKey(to) || cur?.fold !== to?.fold)) rows.push({ r, before: cloneRow(cur), after: cloneRow(to) })
     }
     if (rows.length) out.rows = rows
   }
   if (delta.frozen) {
     const [left, to] = next ? [delta.frozen.before, delta.frozen.after] : [delta.frozen.after, delta.frozen.before]
-    if (d.frozen.rows === left.rows && d.frozen.cols === left.cols && (left.rows !== to.rows || left.cols !== to.cols)) out.frozen = { before: { ...d.frozen }, after: { ...to } }
+    if (samePanes(d.frozen, left) && !samePanes(left, to)) out.frozen = { before: { ...d.frozen }, after: { ...to } }
   }
   if (delta.grid) {
     const [left, to] = next ? [delta.grid.before, delta.grid.after] : [delta.grid.after, delta.grid.before]
     if (d.gridLines === left && left !== to) out.grid = { before: d.gridLines, after: to }
+  }
+  if (delta.zero) {
+    const [left, to] = next ? [delta.zero.before, delta.zero.after] : [delta.zero.after, delta.zero.before]
+    if (d.zeroHeight === left && left !== to) out.zero = { before: left, after: to }
   }
   if (delta.filter) {
     const [left, to] = next ? [delta.filter.before, delta.filter.after] : [delta.filter.after, delta.filter.before]
@@ -331,5 +362,10 @@ function resolved(list: ColInfo[]): ColInfo[] {
 
 /** the `<col>`s of a sheet in their one canonical form (see `joinCols`), for a digest */
 export function canonCols(list: ColInfo[]): { min: number; max: number; p: ColProps }[] {
-  return joinCols(list).map((c) => ({ min: c.min, max: c.max, p: props(c) }))
+  // (a text to measure is for the view: copies whose columns were read in other pieces may hold another one)
+  const said = list.filter((c) => !saysNothing(c)).map(({ fit: _, ...c }) => c)
+  return joinCols(said).map((c) => ({ min: c.min, max: c.max, p: props(c) }))
 }
+
+/** an element that is there for the text a view measures only (the default width, nothing else): not the sheet's */
+export const saysNothing = (c: ColInfo) => c.fit !== undefined && c.w === DEFAULT_COL_W && !c.x

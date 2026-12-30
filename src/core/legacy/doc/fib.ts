@@ -39,6 +39,7 @@ export const FC = {
   plcfFldHdrTxbx: 59,
   plfLst: 73,
   plfLfo: 74,
+  atrdExtra: 112,
 } as const
 
 export interface Fib {

@@ -1,7 +1,6 @@
 /** `\pict` data → images a browser shows (PNG, JPEG, GIF, BMP from a DIB), their size, and DrawingML for them. */
 import { placeable } from '../doc/art'
 import { crc32 } from '../../zipwrite'
-import { escAttr } from '../../raw'
 import { HexSink } from './lexer'
 
 export interface Pict {
@@ -18,6 +17,8 @@ export interface Pict {
   cropr?: number
   cropt?: number
   cropb?: number
+  /** the shape properties of its `\picprop` */
+  props?: Map<string, string>
 }
 
 export interface Image {
@@ -211,65 +212,4 @@ export class Media {
   id(): number {
     return ++this.docPr
   }
-}
-
-const emu = (twips: number) => Math.round(twips * 635)
-
-/** where a floating object sits (`\shp` properties) */
-export interface Anchor {
-  x: number
-  y: number
-  relH: string
-  relV: string
-  wrap: number
-  wrapSide?: number
-  behind: boolean
-  z: number
-}
-
-function wrapXml(a: Anchor): string {
-  if (a.behind || a.wrap === 3) return '<wp:wrapNone/>'
-  if (a.wrap === 1) return '<wp:wrapTopAndBottom/>'
-  const side = ['bothSides', 'left', 'right', 'largest'][a.wrapSide ?? 0] ?? 'bothSides'
-  return `<wp:wrapSquare wrapText="${side}"/>`
-}
-
-/** a wp:inline / wp:anchor around a graphic */
-export function drawingXml(id: number, w: number, h: number, graphic: string, name: string, anchor?: Anchor, descr?: string): string {
-  const ext = `<wp:extent cx="${emu(w)}" cy="${emu(h)}"/><wp:effectExtent l="0" t="0" r="0" b="0"/>`
-  const docPr = `<wp:docPr id="${id}" name="${name} ${id}"${descr ? ` descr="${escAttr(descr)}"` : ''}/>`
-  if (!anchor)
-    return `<w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0">${ext}${docPr}<wp:cNvGraphicFramePr/>${graphic}</wp:inline></w:drawing>`
-  return (
-    `<w:drawing><wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="${Math.max(0, Math.min(0x7ffffff, anchor.z))}" ` +
-    `behindDoc="${anchor.behind ? 1 : 0}" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/>` +
-    `<wp:positionH relativeFrom="${anchor.relH}"><wp:posOffset>${emu(anchor.x)}</wp:posOffset></wp:positionH>` +
-    `<wp:positionV relativeFrom="${anchor.relV}"><wp:posOffset>${emu(anchor.y)}</wp:posOffset></wp:positionV>` +
-    `${ext}${wrapXml(anchor)}${docPr}<wp:cNvGraphicFramePr/>${graphic}</wp:anchor></w:drawing>`
-  )
-}
-
-/** the a:graphic of a picture */
-export function pictureGraphic(id: number, rid: string, img: Image, w = img.w, h = img.h): string {
-  const c = img.crop
-  return (
-    '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic>' +
-    `<pic:nvPicPr><pic:cNvPr id="${id}" name="Picture ${id}"/><pic:cNvPicPr/></pic:nvPicPr>` +
-    `<pic:blipFill><a:blip r:embed="${rid}"/>${c ? `<a:srcRect l="${c.l}" t="${c.t}" r="${c.r}" b="${c.b}"/>` : ''}<a:stretch><a:fillRect/></a:stretch></pic:blipFill>` +
-    `<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${emu(w)}" cy="${emu(h)}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>` +
-    '</pic:pic></a:graphicData></a:graphic>'
-  )
-}
-
-/** the a:graphic of a text box */
-export function textBoxGraphic(w: number, h: number, body: string, fill: string | undefined, line: string | undefined, lineW: number, ins: [number, number, number, number]): string {
-  return (
-    '<a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp>' +
-    `<wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${emu(w)}" cy="${emu(h)}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>` +
-    (fill ? `<a:solidFill><a:srgbClr val="${fill}"/></a:solidFill>` : '<a:noFill/>') +
-    (line ? `<a:ln w="${Math.round(lineW)}"><a:solidFill><a:srgbClr val="${line}"/></a:solidFill></a:ln>` : '<a:ln><a:noFill/></a:ln>') +
-    `</wps:spPr><wps:txbx><w:txbxContent>${body || '<w:p/>'}</w:txbxContent></wps:txbx>` +
-    `<wps:bodyPr wrap="square" lIns="${ins[0]}" tIns="${ins[1]}" rIns="${ins[2]}" bIns="${ins[3]}"><a:noAutofit/></wps:bodyPr>` +
-    '</wps:wsp></a:graphicData></a:graphic>'
-  )
 }

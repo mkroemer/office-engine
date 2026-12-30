@@ -4,6 +4,7 @@
  * attributes too, except relationship-namespace ones which become `r:<local>`.
  */
 import { dict } from './dict'
+import { decodeWhole } from './limits'
 
 export type Attrs = Record<string, string>
 
@@ -392,9 +393,9 @@ export function xmlEncoding(b: Uint8Array): string {
   }
 }
 
-/** the text of a part: any encoding XML allows (the byte order mark is dropped) */
-export function decodeXml(b: Uint8Array): string {
-  return new TextDecoder(xmlEncoding(b)).decode(b)
+/** the text of a part (`name`, for the error of one too large): any encoding XML allows (the byte order mark is dropped) */
+export function decodeXml(b: Uint8Array, name = 'The file'): string {
+  return decodeWhole(new TextDecoder(xmlEncoding(b)), b, name)
 }
 
 /** a part written out as UTF-8 must not declare another encoding */
@@ -471,15 +472,24 @@ export interface TreeBuilderOptions {
    */
   understood?: ReadonlySet<string>
   /**
-   * An `mc:AlternateContent` that is an item of a paragraph (see `runsAlone`) stays an element, holding what its Choice
-   * holds, so that the paragraph's items can be counted as they stand in the file. For a reader that looks for it: to
-   * any other its content would be missing. Not with `understood`.
+   * An `mc:AlternateContent` that is an item of a paragraph (see `runsAlone`) stays an element, holding what the branch
+   * taken holds, so that the paragraph's items can be counted as they stand in the file. For a reader that looks for it:
+   * to any other its content would be missing. What comes from a Fallback is marked (`#fb`).
    */
   items?: boolean
+  /** of what a Choice held: whether the reader cannot draw it after all, so that the Fallback is taken in its place */
+  undrawn?: (held: XEl[]) => boolean
 }
 
 /** What a docx reader models of the markup Word 365 hides in mc:Choice: drawings, shapes, groups, newer drawing / run extensions. */
-export const DOCX_UNDERSTOOD: ReadonlySet<string> = new Set(['wps', 'wpg', 'wpc', 'wpi', 'wp14', 'w14', 'w15', 'a14', 'a16'])
+export const DOCX_UNDERSTOOD: ReadonlySet<string> = new Set(['wps', 'wpg', 'wpc', 'wp14', 'w14', 'w15', 'a14', 'a16'])
+/**
+ * What a slide reader models: the drawing extensions of 2010 (equations, `a14:m`). Not `p14` (ink), `cx…` (the newer
+ * charts), `am3d` (3D models), `pslz`, `psez`, `psuz` (zooms) nor `v` (embedded objects): their Fallback has a picture.
+ */
+export const SLIDE_UNDERSTOOD: ReadonlySet<string> = new Set(['a14', 'a16'])
+/** and a sheet's drawings reader: the newer charts too, which it shows as a chart's box (their Fallback is mere text) */
+export const SHEET_UNDERSTOOD: ReadonlySet<string> = new Set(['a14', 'a16', 'cx', 'cx1', 'cx2', 'cx3', 'cx4', 'cx5', 'cx6', 'cx7', 'cx8'])
 
 /** whether every namespace an mc:Choice `Requires` (space separated prefixes) is understood */
 export function choiceUnderstood(requires: string | undefined, understood: ReadonlySet<string>): boolean {
@@ -500,8 +510,12 @@ export class TreeBuilder implements SaxHandler {
   private parents: XEl[] = []
   private depth = 0
   private alt: boolean[] = []
+  /** how many mc:Fallback taken are open */
+  private fallbacks = 0
   /** (`items`) for each open `mc:AlternateContent` directly in a paragraph: the paragraph, and where its content starts */
   private inPara: ([XEl, number] | undefined)[] = []
+  /** (`undrawn`) for each open Choice taken: the element it is in, and where its content starts */
+  private choices: ([XEl, number] | undefined)[] = []
 
   constructor(private o: TreeBuilderOptions = {}) {}
 
@@ -512,6 +526,7 @@ export class TreeBuilder implements SaxHandler {
       // the fallback stands in when no choice was understood
       if (this.o.understood && this.alt.length && !this.alt[this.alt.length - 1]) {
         this.alt[this.alt.length - 1] = true
+        this.fallbacks++
         this.stack.push(TRANSPARENT)
         return
       }
@@ -530,6 +545,8 @@ export class TreeBuilder implements SaxHandler {
       const top = this.alt.length - 1
       if (this.alt[top] || (this.o.understood && !choiceUnderstood(a.Requires, this.o.understood))) return true
       this.alt[top] = true
+      const holder = this.parents[this.parents.length - 1]
+      this.choices.push(this.o.undrawn && holder ? [holder, holder.c.length] : undefined)
       this.stack.push(TRANSPARENT)
       return
     }
@@ -540,6 +557,7 @@ export class TreeBuilder implements SaxHandler {
       return
     }
     const el: XEl = { n: name, a, c: [], t: '' }
+    if (this.o.items && this.fallbacks) a['#fb'] = '1'
     const parent = this.parents[this.parents.length - 1]
     if (parent) parent.c.push(el)
     this.parents.push(el)
@@ -549,7 +567,15 @@ export class TreeBuilder implements SaxHandler {
   close(name: string): void {
     const top = this.stack.pop()
     if (top === TRANSPARENT) {
-      if (name === 'AlternateContent') {
+      if (name === 'Fallback') this.fallbacks--
+      else if (name === 'Choice') {
+        const at = this.choices.pop()
+        if (at && this.o.undrawn!(at[0].c.slice(at[1]))) {
+          at[0].c.length = at[1]
+          this.alt[this.alt.length - 1] = false
+        }
+      }
+      else if (name === 'AlternateContent') {
         this.alt.pop()
         const at = this.inPara.pop()
         if (at) {
@@ -575,8 +601,8 @@ export class TreeBuilder implements SaxHandler {
   }
 }
 
-export function parseXml(xml: string, skip?: Set<string>, understood?: ReadonlySet<string>, items?: boolean): XEl {
-  const tb = new TreeBuilder({ skip, understood, items })
+export function parseXml(xml: string, skip?: Set<string>, understood?: ReadonlySet<string>, items?: boolean, undrawn?: TreeBuilderOptions['undrawn']): XEl {
+  const tb = new TreeBuilder({ skip, understood, items, undrawn })
   const p = new SaxParser(tb)
   p.write(xml)
   p.end()

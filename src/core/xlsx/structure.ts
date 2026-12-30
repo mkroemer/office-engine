@@ -3,10 +3,12 @@
  * merges, sizes. Formulas (this sheet and others pointing at it) are shifted.
  */
 import { shiftFormula, translateFormula, translator } from './formula'
-import type { ColInfo, Merge, Range, RowAttrs } from './types'
+import type { ColInfo, FrozenPanes, Merge, Range, RowAttrs } from './types'
+import { shiftPanes } from './panes'
 import type { Shift } from './follow'
-import type { CellXtra } from './cellxtra'
-import { colAt, MAX_COL, MAX_ROWS, RowAttrMap, T_EMPTY, type FilterCol, type SheetData, wrote } from './workbook'
+import type { Measure } from './anchors'
+import { type CellXtra, XtraMap } from './cellxtra'
+import { colAt, MAX_COL, MAX_ROWS, MAX_TEXT_ROWS, RowAttrMap, T_EMPTY, type FilterCol, type SheetData, wrote } from './workbook'
 import { shiftValidations, type DataValidation } from './validation'
 import { joinCols } from './layout'
 
@@ -17,6 +19,7 @@ export interface Snapshot {
   dynamic: Set<number>
   uncomputed: Set<number>
   xtra: Map<number, CellXtra>
+  measure?: Measure
   shifts: Shift[]
   merges: Merge[]
   colInfo: ColInfo[]
@@ -24,7 +27,7 @@ export interface Snapshot {
   autoRowH: Map<number, number>
   maxRow: number
   maxCol: number
-  frozen: { rows: number; cols: number }
+  frozen: FrozenPanes
   validations: DataValidation[]
   filter?: Merge
   filterCols: Map<number, FilterCol>
@@ -45,7 +48,8 @@ export function snapshot(d: SheetData): Snapshot {
     arrays: new Map(d.arrays),
     dynamic: new Set(d.dynamic),
     // (an entry is never changed in place)
-    xtra: new Map(d.xtra),
+    xtra: new XtraMap(d.xtra),
+    measure: d.measure,
     shifts: d.shifts.slice(),
     merges: d.merges.map((m) => ({ ...m })),
     colInfo: d.colInfo.map((c) => ({ ...c })),
@@ -69,7 +73,8 @@ export function restore(d: SheetData, s: Snapshot) {
   d.uncomputed = new Set(s.uncomputed)
   d.arrays = new Map(s.arrays)
   d.dynamic = new Set(s.dynamic)
-  d.xtra = new Map(s.xtra)
+  d.xtra = new XtraMap(s.xtra)
+  d.measure = s.measure
   d.shifts = s.shifts.slice()
   d.merges = s.merges.map((m) => ({ ...m }))
   d.colInfo = joinCols(s.colInfo.map((c) => ({ ...c })))
@@ -133,6 +138,8 @@ const holds = (row: unknown[] | undefined, from: number) => {
  */
 export function overflows(d: SheetData, axis: 'row' | 'col', at: number, n: number): boolean {
   if (axis === 'row') {
+    // (a sheet longer than Excel's already loses nothing to an insert)
+    if (d.maxRow >= MAX_ROWS) return false
     const from = Math.max(at, MAX_ROWS - n)
     for (let r = from; r < d.rows.length; r++) if (holds(d.rows[r], 0)) return true
     for (const key of d.formulas.keys()) if (Math.floor(key / MAX_COL) >= from) return true
@@ -197,9 +204,6 @@ export function shiftCols<T extends { min: number; max: number }>(list: T[], at:
   return cols
 }
 
-/** how many rows / columns stay frozen after some moved */
-export const shiftFrozen = (n: number, at: number, delta: number): number => (n > at ? Math.max(0, n + (delta > 0 ? delta : Math.max(delta, at - n))) : n)
-
 /**
  * The last row / column in use after a shift. One inside the rows deleted is gone with them: the last is then the
  * row before them (not `last + delta`, which left the rows from there to the deleted ones out of every whole-column
@@ -221,8 +225,11 @@ export function shiftSheet(d: SheetData, sheetName: string, axis: 'row' | 'col',
   wrote(d)
   d.shifts.push({ axis, at, delta })
   const end = at - delta
+  // (a sheet with more rows than Excel's, read from a large text file, has no last row: nothing of it is dropped)
+  const overLimit = axis === 'row' ? d.rows.length > MAX_ROWS || d.maxRow >= MAX_ROWS : d.maxRow >= MAX_ROWS
+  const maxRows = overLimit ? Infinity : MAX_ROWS
+  if (overLimit) d.longer = true
   if (axis === 'row') {
-    const overLimit = d.rows.length > MAX_ROWS || d.maxRow >= MAX_ROWS
     if (delta > 0) d.rows.splice(at, 0, ...new Array<undefined>(delta).fill(undefined))
     else d.rows.splice(at, -delta)
     if (delta > 0 && !overLimit && d.rows.length > MAX_ROWS) d.rows.length = MAX_ROWS
@@ -231,14 +238,16 @@ export function shiftSheet(d: SheetData, sheetName: string, axis: 'row' | 'col',
     for (const [r, v] of d.rowAttrs) {
       if (delta < 0 && r >= at && r < end) continue
       const to = r >= at ? r + delta : r
-      if (to < MAX_ROWS) attrs.set(to, v)
+      if (to < maxRows) attrs.set(to, v)
     }
+    // (rows put in are seen, also where a row is seen by having an element)
+    if (d.zeroHeight) for (let r = at; r < Math.min(at + delta, maxRows); r++) attrs.set(r, { shown: true })
     d.rowAttrs = attrs
     const auto = new Map<number, number>()
     for (const [r, px] of d.autoRowH) {
       if (delta < 0 && r >= at && r < end) continue
       const to = r >= at ? r + delta : r
-      if (to < MAX_ROWS) auto.set(to, px)
+      if (to < maxRows) auto.set(to, px)
     }
     d.autoRowH = auto
   } else {
@@ -259,7 +268,7 @@ export function shiftSheet(d: SheetData, sheetName: string, axis: 'row' | 'col',
     d.dirtyCols = true
   }
   // formulas of this sheet: move keys + rewrite references
-  const op = { sheet: sheetName, formulaSheet: sheetName, axis, at, delta }
+  const op = { sheet: sheetName, formulaSheet: sheetName, axis, at, delta, rows: overLimit ? MAX_TEXT_ROWS : undefined }
   const formulas = new Map<number, string>()
   for (const [key, f] of d.formulas) {
     let r = Math.floor(key / MAX_COL)
@@ -298,12 +307,12 @@ export function shiftSheet(d: SheetData, sheetName: string, axis: 'row' | 'col',
       if (axis === 'row') r += delta
       else c += delta
     }
-    if (r < MAX_ROWS && c < MAX_COL) dynamic.add(r * MAX_COL + c)
+    if (r < maxRows && c < MAX_COL) dynamic.add(r * MAX_COL + c)
   }
   d.dynamic = dynamic
   // what the file holds of the cells besides their value (rich value metadata, runs, data tables) goes with them
   if (d.xtra.size) {
-    const xtra = new Map<number, CellXtra>()
+    const xtra = new XtraMap()
     for (const [key, x] of d.xtra) {
       let r = Math.floor(key / MAX_COL)
       let c = key % MAX_COL
@@ -313,7 +322,7 @@ export function shiftSheet(d: SheetData, sheetName: string, axis: 'row' | 'col',
         if (axis === 'row') r += delta
         else c += delta
       }
-      if (r < MAX_ROWS && c < MAX_COL) xtra.set(r * MAX_COL + c, x)
+      if (r < maxRows && c < MAX_COL) xtra.set(r * MAX_COL + c, x)
     }
     d.xtra = xtra
   }
@@ -326,12 +335,12 @@ export function shiftSheet(d: SheetData, sheetName: string, axis: 'row' | 'col',
       if (axis === 'row') r += delta
       else c += delta
     }
-    if (r >= MAX_ROWS || c >= MAX_COL) continue
+    if (r >= maxRows || c >= MAX_COL) continue
     // its last row / column: moved with the rest, or the last one left of those deleted
     let last = axis === 'row' ? rg.r1 : rg.c1
     if (delta > 0) last += last >= at ? delta : 0
     else last = last >= end ? last + delta : last >= at ? at - 1 : last
-    arrays.set(r * MAX_COL + c, axis === 'row' ? { r0: r, c0: c, r1: Math.min(Math.max(r, last), MAX_ROWS - 1), c1: rg.c1 } : { r0: r, c0: c, r1: rg.r1, c1: Math.min(Math.max(c, last), MAX_COL - 1) })
+    arrays.set(r * MAX_COL + c, axis === 'row' ? { r0: r, c0: c, r1: Math.min(Math.max(r, last), maxRows - 1), c1: rg.c1 } : { r0: r, c0: c, r1: rg.r1, c1: Math.min(Math.max(c, last), MAX_COL - 1) })
   }
   d.arrays = arrays
   const edits: FormulaEdit[] = []
@@ -345,14 +354,13 @@ export function shiftSheet(d: SheetData, sheetName: string, axis: 'row' | 'col',
     }
   }
   for (const e of edits) setFormula(e.d, e.key, e.next)
-  d.merges = shiftMerges(d.merges, axis, at, delta).filter((m) => m.r0 < MAX_ROWS && m.c0 < MAX_COL).map((m) => ({ ...m, r1: Math.min(m.r1, MAX_ROWS - 1), c1: Math.min(m.c1, MAX_COL - 1) })).filter((m) => m.r0 !== m.r1 || m.c0 !== m.c1)
-  const side = axis === 'row' ? 'rows' : 'cols'
-  if (d.frozen[side] > at) d.frozen = { ...d.frozen, [side]: shiftFrozen(d.frozen[side], at, delta) }
+  d.merges = shiftMerges(d.merges, axis, at, delta).filter((m) => m.r0 < maxRows && m.c0 < MAX_COL).map((m) => ({ ...m, r1: Math.min(m.r1, maxRows - 1), c1: Math.min(m.c1, MAX_COL - 1) })).filter((m) => m.r0 !== m.r1 || m.c0 !== m.c1)
+  d.frozen = shiftPanes(d.frozen, axis, at, delta)
   if (d.validations.length) {
-    d.validations = shiftValidations(d.validations, sheetName, { axis, at, delta })
+    d.validations = shiftValidations(d.validations, sheetName, { axis, at, delta, ...(overLimit ? { rows: MAX_TEXT_ROWS } : {}) })
     d.dirtyValidations = true
   }
-  if (d.filter) shiftFilter(d, axis, at, delta)
+  if (d.filter) shiftFilter(d, axis, at, delta, maxRows)
   d.structural = true
   d.dirtyMerges = true
   d.dirtyView = true
@@ -377,7 +385,7 @@ export function defaultStyle(d: SheetData, r: number, colStyle: string | undefin
  */
 export function dressInserted(d: SheetData, axis: 'row' | 'col', at: number, n: number, tables: readonly (Range & { headers: number })[]) {
   if (at < 1) return
-  const end = Math.min(at + n, axis === 'row' ? MAX_ROWS : MAX_COL)
+  const end = Math.min(at + n, axis === 'row' ? Math.max(MAX_ROWS, d.maxRow + 1) : MAX_COL)
   const colStyle = (c: number) => d.colInfo.find((ci) => ci.min <= c && c <= ci.max)?.x?.style
   if (axis === 'row') {
     const heads = tables.filter((t) => t.headers && t.r0 === at - 1 && t.r1 >= at)
@@ -387,7 +395,7 @@ export function dressInserted(d: SheetData, axis: 'row' | 'col', at: number, n: 
     const ht = like?.auto ? undefined : like?.ht
     const cells: unknown[] = []
     const plain = (c: number) => defaultStyle(d, at, colStyle(c))
-    if (x || ht !== undefined) d.rowAttrs.set(at, { ...(ht !== undefined && { ht }), ...(x && { x }) })
+    if (x || ht !== undefined) d.rowAttrs.set(at, { ...(ht !== undefined && { ht }), ...(x && { x }), ...(d.zeroHeight && { shown: true as const }) })
     const styles = new Map<number, number>()
     const row = d.rows[at - 1]
     if (row) for (let k = 0; k < row.length; k += 4) styles.set(row[k] as number, row[k + 3] as number)
@@ -438,7 +446,7 @@ export function dressInserted(d: SheetData, axis: 'row' | 'col', at: number, n: 
  * A filter after rows / columns moved (its range, and the criteria of its columns); null: without its header row, or
  * without a column left, there is none.
  */
-export function shiftedFilter(f: Merge, criteria: Iterable<[number, FilterCol]>, axis: 'row' | 'col', at: number, delta: number): { range: Merge; cols: [number, FilterCol][] } | null {
+export function shiftedFilter(f: Merge, criteria: Iterable<[number, FilterCol]>, axis: 'row' | 'col', at: number, delta: number, maxRows = MAX_ROWS): { range: Merge; cols: [number, FilterCol][] } | null {
   const end = at - delta
   // a span of rows / columns after the move; null when all of it was deleted
   const span = (a0: number, a1: number): [number, number] | null => {
@@ -448,8 +456,8 @@ export function shiftedFilter(f: Merge, criteria: Iterable<[number, FilterCol]>,
   }
   const headerGone = axis === 'row' && delta < 0 && f.r0 >= at && f.r0 < end
   const to = headerGone ? null : axis === 'row' ? span(f.r0, f.r1) : span(f.c0, f.c1)
-  if (!to || to[0] >= (axis === 'row' ? MAX_ROWS : MAX_COL)) return null
-  if (axis === 'row') return { range: { ...f, r0: to[0], r1: Math.min(to[1], MAX_ROWS - 1) }, cols: [...criteria] }
+  if (!to || to[0] >= (axis === 'row' ? maxRows : MAX_COL)) return null
+  if (axis === 'row') return { range: { ...f, r0: to[0], r1: Math.min(to[1], maxRows - 1) }, cols: [...criteria] }
   const range = { ...f, c0: to[0], c1: Math.min(to[1], MAX_COL - 1) }
   const cols: [number, FilterCol][] = []
   for (const [c, v] of criteria) {
@@ -466,18 +474,16 @@ export function shiftedFilter(f: Merge, criteria: Iterable<[number, FilterCol]>,
  * again. (The rows are not filtered again: the ones a deleted column's criterion hid stay hidden until the filter
  * is set or cleared.)
  */
-function shiftFilter(d: SheetData, axis: 'row' | 'col', at: number, delta: number) {
+function shiftFilter(d: SheetData, axis: 'row' | 'col', at: number, delta: number, maxRows: number) {
   const f = d.filter!
   d.dirtyFilter = true
-  const to = shiftedFilter(f, d.filterCols, axis, at, delta)
+  const to = shiftedFilter(f, d.filterCols, axis, at, delta, maxRows)
   if (!to) {
     // the rows that were under its header, where they are now
     const [r0, r1] = axis === 'row' ? [at, f.r1 + delta] : [f.r0 + 1, f.r1]
     for (const [r, a] of d.rowAttrs) {
       if (r < r0 || r > r1 || !a.hidden) continue
-      const { hidden: _h, ...rest } = a
-      if (rest.ht !== undefined || rest.x) d.rowAttrs.set(r, rest)
-      else d.rowAttrs.delete(r)
+      d.showRow(r)
     }
     d.filter = undefined
     d.filterCols = new Map()
@@ -511,7 +517,7 @@ export function setColWidth(d: SheetData, c0: number, c1: number, px: number) {
       if (ci.min < c0) out.push({ ...ci, max: c0 - 1 })
       if (ci.max > c1) out.push({ ...ci, min: c1 + 1 })
       // the columns keep their style, outline level…: only their width is new
-      const { prevW: _p, ...rest } = ci
+      const { prevW: _p, fit: _f, ...rest } = ci
       const lo = Math.max(ci.min, c0)
       const hi = Math.min(ci.max, c1)
       covered.push([lo, hi])
@@ -525,6 +531,23 @@ export function setColWidth(d: SheetData, c0: number, c1: number, px: number) {
     from = Math.max(from, hi + 1)
   }
   d.colInfo = joinCols(out)
+  d.dirtyCols = true
+}
+
+/** marks column `c` as the one that stands for a collapsed group, or no longer */
+export function setColCollapsed(d: SheetData, c: number, on: boolean) {
+  const at = d.colInfo.findIndex((ci) => ci.min <= c && c <= ci.max)
+  const ci: ColInfo = at < 0 ? { min: c, max: c, w: d.defaultColW } : d.colInfo[at]
+  const { collapsed: was, ...rest } = ci.x ?? {}
+  if (!!was === on) return
+  const x = on ? { ...rest, collapsed: '1' } : rest
+  const { x: _x, ...bare } = ci
+  const one = { ...(Object.keys(x).length ? { ...bare, x } : bare), min: c, max: c }
+  const parts = [...(ci.min < c ? [{ ...ci, max: c - 1 }] : []), one, ...(ci.max > c ? [{ ...ci, min: c + 1 }] : [])]
+  const out = [...d.colInfo]
+  if (at < 0) out.push(...parts)
+  else out.splice(at, 1, ...parts)
+  d.colInfo = joinCols(out.sort((a, b) => a.min - b.min))
   d.dirtyCols = true
 }
 
@@ -564,10 +587,34 @@ export function setColStyle(d: SheetData, c0: number, c1: number, style: (st: nu
   d.dirtyCols = true
 }
 
+/**
+ * The rows of r0 to r1 that are shown (`SheetData.rowHidden`) and have a height of their own to lose. Where the sheet
+ * hides the rows its file has no element for (`zeroHeight`), a row that holds nothing but its height keeps it: the
+ * height is what makes sure the row is written, and so shown by every reader.
+ */
+export function rowsWithHeight(d: SheetData, r0: number, r1: number): number[] {
+  const out: number[] = []
+  for (const [r, a] of d.rowAttrs) {
+    if (r < r0 || r > r1 || d.rowHidden(r, a) || a.ht === undefined || Math.round((a.ht * 4) / 3) === 0) continue
+    if (d.zeroHeight && !d.rows[r]?.length && !a.x && !a.kept) continue
+    out.push(r)
+  }
+  return out
+}
+
+/** takes the heights of `rows` away (see `rowsWithHeight`) */
+export function clearRowHeights(d: SheetData, rows: number[]) {
+  for (const r of rows) {
+    const { ht: _, auto: __, ...rest } = d.rowAttrs.get(r)!
+    d.keepRow(r, rest)
+    d.dirtyRows.add(r)
+  }
+}
+
 export function setRowHeight(d: SheetData, r0: number, r1: number, px: number) {
   for (let r = r0; r <= r1; r++) {
     const cur = d.rowAttrs.get(r)
-    d.rowAttrs.set(r, px > 0 ? { ht: +(px * 0.75).toFixed(2), ...(cur?.x && { x: cur.x }) } : { ...(cur ?? {}), hidden: true })
+    d.rowAttrs.set(r, px > 0 ? { ht: +(px * 0.75).toFixed(2), ...(cur?.x && { x: cur.x }), ...(d.zeroHeight && { shown: true as const }) } : { ...(cur ?? {}), hidden: true })
     d.dirtyRows.add(r)
   }
 }

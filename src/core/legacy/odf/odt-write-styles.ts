@@ -5,6 +5,7 @@
  */
 import { dict } from '../../dict'
 import { hexColor as hex, HIGHLIGHT } from '../../docx/styles'
+import { overStyles } from '../../docx/toggle'
 import { clone, el, escAttr, getAttr, isNode, kidOf, kidsOf, local, parseRaw, rootEl, serialize, setAttr, type RNode } from '../../raw'
 import { child, children, type OdfPackage, type ONode, parseOdfXml, toPt } from './common'
 import { fontSize, type RP, rPrXml, textProps } from './odt-props'
@@ -247,6 +248,10 @@ export function borderPatch(was: RNode | undefined, now: RNode | undefined): Pat
 export interface ParaBase {
   /** added to the paragraph's own left margin by its list, points */
   listLeft: number
+  /** whether the paragraph was, and is now, right to left (by its own setting or its style's) */
+  rtl?: { was: boolean; now: boolean }
+  /** left and right are written as such in left-to-right paragraphs too: a page of the file is right to left */
+  sides?: boolean
 }
 
 /** the attributes of `style:paragraph-properties` that turn the paragraph properties `was` into `now` */
@@ -259,8 +264,8 @@ export function paraPatch(was: Props, now: Props, base: ParaBase, lost?: (l: str
     const b = attrsOf(was.get(l))
     const on = n && isOn(a.val)
     switch (l) {
+      // (below: it depends on the direction too)
       case 'jc':
-        out['fo:text-align'] = n ? (dict<Attrs>({ left: 'start', start: 'start', right: 'end', end: 'end', center: 'center', both: 'justify', distribute: 'justify' })[a.val] ?? 'start') : undefined
         break
       case 'spacing':
         for (const [k, name] of [['before', 'fo:margin-top'], ['after', 'fo:margin-bottom']] as const) if (a[k] !== b[k]) out[name] = a[k] === undefined ? undefined : pts(Number(a[k]) || 0)
@@ -312,7 +317,23 @@ export function paraPatch(was: Props, now: Props, base: ParaBase, lost?: (l: str
         lost?.(l)
     }
   }
+  const [a, b] = [was.get('jc'), now.get('jc')]
+  const rtl = base.rtl ?? { was: false, now: false }
+  if ((a || b) && (!sameProp('jc', a, b) || rtl.was !== rtl.now)) out['fo:text-align'] = b ? textAlign(attrsOf(b).val, rtl.now, rtl.now || !!base.sides) : undefined
   return out
+}
+
+/**
+ * fo:text-align of a w:jc. A right-to-left paragraph says the side of the page (left, right): LibreOffice up to 25.8 and
+ * later ones both read those as such, while start and end are sides of the page to the one and of the line to the other.
+ * A left-to-right one says start and end, as LibreOffice writes it.
+ */
+function textAlign(jc: string | undefined, rtl: boolean, sides: boolean): string {
+  if (jc === 'center') return 'center'
+  if (jc === 'both' || jc === 'distribute') return 'justify'
+  const end = jc === 'right' || jc === 'end'
+  if (!sides) return end ? 'end' : 'start'
+  return end !== rtl ? 'right' : 'left'
 }
 
 // ---------------------------------------------------------------- styles
@@ -333,6 +354,12 @@ const TOGETHER: { group: string; of: Record<string, RegExp> }[] = [
   { group: 'style:paragraph-properties', of: Object.fromEntries(SIDES.flatMap((s) => [[`fo:border-${s}`, /^none$/], [`fo:padding-${s}`, NONE], [`style:border-line-width-${s}`, /^$/]])) },
   { group: 'style:text-properties', of: { 'style:text-underline-style': /^none$/, 'style:text-underline-type': /^single$/, 'style:text-underline-width': /^auto$/, 'style:text-underline-color': /^font-color$/ } },
 ]
+
+/** the direction paragraph properties say themselves */
+export function bidiOf(p: Props): boolean | undefined {
+  const b = p.get('bidi')
+  return b && !!isOn(attrsOf(b).val)
+}
 
 /** sets attributes on an element; a shorthand (fo:margin, fo:border, fo:padding) one of them belongs to is written out first */
 export function patchNode(n: RNode, patch: Patch) {
@@ -494,11 +521,26 @@ export class StyleWriter {
     return { added, chain: this.sty.chain('paragraph', name) }
   }
 
+  /** a paragraph style's elements and those of the styles under it, from the default style up */
+  private layers(name: string | undefined): (ONode | undefined)[] {
+    const { added, chain } = this.upwards(name)
+    return [this.pkg.styles.defaults.get('paragraph'), ...chain.reverse().map(this.look), ...added]
+  }
+
+  /** whether a paragraph style is right to left, by what it or the styles under it say (as `paraProps` reads it: `page` says nothing) */
+  rtl(name: string | undefined): boolean {
+    const modes = this.layers(name).map((s) => child(s, 'style:paragraph-properties')?.attrs['style:writing-mode'] ?? '')
+    return !!modes.filter((m) => /^(rl|lr)(-tb)?$/.test(m)).pop()?.startsWith('rl')
+  }
+  /** whether a page of the file is right to left */
+  get rtlPages(): boolean {
+    return [...this.pkg.styles.pageLayouts.values()].some((l) => /^rl(-tb)?$/.test(child(l, 'style:page-layout-properties')?.attrs['style:writing-mode'] ?? ''))
+  }
+
   /** the attributes of a property group a paragraph style has, those it is based on included; shorthands are written out */
   private said(name: string | undefined, group: string): Record<string, string> {
-    const { added, chain } = this.upwards(name)
     const out: Record<string, string> = {}
-    for (const s of [this.pkg.styles.defaults.get('paragraph'), ...chain.reverse().map(this.look), ...added]) {
+    for (const s of this.layers(name)) {
       const attrs = child(s, group)?.attrs ?? {}
       for (const short of SHORTHANDS) if (attrs[short] !== undefined) for (const side of SIDES) out[`${short}-${side}`] = attrs[short]
       Object.assign(out, attrs)
@@ -531,10 +573,16 @@ export class StyleWriter {
       sz = t.sz ?? sz
     }
     add(this.pkg.styles.defaults.get('paragraph'))
+    const def = rp
     const { added, chain } = this.upwards(paragraph)
     for (const s of chain.reverse()) if (this.sty.common.has(s)) add(s)
     added.forEach(add)
-    if (text) for (const s of this.sty.chain('text', text.attrs['style:name']).reverse()) add(s)
+    if (text) {
+      const para = rp
+      rp = {}
+      for (const s of this.sty.chain('text', text.attrs['style:name']).reverse()) add(s)
+      rp = overStyles(para, rp, def)
+    }
     rp.sz ??= fontSize('12pt', 12)
     rp.font ??= 'Times New Roman'
     return parseProps(rPrXml(rp))
@@ -544,8 +592,14 @@ export class StyleWriter {
     return this.sty.props('table', name, 'style:table-properties')['table:align']
   }
 
+  /** what Word turns off again in a character style over paragraph style `name` (see `RunCtx.on`) */
+  toggles(name: string | undefined): RP {
+    const { added, chain } = this.upwards(name)
+    return this.sty.toggles([...chain.reverse().filter((s) => this.sty.common.has(s)).map(this.look), ...added])
+  }
+
   runProps(rc: RunCtx): Props {
-    return parseProps(rPrXml(rc.rp, rc.rStyle))
+    return parseProps(rPrXml(this.sty.direct(rc), rc.rStyle))
   }
 
   /** the ids Word knows the file's styles by → the styles */
@@ -584,7 +638,8 @@ export class StyleWriter {
     const pPr = kidOf(def, 'pPr')
     const lvl = attrsOf(kidOf(pPr, 'outlineLvl')).val
     const none: Props = new Map()
-    const pp = el('style:paragraph-properties', paraPatch(none, propsOf(pPr), { listLeft: 0 }, lost))
+    const rtl = bidiOf(propsOf(pPr)) ?? this.rtl(parent)
+    const pp = el('style:paragraph-properties', paraPatch(none, propsOf(pPr), { listLeft: 0, rtl: { was: rtl, now: rtl }, sides: this.rtlPages }, lost))
     const tp = el('style:text-properties', textPatch(none, propsOf(kidOf(def, 'rPr')), none, this.fonts, lost))
     const style = el(
       'style:style',
@@ -624,7 +679,10 @@ export class StyleWriter {
   /** gives a named style the look its Word style was given */
   relook(style: ONode, was: RNode, now: RNode, lost?: (l: string) => void) {
     const none: Props = new Map()
-    const pp = paraPatch(propsOf(kidOf(was, 'pPr')), propsOf(kidOf(now, 'pPr')), { listLeft: 0 }, lost)
+    const dir = this.rtl(style.attrs['style:name'])
+    const bidi = [bidiOf(propsOf(kidOf(was, 'pPr'))), bidiOf(propsOf(kidOf(now, 'pPr')))]
+    const rtl = { was: bidi[0] ?? dir, now: bidi[1] ?? (bidi[0] === undefined ? dir : this.rtl(style.attrs['style:parent-style-name'])) }
+    const pp = paraPatch(propsOf(kidOf(was, 'pPr')), propsOf(kidOf(now, 'pPr')), { listLeft: 0, rtl, sides: this.rtlPages }, lost)
     const [a, b] = [propsOf(kidOf(was, 'rPr')), propsOf(kidOf(now, 'rPr'))]
     const tp = textPatch(a, b, none, this.fonts, lost)
     // what the style no longer says comes from the style it is based on

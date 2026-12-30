@@ -72,7 +72,7 @@ describe('a table on screen', () => {
     expect(await painted(v, 'B6')).toEqual([NONE, BLACK, '700'])
 
     // and the web page of the sheet has it
-    const html = await v.downloadAs('Web page')
+    const html = await v.downloadAs('Web page (current sheet)')
     expect(html.text).toMatch(/<td style="[^"]*background:\s?(#4472c4|rgb\(68, 114, 196\))[^"]*">Item<\/td>/)
     // the two cells of that edge say the rule's line
     expect(html.text.match(/border-(top|bottom):\s?1px dashed/g)?.length).toBeGreaterThan(1)

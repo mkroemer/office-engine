@@ -28,7 +28,7 @@ function typeInto(blocks: Block[], text: string, ch = 'X'): void {
 }
 
 const saveMd = (src: string, blocks: Block[]) => saveMarkdown(src, blocks).text
-const saveHtml = (src: string, blocks: Block[]) => mergeSource(src, blocks, (bs) => docxBodyHtml(bs)) ?? docxBodyHtml(blocks)
+const saveHtml = (src: string, blocks: Block[]) => mergeSource(src, blocks, (t) => docxBodyHtml([t])).text
 
 const MD = `---
 title: Notes
@@ -175,14 +175,14 @@ describe('Markdown / HTML saved after an edit as a document', () => {
 describe('an HTML file with lists, saved after an edit', () => {
   const marked = (blocks: Block[]) => blocks.flatMap((b) => (b.t === 'p' && b.marker ? [`${b.marker.text} ${b.runs.map((r) => (r.t === 'text' ? r.text : '')).join('')}`] : []))
 
-  test('items holding paragraphs (<li><p>) are list items: unedited the file is as it was, an edit writes a list', async () => {
+  test('items holding paragraphs (<li><p>) are list items: unedited the file is as it was, an edit stays in its item', async () => {
     const src = '<!doctype html>\n<ul>\n<li><p>one</p></li>\n<li><p>two</p></li>\n</ul>\n<p>bye</p>\n'
     const blocks = await blocksOf(src, 'a.html')
     expect(marked(blocks)).toEqual(['• one', '• two'])
     expect(saveHtml(src, blocks)).toBe(src)
     typeInto(blocks, 'two')
     const out = saveHtml(src, blocks)
-    expect(out).toContain('<li>one</li>\n<li>twoX</li></ul>')
+    expect(out).toBe(src.replace('two', 'twoX'))
     expect(out).toContain('<p>bye</p>')
   })
 
@@ -457,12 +457,12 @@ describe('a Markdown file written back is escaped as its own reader needs, and n
     expect(await typed('-\\\nmore here\n')).toBe('-\\\nmore here!\n')
   })
 
-  test('a .html file written back is what main writes: the fuller form of a download is not for a save', async () => {
+  test('a .html file written back has its own elements and white space around what was typed', async () => {
     const src = '<ol start="3">\n<li>one</li>\n<li>two  spaces</li></ol>\n<p style="text-align:justify">edit here</p>\n<pre>a\n  b</pre>\n'
     const blocks = await blocksOf(src, 'a.html')
     for (const b of blocks as Paragraph[]) for (const r of b.runs) if (r.t === 'text') r.text += '!'
-    // main (c6df455) writes exactly this: no start of the list, no white-space span
-    expect(mergeSource(src, blocks, (bs) => docxBodyHtml(bs, undefined, 'file'))).toBe('<ol>\n<li>one!</li>\n<li>two spaces!</li></ol>\n<p>edit here!</p>\n<p>a<br>  b!</p>\n\n\n\n')
+    // only the typed characters are new
+    expect(saveHtml(src, blocks)).toBe('<ol start="3">\n<li>one!</li>\n<li>two  spaces!</li></ol>\n<p style="text-align:justify">edit here!</p>\n<pre>a\n  b!</pre>\n')
     expect(docxBodyHtml(blocks)).toContain('<ol start="3">')
   })
 
@@ -473,7 +473,7 @@ describe('a Markdown file written back is escaped as its own reader needs, and n
     const saved = (await resaved(src, typedAt('first', 'last'), 'a.html'))!
     expect(saved).toStartWith(`${head}<p>firstX</p>\n`)
     expect(saved).toContain(middle)
-    expect(saved).toContain('<p>lastX</p>\n</body></html>\n')
+    expect(saved).toBe(src.replace('first', 'firstX').replace('last<', 'lastX<'))
   })
 
   test('the text of a document is literal: what reads as a character reference in it is escaped', () => {
@@ -486,7 +486,7 @@ describe('a Markdown file written back is escaped as its own reader needs, and n
 async function resaved(src: string, change: (blocks: Block[]) => void, name = 'a.md') {
   const blocks = await blocksOf(src, name)
   change(blocks)
-  return name === 'a.md' ? saveMarkdown(src, blocks).text : mergeSource(src, blocks, (bs) => docxBodyHtml(bs, undefined, 'file'))
+  return name === 'a.md' ? saveMarkdown(src, blocks).text : saveHtml(src, blocks)
 }
 const textIn = (b: Block) => (b.t === 'p' ? b.runs.map((r) => (r.t === 'text' ? r.text : '')).join('') : '')
 /** the paragraph reading `text` (after its task box, when it has one) */

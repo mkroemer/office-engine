@@ -175,6 +175,8 @@ describe('a comment makes the file unsaved', () => {
         expect(await dirty()).toBe(true)
         expect(await v.barButton('Save').getAttribute('class')).toContain('de-save-dirty')
         await v.save()
+        // (the host has the file, and the viewer hears of it a moment later)
+        for (let i = 0; i < 50 && (await dirty()); i++) await v.page.waitForTimeout(100)
         expect(await dirty()).toBe(false)
       }
       await select(v)
@@ -610,8 +612,8 @@ describe('a kept draft is posted where its place is now', () => {
   })
 })
 
-// a draft that was put away keeps its place only while its paragraphs are untouched, else the writer places it again
-describe('a draft put away keeps its place only while its paragraph is untouched', () => {
+// a draft follows its words through what is edited, put away or not; where they are gone, the writer places it again
+describe('a draft follows its words', () => {
   const box = (v: Viewer) => v.page.locator('.de-cm-draft textarea')
   const gone = (v: Viewer) => v.page.locator('.de-cm-draft .de-cm-unplaced')
   const start = (v: Viewer) => v.page.keyboard.press(`${MODK}+Alt+KeyM`)
@@ -690,63 +692,69 @@ describe('a draft put away keeps its place only while its paragraph is untouched
     expect(v.errors).toEqual([])
   })
 
-  // the box open: as before this change of the viewer, by the range taken when the comment was started
-  test('docx: a typo fixed inside the words with the box open: the comment is posted', async () => {
+  test('docx: a typo fixed inside the words with the box open: the comment is posted on them', async () => {
     const v = await open()
     await draftOn(v, 'This document shows')
     await v.selectText('This document', 'end')
     await v.page.keyboard.type('s')
     await post(v)
     expect((await v.events('comment'))[0]).toMatchObject({ action: 'add', text: 'a remark' })
+    expect((await marked(v)).text).toBe('This documents shows')
     expect(v.errors).toEqual([])
   })
 
-  const edits: [string, string, (v: Viewer) => Promise<unknown>][] = [
-    ['text is typed before the words', 'This document', async (v) => {
+  // what is changed, the words, what they read then (null: they are gone)
+  const edits: [string, string, string | null, (v: Viewer) => Promise<unknown>][] = [
+    ['text is typed before the words', 'This document', 'This document', async (v) => {
       await v.selectText('This document', 'start')
       await v.page.keyboard.type('T')
     }],
-    ['text is typed after the words', 'This document', async (v) => {
+    ['text is typed after the words', 'This document', 'This document', async (v) => {
       await v.selectText('This document', 'end')
       await v.page.keyboard.type(' too')
     }],
-    ['a typo is fixed inside the words', 'This document shows', async (v) => {
+    ['a typo is fixed inside the words', 'This document shows', 'This documents shows', async (v) => {
       await v.selectText('This document', 'end')
       await v.page.keyboard.type('s')
     }],
-    ['a line is pasted before a heading', 'Quarterly Report', async (v) => {
+    ['a line is pasted before a heading', 'Quarterly Report', 'Quarterly Report', async (v) => {
       await v.selectText('Quarterly Report', 'start')
       await paste(v, 'Quick note about something different\n')
     }],
-    ['a sentence that starts and ends alike is pasted over the words', 'This document shows', async (v) => {
+    ['a sentence that starts and ends alike is pasted over the words', 'This document shows', null, async (v) => {
       await v.selectText('This document shows')
       await paste(v, 'The budget was cut; see the appendix for losses')
     }],
-    ['text that begins like the words is pasted before them', 'This', async (v) => {
+    ['text that begins like the words is pasted before them', 'This', 'This', async (v) => {
       await v.selectText('This', 'start')
       await paste(v, 'Thistles grow. ')
     }],
-    ['two lines are pasted before the words', 'underlined red', async (v) => {
+    ['two lines are pasted before the words', 'underlined red', 'underlined red', async (v) => {
       await v.selectText('This document', 'end')
       await paste(v, ' one\ntwo')
     }],
-    ['Enter splits their paragraph before them', 'document shows', async (v) => {
+    ['Enter splits their paragraph before them', 'document shows', 'document shows', async (v) => {
       await v.selectText('document shows', 'start')
       await v.page.keyboard.press('Enter')
     }],
   ]
-  for (const [what, words, change] of edits) {
-    test(`docx: ${what} while the draft is put away: it is unplaced`, async () => {
+  for (const [what, words, then, change] of edits) {
+    test(`docx: ${what} while the draft is put away: it is ${then === null ? 'unplaced' : 'posted on them'}`, async () => {
       const v = await open()
       await draftOn(v, words)
       await away(v, () => change(v))
-      await unplaced(v)
+      if (then === null) await unplaced(v)
+      else {
+        expect(await gone(v).count()).toBe(0)
+        await post(v)
+        expect((await marked(v)).text).toBe(then)
+      }
       expect(v.errors).toEqual([])
     })
   }
 
   for (const how of ['the panel is closed', 'a second comment is started']) {
-    test(`docx: a line pasted before the words with the box open, then ${how}: it is unplaced`, async () => {
+    test(`docx: a line pasted before the words with the box open, then ${how}: it is posted on them`, async () => {
       const v = await open()
       await draftOn(v, 'Quarterly Report')
       await v.selectText('Quarterly Report', 'start')
@@ -757,15 +765,17 @@ describe('a draft put away keeps its place only while its paragraph is untouched
       } else {
         await v.selectText('Highlights')
         await start(v)
-        expect(await v.page.locator('.de-cm-kept .de-cm-unplaced').innerText()).toBe(UNPLACED)
+        expect(await v.page.locator('.de-cm-kept .de-cm-unplaced').count()).toBe(0)
         await v.page.locator('.de-cm-kept').click()
       }
-      await unplaced(v)
+      expect(await gone(v).count()).toBe(0)
+      await post(v)
+      expect((await marked(v)).text).toBe('Quarterly Report')
       expect(v.errors).toEqual([])
     })
   }
 
-  test('docx: tracked changes rejected in one step while the draft is put away: it is unplaced', async () => {
+  test('docx: tracked changes rejected in one step while the draft is put away: it is posted on its words', async () => {
     const v = await open()
     await v.btn('Track changes').click()
     await v.selectText('This document', 'start')
@@ -775,7 +785,9 @@ describe('a draft put away keeps its place only while its paragraph is untouched
     await draftOn(v, 'underlined red')
     await away(v, () => v.pick('Review changes', 'Reject all changes'))
     expect(await v.page.locator('.de-pages').innerText()).not.toContain('AAA')
-    await unplaced(v)
+    expect(await gone(v).count()).toBe(0)
+    await post(v)
+    expect((await marked(v)).text).toBe('underlined red')
     expect(v.errors).toEqual([])
   })
 

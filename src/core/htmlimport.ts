@@ -8,14 +8,29 @@ import type { PastedPara } from './html'
 import { base64 } from './mail/mime'
 import { pictureExt, pictureSize } from './mail/picture'
 
-/** a picture of a data: URL (the HTML's own, or a cid: one made from an attachment), at the size the HTML gives or its own */
+/** the bytes of a picture, and what they say of it */
+export interface PictureBytes {
+  data: Uint8Array
+  ext: string
+  /** its size in px, when it can be read */
+  own: { w: number; h: number } | null
+}
+
+/** bytes read as a picture; null: none a document is given */
+export function readPicture(data: Uint8Array): PictureBytes | null {
+  const ext = pictureExt(data)
+  return ext ? { data, ext, own: pictureSize(data) } : null
+}
+
+/** a picture of a data: URL, at the size the HTML gives or its own */
 export function dataPicture(url: string, wPt: number, hPt: number, alt?: string): ImportPicture | null {
   const m = /^data:[^,]*?;base64,(.*)$/is.exec(url)
-  if (!m) return null
-  const data = base64(m[1])
-  const ext = pictureExt(data)
-  if (!ext) return null
-  const own = pictureSize(data)
+  const picture = m && readPicture(base64(m[1]))
+  return picture && sizedPicture(picture, wPt, hPt, alt)
+}
+
+/** a picture at the size the HTML gives, else its own; null when neither says one */
+export function sizedPicture({ data, ext, own }: PictureBytes, wPt: number, hPt: number, alt?: string): ImportPicture | null {
   let w = wPt * (4 / 3)
   let h = hPt * (4 / 3)
   if (own) {
@@ -34,12 +49,16 @@ export function dataPicture(url: string, wPt: number, hPt: number, alt?: string)
 export interface Keep {
   /** how deep a list item is nested: else every list is flat (a file that is saved again writes no levels) */
   levels?: boolean
-  /** told the address of each picture put in the paragraphs */
-  drawn?: (url: string) => void
+  /** the picture of an address, where more than data: URLs are known (`Read.picture`); null: it cannot be drawn */
+  picture?: typeof dataPicture
 }
+
+/** an indent in a file in the steps a document is indented by here, half an inch */
+export const indentSteps = (place: PastedPara['place']) => (place ? Math.min(12, Math.round(place.indent / 36)) : 0)
 
 export function importParas(paras: PastedPara[], keep: Keep = {}): ImportPara[] {
   return paras.map((p): ImportPara => {
+    if (p.atom) return p.atom
     if (p.table) {
       return {
         runs: [],
@@ -54,9 +73,8 @@ export function importParas(paras: PastedPara[], keep: Keep = {}): ImportPara[] 
       // (into a new document: a picture that is not in one is its words)
       if (r.t === 'img' && r.away !== undefined) return [{ text: awayWords({ alt: r.alt, away: r.away }), href: r.href }]
       if (r.t === 'img') {
-        const picture = dataPicture(r.target, r.w, r.h, r.alt)
-        if (picture) keep.drawn?.(r.target)
-        if (picture) return [{ text: '', picture }]
+        const picture = (keep.picture ?? dataPicture)(r.target, r.w, r.h, r.alt)
+        if (picture) return [{ text: '', picture, ...(r.href ? { href: r.href } : {}) }]
         // (bytes that are no picture this can draw: what a picture that is not loaded is, its words)
         const alt = cleanAlt(r.alt ?? '').trim()
         return alt ? [{ text: `[${alt}]`, href: r.href, ...(r.href ? { set: { u: 'single', color: '#0563c1' } } : {}) }] : []
@@ -72,6 +90,9 @@ export function importParas(paras: PastedPara[], keep: Keep = {}): ImportPara[] 
       ...(keep.levels && p.level ? { level: p.level } : {}),
       ...(p.start !== undefined ? { start: p.start } : {}),
       ...(p.listId ? { listId: p.listId } : {}),
+      // (a file's paragraphs; an item's indent is its list's)
+      ...(p.place?.align ? { align: p.place.align } : {}),
+      ...(!p.list && indentSteps(p.place) ? { indent: indentSteps(p.place) } : {}),
     }
   })
 }

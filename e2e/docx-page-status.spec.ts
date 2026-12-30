@@ -28,9 +28,12 @@ const wayDown = async (v: Viewer) => {
   }
   return seen
 }
-const serve = async (body: string, sectPr?: string) => {
+const br = '<w:p><w:r><w:br w:type="page"/></w:r></w:p>'
+// The sample document takes six or seven pages depending on the installed fonts.
+const sixPages = Array.from({ length: 6 }, (_, i) => para(`Page ${i + 1}`) + para('one') + para('two') + para('three')).join(br)
+const serve = async (body: string, sectPr?: string, editable = false) => {
   const b64 = Buffer.from(await (await bareDocx(body, sectPr ? { sectPr } : {})).arrayBuffer()).toString('base64')
-  return viewer({ src: `data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,${b64}`, name: 'case.docx', controller: true })
+  return viewer({ src: `data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,${b64}`, name: 'case.docx', controller: true, editable, onSave: editable })
 }
 const zoom = async (v: Viewer, z: number) => {
   await v.page.evaluate((x) => window.__ctl.setZoom(x), z)
@@ -39,7 +42,7 @@ const zoom = async (v: Viewer, z: number) => {
 }
 
 test('zoomed out, the end of the document is its last page, the start its first, and each page has its turn (#291)', async () => {
-  const v = await viewer({ src: 'samples/sample.docx', controller: true })
+  const v = await serve(sixPages)
   await zoom(v, 0.5)
   expect(await at(v, Infinity)).toBe(6)
   expect(await v.status()).toContain('Page 6 of 6')
@@ -51,7 +54,7 @@ test('zoomed out, the end of the document is its last page, the start its first,
 })
 
 test('a page gone to is the current one, though the end of the document keeps it from the top (#291)', async () => {
-  const v = await viewer({ src: 'samples/sample.docx', controller: true })
+  const v = await serve(sixPages)
   await zoom(v, 0.5)
   // a host's buttons for the page before and after
   const step = async (d: number) => {
@@ -66,7 +69,7 @@ test('a page gone to is the current one, though the end of the document keeps it
 })
 
 test('a page gone to is forgotten once the view leaves it: back at the end, it is the last page (#291)', async () => {
-  const v = await viewer({ src: 'samples/sample.docx', controller: true })
+  const v = await serve(sixPages)
   await zoom(v, 0.25)
   const go = async (n: number) => {
     await v.page.evaluate((x) => window.__ctl.gotoPage(x), n)
@@ -108,7 +111,7 @@ test('a page gone to is forgotten once the view leaves it: back at the end, it i
 })
 
 test('a page gone to stays the current one while the text is typed in (#291)', async () => {
-  const v = await viewer({ src: 'samples/sample.docx', controller: true, editable: true, onSave: true })
+  const v = await serve(sixPages, undefined, true)
   await zoom(v, 0.5)
   await v.page.evaluate(() => window.__ctl.gotoPage(6))
   await v.page.waitForTimeout(150)
@@ -124,7 +127,6 @@ test('a page gone to stays the current one while the text is typed in (#291)', a
 })
 
 test('a document hardly longer than the view, and short pages between long ones (#291)', async () => {
-  const br = '<w:p><w:r><w:br w:type="page"/></w:r></w:p>'
   const two = await serve(para('one') + br + para('two'))
   // (two pages of 528 px in a view of about 950)
   await zoom(two, 0.5)

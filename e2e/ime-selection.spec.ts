@@ -106,13 +106,13 @@ const CASES: Case[] = [
   { name: 'two paragraphs', body: THREE, a: ['0', 2], f: ['1', 3], want: ['Alđond line', 'Third part'] },
   { name: 'three paragraphs', body: THREE, a: ['0', 2], f: ['2', 3], want: ['Alđrd part'] },
   { name: 'three paragraphs, selected backwards', body: THREE, a: ['2', 3], f: ['0', 2], want: ['Alđrd part'] },
-  { name: 'from the start of a paragraph to the start of the next', body: THREE, a: ['0', 0], f: ['1', 0], want: ['đSecond line', 'Third part'] },
+  { name: 'from the start of a paragraph to the start of the next', body: THREE, a: ['0', 0], f: ['1', 0], want: ['đ', 'Second line', 'Third part'] },
   { name: 'from an empty paragraph', body: para('') + THREE, a: ['0', 0], f: ['2', 3], want: ['đond line', 'Third part'] },
   { name: 'within one paragraph, across a bold run', body: `<w:p><w:r><w:t xml:space="preserve">plain </w:t></w:r>${BOLD}<w:r><w:t>rest</w:t></w:r></w:p>`, a: ['0', 3], f: ['0', 13], want: ['plađst'] },
   { name: 'across a table', body: TABLE, a: ['0', 6], f: ['2', 5], want: ['Befoređ table'], twoSteps: true },
-  { name: 'from a paragraph into a table cell', body: TABLE, a: ['0', 6], f: ['1.0.0.0', 4] },
-  { name: 'from a table cell to the next one', body: TABLE, a: ['1.0.0.0', 2], f: ['1.0.1.0', 4] },
-  { name: 'from a table cell to the paragraph after', body: TABLE, a: ['1.1.1.0', 2], f: ['2', 5] },
+  { name: 'from a paragraph into a table cell', body: TABLE, a: ['0', 6], f: ['1.0.0.0', 4], want: ['Befoređ', '', 'cell two'], twoSteps: true },
+  { name: 'from a table cell to the next one', body: TABLE, a: ['1.0.0.0', 2], f: ['1.0.1.0', 4], want: ['Before table', 'đ', '', 'cell three'], twoSteps: true },
+  { name: 'from a table cell to the paragraph after', body: TABLE, a: ['1.1.1.0', 2], f: ['2', 5], want: ['Before table', 'cell one', 'cell two', 'cell three', 'đ', ' table'], twoSteps: true },
   { name: 'across list items', body: LIST, a: ['1', 5], f: ['2', 6], want: ['Intro line', 'Firstđ item', 'Outro line'] },
   { name: 'over read-only paragraphs', body: FIELD, a: ['0', 5], f: ['4', 5], twoSteps: true },
 ]
@@ -135,8 +135,8 @@ describe('composing over a selection (#446)', () => {
         expect(await shown(v)).toEqual(byKey.shown)
         expect(await saved(v)).toEqual(byKey.saved)
         if (c.want) expect((await saved(v)).slice(0, c.want.length)).toEqual(c.want)
-        // one undo does what it does after a typed character: the old text back (where the edit also took out a table or
-        // read-only paragraphs, a typed character takes two steps to undo, and so does a composed one)
+        // one undo does what it does after a typed character: the old text back (where the edit also took out a table,
+        // the text of cells or read-only paragraphs, a typed character takes two steps to undo, and so does a composed one)
         if (JSON.stringify(byKey.saved) === JSON.stringify(before.saved)) return
         for (const w of [t, v]) {
           await select(w, ['0', 0], ['0', 0])
@@ -173,9 +173,14 @@ describe('composing over a selection (#446)', () => {
   test('a long document selected whole while its first page is not shown', async () => {
     const body = Array.from({ length: 1500 }, (_, i) => para(`Line ${i + 1}`)).join('')
     const v = await open(body)
-    await v.page.evaluate(() => (document.querySelector('.de-scroll')!.scrollTop = 1e6))
+    // (the pages below are still being laid out when the first ones show: the end moves on until they all are)
+    await v.page.waitForFunction(() => {
+      document.querySelector('.de-scroll')!.scrollTop = 1e6
+      return document.querySelector('.de-pages [data-pa="1499"]')
+    })
     await v.page.locator('.de-pages [data-pa="1499"]').click()
-    // (the page the caret was on is drawn until the view draws again without it)
+    // (the page the caret was on is drawn until the view draws again without it: the click is read a frame later)
+    await v.page.waitForTimeout(150)
     await v.page.evaluate(() => (document.querySelector('.de-scroll')!.scrollTop -= 1500))
     await v.page.waitForFunction(() => !document.querySelector('.de-pages [data-pa="0"]'))
     await v.page.keyboard.press('ControlOrMeta+a')
@@ -212,7 +217,7 @@ describe('composing over a selection (#446)', () => {
   // the mouse gives elsewhere: the model holding the range, or only a caret (#186) while the DOM holds the range.
   interface Margin {
     v: Viewer
-    /** the middle of "Third part", and the left margin beside the line above it */
+    /** in "Third part", before "part", and the left margin beside the line above it */
     text: { x: number; y: number }
     margin: { x: number; y: number }
   }
@@ -276,16 +281,21 @@ describe('composing over a selection (#446)', () => {
       const run = async (input: (v: Viewer) => Promise<unknown>) => {
         const v = await open(THREE)
         const page = (await v.page.locator('.de-page').first().boundingBox())!
-        const third = (await v.page.locator('.de-pages [data-pa="2"] [data-o]').boundingBox())!
+        // (between two letters: in the middle of one, what is nearer is a matter of a fraction of a pixel)
+        const third = await v.page.locator('.de-pages [data-pa="2"] [data-o]').evaluate((el) => {
+          const r = document.createRange()
+          r.setStart(document.createTreeWalker(el, NodeFilter.SHOW_TEXT).nextNode()!, 5)
+          return { x: r.getBoundingClientRect().x, y: el.getBoundingClientRect().y, height: el.getBoundingClientRect().height }
+        })
         const second = (await v.page.locator('.de-pages [data-pa="1"] [data-o]').boundingBox())!
-        await make({ v, text: { x: third.x + third.width / 2, y: third.y + third.height / 2 }, margin: { x: page.x + 20, y: second.y + second.height / 2 } })
+        await make({ v, text: { x: third.x, y: third.y + third.height / 2 }, margin: { x: page.x + 20, y: second.y + second.height / 2 } })
         await v.page.waitForTimeout(150)
-        // the case is what it says
+        // the case is what it says: what a program selects may end outside; what the mouse does ends in the text (#186)
         const outside = await v.page.evaluate(() => {
           const s = getSelection()!
           return !s.isCollapsed && [s.anchorNode!, s.focusNode!].some((n) => !(n instanceof Element ? n : n.parentElement!).closest('[data-pa]'))
         })
-        expect(outside).toBe(true)
+        expect(outside).toBe(name.startsWith('a range'))
         await input(v)
         return { v, saved: await saved(v), shown: await shown(v) }
       }
@@ -554,6 +564,21 @@ describe('the empty line after a line break that ends a paragraph', () => {
     expect(v.errors).toEqual([])
   })
 
+  test('a draw of the view does not take back an arrow press the editor has not read yet', async () => {
+    const v = await open(para('Alpha beta') + para('Second line'))
+    // the caret goes to another paragraph, which no draw of the view has seen yet
+    await v.selectText('Second line', 'start')
+    // the frame in which the editor reads where the caret went does not come before the view is drawn again
+    await v.page.evaluate(() => {
+      window.requestAnimationFrame = () => 1
+    })
+    await v.page.keyboard.press('ArrowRight')
+    await v.page.evaluate(() => window.__setProps({ theme: 'dark' }))
+    await v.page.waitForTimeout(100)
+    expect(await v.page.evaluate(() => [getSelection()!.focusNode!.textContent, getSelection()!.focusOffset])).toEqual(['Second line', 1])
+    expect(v.errors).toEqual([])
+  })
+
   test('the arrows go through colored code, whose last line is empty, letter by letter', async () => {
     const v = await viewer({ editable: true }, { wait: false })
     await v.page.evaluate(() => window.__setProps({ src: new Blob(['```js\nconst a = 1\n\n```\n\nBeta\n']), name: 'code.md' }))
@@ -626,4 +651,222 @@ describe('composing over a selection, with collaboration (#446)', () => {
     expect(a.errors).toEqual([])
     expect(b.errors).toEqual([])
   })
+})
+
+describe('a command while an input method composes (#1161)', () => {
+  /** starts to compose `ka`, and leaves it so; `selected`: the input method shows it as a selection */
+  async function composing(v: Viewer, selected = false) {
+    const cdp = await v.ctx.newCDPSession(v.page)
+    for (const text of ['k', 'ka']) {
+      await cdp.send('Input.imeSetComposition', { text, selectionStart: selected ? 0 : text.length, selectionEnd: text.length })
+      await v.page.waitForTimeout(60)
+    }
+    return cdp
+  }
+  const paste = async (v: Viewer) => {
+    await v.page.keyboard.press('ControlOrMeta+v')
+    await v.page.waitForTimeout(250)
+  }
+  async function start(body: string, clip: Record<string, string> = { 'text/plain': 'PASTED' }) {
+    const v = await open(body)
+    await v.ctx.grantPermissions(['clipboard-read', 'clipboard-write'])
+    await v.page.evaluate((c) => navigator.clipboard.write([new ClipboardItem(Object.fromEntries(Object.entries(c).map(([t, s]) => [t, new Blob([s], { type: t })])))]), clip)
+    return v
+  }
+  /** a command as the browser tells of one, with nothing of its own done for it */
+  const command = async (v: Viewer, inputType: string, text = '', root = '.de-pages', over?: [pa: string, from: number, to: number]) => {
+    await v.page.evaluate(
+      ([t, s, r, o]) => {
+        const dataTransfer = new DataTransfer()
+        if (s) dataTransfer.setData('text/plain', s)
+        const node = o && document.querySelector(`${r} [data-pa="${o[0]}"] [data-o]`)!.firstChild!
+        const targetRanges = node ? [new StaticRange({ startContainer: node, startOffset: o![1], endContainer: node, endOffset: o![2] })] : []
+        document.querySelector(r!)!.dispatchEvent(new InputEvent('beforeinput', { inputType: t, dataTransfer, targetRanges, bubbles: true, cancelable: true }))
+      },
+      [inputType, text, root, over ?? null] as const,
+    )
+    await v.page.waitForTimeout(250)
+  }
+
+  test('Ctrl/⌘+V: the composed text and the pasted one are both kept, in this order, and the typing goes on', async () => {
+    const v = await start(para('Alpha ') + para('Beta'))
+    await select(v, ['0', 6], ['0', 6])
+    await composing(v)
+    await paste(v)
+    expect(await shown(v)).toEqual(['Alpha kaPASTED', 'Beta'])
+    await compose(v)
+    expect(await shown(v)).toEqual(['Alpha kaPASTEDđ', 'Beta'])
+    // another paragraph is clicked: nothing is left on the page that the file does not have
+    await v.page.locator('.de-pages [data-pa="1"]').click()
+    expect(await saved(v)).toEqual(['Alpha kaPASTEDđ', 'Beta'])
+    expect(await shown(v)).toEqual(['Alpha kaPASTEDđ', 'Beta'])
+    expect(v.errors).toEqual([])
+  })
+
+  test('Undo takes the two back as it does text typed and then pasted', async () => {
+    const steps = async (input: (v: Viewer) => Promise<unknown>) => {
+      const v = await start(para('Alpha '))
+      await select(v, ['0', 6], ['0', 6])
+      await input(v)
+      await paste(v)
+      const out = [await shown(v)]
+      for (let i = 0; i < 3 && out.at(-1)![0] !== 'Alpha '; i++) {
+        await undo(v)
+        out.push(await shown(v))
+      }
+      await v.page.keyboard.press('ControlOrMeta+Shift+z')
+      await v.page.waitForTimeout(200)
+      out.push(await shown(v))
+      expect(v.errors).toEqual([])
+      return out
+    }
+    expect(await steps((v) => composing(v))).toEqual(await steps((v) => typed(v, 'ka')))
+  })
+
+  test('paragraphs and a table pasted: after the composed text, as after typed text', async () => {
+    const html = '<p>one</p><table><tr><td>cell</td></tr></table><p>two</p>'
+    const run = async (input: (v: Viewer) => Promise<unknown>) => {
+      const v = await start(para('Alpha ') + para('Beta'), { 'text/html': html, 'text/plain': 'one cell two' })
+      await select(v, ['0', 6], ['0', 6])
+      await input(v)
+      await paste(v)
+      await v.page.waitForTimeout(300)
+      expect(v.errors).toEqual([])
+      return { shown: await shown(v), saved: await saved(v) }
+    }
+    const got = await run((v) => composing(v))
+    expect(got.saved).toContain('cell')
+    expect(got.saved.join(' ')).toContain('Alpha ka')
+    expect(got).toEqual(await run((v) => typed(v, 'ka')))
+  })
+
+  test('composing over two paragraphs: the composed text takes their place, the pasted one follows it', async () => {
+    const v = await start(THREE)
+    await select(v, ['0', 2], ['1', 3])
+    await composing(v)
+    await paste(v)
+    expect(await shown(v)).toEqual(['AlkaPASTEDond line', 'Third part'])
+    expect(await saved(v)).toEqual(['AlkaPASTEDond line', 'Third part'])
+    expect(v.errors).toEqual([])
+  })
+
+  test('suggesting: both are suggestions', async () => {
+    const v = await start(para('Alpha '))
+    await v.page.getByRole('button', { name: /^Suggesting|^Track changes/ }).first().click()
+    await select(v, ['0', 6], ['0', 6])
+    await composing(v)
+    await paste(v)
+    const out = (await saved(v)).join('')
+    expect(out.replaceAll('][+', '')).toBe('Alpha [+kaPASTED]')
+    expect(v.errors).toEqual([])
+  })
+
+  test('Cut: the composed text is put in, and the clipboard is left as it is: what an input method highlights is not a selection', async () => {
+    const v = await start(para('Alpha ') + para('Beta'))
+    await select(v, ['0', 6], ['0', 6])
+    await composing(v, true)
+    await v.page.keyboard.press('ControlOrMeta+x')
+    await v.page.waitForTimeout(250)
+    expect(await shown(v)).toEqual(['Alpha ka', 'Beta'])
+    expect(await saved(v)).toEqual(['Alpha ka', 'Beta'])
+    expect(await v.page.evaluate(() => navigator.clipboard.readText())).toBe('PASTED')
+    expect(v.errors).toEqual([])
+  })
+
+  test('the other commands: each comes after the composed text', async () => {
+    const after: [string, string, string[]][] = [
+      ['insertFromDrop', ' dropped', ['Alpha ka dropped']],
+      ['insertFromYank', ' yanked', ['Alpha ka yanked']],
+      ['insertReplacementText', '!', ['Alpha ka!']],
+      ['insertParagraph', '', ['Alpha ka', '']],
+      ['insertLineBreak', '', ['Alpha ka\n']],
+      ['deleteWordBackward', '', ['Alpha ']],
+      ['historyUndo', '', ['Alpha ']],
+    ]
+    for (const [type, text, want] of after) {
+      const v = await start(para('Alpha '))
+      await select(v, ['0', 6], ['0', 6])
+      await composing(v)
+      await command(v, type, text)
+      expect([type, await lines(v)]).toEqual([type, want])
+      expect([type, (await saved(v)).map((t) => t.replaceAll('\v', '\n'))]).toEqual([type, want])
+      expect(v.errors).toEqual([])
+    }
+  })
+
+  test('a composition that does not end when the text loses the focus is put in first too', async () => {
+    const v = await start(para('Alpha '))
+    await select(v, ['0', 6], ['0', 6])
+    // (events alone: the browser composes nothing, and has nothing to end)
+    await v.page.evaluate(() => {
+      const el = document.querySelector('.de-pages')!
+      el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }))
+      el.dispatchEvent(new CompositionEvent('compositionupdate', { bubbles: true, data: 'ka' }))
+    })
+    await command(v, 'insertFromPaste', 'PASTED')
+    expect(await shown(v)).toEqual(['Alpha kaPASTED'])
+    // its end, late: nothing more
+    await v.page.evaluate(() => document.querySelector('.de-pages')!.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: 'ka' })))
+    await v.page.waitForTimeout(200)
+    expect(await saved(v)).toEqual(['Alpha kaPASTED'])
+    expect(v.errors).toEqual([])
+  })
+
+  test('in the text of a slide', async () => {
+    const v = await viewer({ src: 'samples/sample.pptx', editable: true, onSave: true })
+    await v.ctx.grantPermissions(['clipboard-read', 'clipboard-write'])
+    await v.page.locator('.de-ebar').waitFor()
+    await v.pick('Insert', 'Text box')
+    await v.page.locator('.de-txt-edit').waitFor()
+    await v.page.keyboard.press('ControlOrMeta+a')
+    await v.page.keyboard.type('Alpha ')
+    await v.page.evaluate(() => navigator.clipboard.writeText('PASTED'))
+    await composing(v)
+    await paste(v)
+    expect(await lines(v, '.de-txt-edit')).toEqual(['Alpha kaPASTED'])
+    await compose(v)
+    expect(await lines(v, '.de-txt-edit')).toEqual(['Alpha kaPASTEDđ'])
+    const { engine } = await openFile((await v.save()).bytes)
+    const slide: any = await engine.call('pptx.slide', [0])
+    const boxes = slide.els.map((e: any) => (e.text?.paras ?? []).map((p: any) => p.runs.map((r: any) => r.text).join('')).join('\n'))
+    expect(boxes).toContain('Alpha kaPASTEDđ')
+    expect(v.errors).toEqual([])
+  })
+
+  // (the place a command names is one of the page as the input method left it: the two paragraphs are one by then)
+  for (const [what, inputType, over, want] of [
+    ['a replacement in the paragraph after', 'insertReplacementText', ['2', 0, 5], ['Alpha ka line', 'Last part']],
+    ['a replacement in what was joined on', 'insertReplacementText', ['1', 7, 11], ['Alpha ka Last', 'Third part']],
+    ['a drop into the paragraph after', 'insertFromDrop', ['2', 6, 6], ['Alpha ka line', 'Third Lastpart']],
+    ['a drop into what was joined on', 'insertFromDrop', ['1', 7, 7], ['Alpha ka Lastline', 'Third part']],
+  ] as const)
+    test(`${what}, over a composition that joins two paragraphs`, async () => {
+      const v = await start(THREE)
+      await select(v, ['0', 6], ['1', 6])
+      await composing(v)
+      await command(v, inputType, 'Last', '.de-pages', [...over])
+      expect(await shown(v)).toEqual([...want])
+      expect(v.errors).toEqual([])
+    })
+})
+
+// A composition also ends from inside a script: React takes the focused text away, or makes it read-only, as it commits
+// (nothing can be drawn at once there, and React says so in the console), or the host's script moves the focus (#1160)
+describe('a composition ended by the page itself', () => {
+  const ends: [string, (v: Viewer) => Promise<unknown>][] = [
+    ['the host makes the document read-only', (v) => v.page.evaluate(() => window.__setProps({ editable: false }))],
+    ['the host gives another document', async (v) => v.page.evaluate((b) => window.__setProps({ src: new Blob([Uint8Array.from(atob(b), (c) => c.charCodeAt(0))]), name: 'other.docx' }), Buffer.from(await (await bareDocx(para('Other'))).arrayBuffer()).toString('base64'))],
+    ['a script takes the focus', (v) => v.page.evaluate(() => (document.activeElement as HTMLElement).blur())],
+  ]
+  for (const [what, end] of ends)
+    test(`${what}: no error`, async () => {
+      const v = await open(para('Alpha '))
+      await select(v, ['0', 6], ['0', 6])
+      const cdp = await v.ctx.newCDPSession(v.page)
+      await cdp.send('Input.imeSetComposition', { text: 'ka', selectionStart: 2, selectionEnd: 2 })
+      await v.page.waitForTimeout(100)
+      await end(v)
+      await v.page.waitForTimeout(500)
+      expect(v.errors).toEqual([])
+    })
 })

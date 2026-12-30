@@ -58,6 +58,15 @@ export function symbolShown(text: string, font: string): string {
   return text.replace(/[\uF020-\uF0FF]/g, (c) => glyphOf(font, c.charCodeAt(0) - 0xf000) ?? c)
 }
 
+/**
+ * The other way a symbol font's characters are stored: the ordinary letters and signs typed while the font was chosen
+ * (`a` of Symbol is α). `text` of a run set in `font`, each such character that shows as something else as the font's
+ * code for it (U+F0xx); what has no counterpart, and what is outside U+0021 to U+00FF, stays.
+ */
+export function symbolTyped(text: string, font: string): string {
+  return text.replace(/[\u0021-\u00ff]/g, (c) => ((glyphOf(font, c.charCodeAt(0)) ?? c) === c ? c : String.fromCharCode(0xf000 + c.charCodeAt(0))))
+}
+
 /** the codes the characters of a symbol font show as Unicode for, by font: the first of those that show alike */
 const CODES = new Map<string, Map<string, string>>()
 

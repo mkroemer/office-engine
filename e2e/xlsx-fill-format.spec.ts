@@ -29,7 +29,7 @@ test('Accounting: the currency sign at the left edge, the number at the right; #
   expect(cells).toEqual([{ text: ' $1,234.50 ', ...edge }, { text: ' $(5.00)', ...edge }, { text: ' $-   ', ...edge }, { text: '5', ...edge, with: '"...' }, { text: '', ...edge, with: '"***' }])
   expect(await v.shown('B1')).toMatch(/^#+$/)
   // the same on paper and in a web page of the sheet
-  const page = await v.downloadAs('Web page')
+  const page = await v.downloadAs('Web page (current sheet)')
   await v.page.setContent(page.text)
   const paper = await v.page.evaluate(() =>
     [...document.querySelectorAll('td .de-spread')].map((s) => {
@@ -50,7 +50,7 @@ test('on paper and in a web page the character is repeated inside the indent and
     'dots.xlsx',
     false,
   )
-  const page = await v.downloadAs('Web page')
+  const page = await v.downloadAs('Web page (current sheet)')
   await v.page.setContent(page.text)
   const paper = await v.page.evaluate(() =>
     [...document.querySelectorAll('td .de-spread')].map((s) => {

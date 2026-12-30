@@ -20,3 +20,10 @@ const BY_ID = new Map(TAGS.split(',').map((x) => [Number(x.split(' ')[0]), x.spl
 
 /** undefined: no language (0, 1024 "no proofing") or one not listed */
 export const langTag = (lcid: number): string | undefined => BY_ID.get(lcid)
+
+const BY_TAG = new Map([...BY_ID].map(([id, tag]) => [tag, id]))
+
+/** the language id of a language and country; of a language with a country not listed, that of its first one */
+export function lcidOf(language: string, country?: string): number | undefined {
+  return BY_TAG.get(`${language}-${country}`) ?? [...BY_ID].find(([, tag]) => tag.startsWith(`${language}-`))?.[0]
+}

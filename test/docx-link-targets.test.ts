@@ -71,6 +71,29 @@ describe('typedHref', () => {
     for (const s of ['a.', 'a-', 'a@', 'a ', 'a\u3002', '\u0308.']) typedHref(s.repeat(100_000) + '!')
     expect(performance.now() - from).toBeLessThan(1000)
   })
+
+  test('a folder whose name ends in a number is no host; four numbers are one', () => {
+    for (const name of ['v1.2/plan.docx', 'v1.2', '1.2/plan.docx', 'plan-2.0/a b.pdf', '1.2.3/x', '1.2.3.4.5/x', 'v1.2\\plan.docx']) expect(typedHref(name)).toBe(name.replace('\\', '/').replace(' ', '%20'))
+    for (const host of ['1.2.3.4', '10.0.0.1/a', '10.0.0.1:80/a', 'a2.example/x', 'v1.2.example']) expect(typedHref(host)).toBe('https://' + host)
+    for (const s of ['1.', '.1', 'a.1', '1']) typedHref(s.repeat(100_000) + '!')
+  })
+
+  test('edited from the target of a file it stays in its folder, though that reads as a host', () => {
+    expect(typedHref('files.old/report2.xlsx', 'files.old/report.xlsx')).toBe('files.old/report2.xlsx')
+    expect(typedHref('files.old/sub/my report.xlsx', 'files.old/report.xlsx')).toBe('files.old/sub/my%20report.xlsx')
+    // (another folder, an address that is one, a link that was none of a file: as typed)
+    expect(typedHref('site.test/report.xlsx', 'files.old/report.xlsx')).toBe('https://site.test/report.xlsx')
+    expect(typedHref('https://files.old/x', 'files.old/report.xlsx')).toBe('https://files.old/x')
+    for (const was of ['https://files.old/x', '#files.old/x', 'mailto:a@files.old', '']) expect(typedHref('files.old/x', was)).toBe('https://files.old/x')
+  })
+
+  test('an address has no spaces; a phone number keeps them', () => {
+    expect(typedHref('https://site.test/my page')).toBe('https://site.test/my%20page')
+    expect(typedHref('site.test/my page')).toBe('https://site.test/my%20page')
+    expect(typedHref('ann@site.test?subject=two words')).toBe('mailto:ann@site.test?subject=two%20words')
+    expect(typedHref('mailto:ann@site.test?subject=two words')).toBe('mailto:ann@site.test?subject=two%20words')
+    expect(typedHref('tel:+1 555 01')).toBe('tel:+1 555 01')
+  })
 })
 
 describe('a link put in a document', () => {

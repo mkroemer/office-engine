@@ -14,6 +14,7 @@ import { DocumentClient } from '../src/core/worker/client'
 import { paraSpec } from '../src/core/docx/spec'
 import { opEnter, opInsert } from '../src/react/edit/input'
 import { plen, runsText, type RRun } from '../src/react/edit/rich'
+import { bareDocx, para } from './docx-builder'
 
 const SAMPLE = `${import.meta.dir}/../playground/public/samples/sample.docx`
 const upload = () => Bun.file(SAMPLE) as unknown as Blob
@@ -236,4 +237,24 @@ describe('DOCX snapshots', () => {
       x.client.destroy()
     }
   }, 60_000)
+})
+
+test('of a copied table that was pasted: with its lines', async () => {
+  const cell = `<w:tc><w:tcPr><w:tcBorders><w:top w:val="single" w:sz="12"/></w:tcBorders></w:tcPr>${para('x')}</w:tc>`
+  const file = await bareDocx(`${para('one')}<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr>${cell}</w:tr></w:tbl>${para('two')}`)
+  const hub = new CollabHub()
+  const a = await join(hub, 'Ann', 0, file)
+  const ed = a.host.editor
+  const data = new Map<string, string>()
+  const dt = { files: [], setData: (t: string, v: string) => data.set(t, v), getData: (t: string) => data.get(t) ?? '' } as unknown as DataTransfer
+  ed.copy({ a: { pa: '0', o: 0 }, f: { pa: '2', o: 3 } }, dt, false)
+  ed.pasteRich({ a: { pa: '2', o: 3 }, f: { pa: '2', o: 3 } }, dt)
+  await settle([a.collab])
+  const fresh = () => DocumentClient.open(file, { worker: false })
+  const server = await fresh()
+  await compact(server, { batches: hub.rooms.get('d')!.log, fresh })
+  expect(await server.direct('collab.digest')).toBe(await fingerprint(a))
+  server.destroy()
+  a.collab.close()
+  a.client.destroy()
 })

@@ -56,6 +56,8 @@ const ALGN: Record<string, string> = dict({ left: 'l', right: 'r', center: 'ctr'
 const ANCHOR = ['t', 'ctr', 'b', 't']
 const U: Record<string, string> = dict({ single: 'sng', double: 'dbl', wave: 'wavy', none: 'none' })
 const POLYGON: Record<number, string> = { 3: 'triangle', 4: 'diamond', 5: 'pentagon', 6: 'hexagon', 7: 'heptagon', 8: 'octagon', 10: 'decagon', 12: 'dodecagon' }
+/** corners of a polygon or points of a star that are drawn: past it, it is a circle to the eye */
+const MAX_CORNERS = 100
 
 /** frame of a drawable (pt) */
 interface Frame {
@@ -221,6 +223,21 @@ function geometry(src: Msg | undefined, w: number, h: number): Geometry {
     flipV,
   })
   if (!src) return prst('rect')
+  /** a regular polygon, or with `inner` (a share of the radius) a star, of `n` corners that fill the frame: what DrawingML has no name for */
+  const regular = (n: number, inner?: number): Geometry => {
+    const k = inner === undefined ? n : 2 * n
+    const at = Array.from({ length: k }, (_, i) => {
+      const r = inner !== undefined && i % 2 ? inner : 1
+      const a = (i / k) * 2 * Math.PI - Math.PI / 2
+      return [r * Math.cos(a), r * Math.sin(a)]
+    })
+    const xs = at.map((p) => p[0])
+    const ys = at.map((p) => p[1])
+    const [x0, y0] = [Math.min(...xs), Math.min(...ys)]
+    const [sx, sy] = [w / (Math.max(...xs) - x0), h / (Math.max(...ys) - y0)]
+    const d = at.map(([x, y], i) => `<a:${i ? 'lnTo' : 'moveTo'}><a:pt x="${emu((x - x0) * sx)}" y="${emu((y - y0) * sy)}"/></a:${i ? 'lnTo' : 'moveTo'}>`).join('')
+    return custom({ d: d + '<a:close/>', closed: true }, w, h)
+  }
   const scalar = src.msg(4)
   if (scalar) {
     const v = scalar.float(2) ?? 0
@@ -229,8 +246,11 @@ function geometry(src: Msg | undefined, w: number, h: number): Geometry {
         const r = Math.min(50000, Math.round((Math.max(0, v) / Math.max(1, Math.min(w, h))) * 100000))
         return r ? prst('roundRect', `<a:gd name="adj" fmla="val ${r}"/>`) : prst('rect')
       }
-      case 1:
-        return prst(POLYGON[Math.round(v)] ?? 'ellipse')
+      case 1: {
+        const n = Math.round(v)
+        if (POLYGON[n]) return prst(POLYGON[n])
+        return n > 2 && n <= MAX_CORNERS ? regular(n) : prst('ellipse')
+      }
       case 2:
         return prst('chevron')
     }
@@ -238,6 +258,12 @@ function geometry(src: Msg | undefined, w: number, h: number): Geometry {
   const point = src.msg(3)
   if (point) {
     const t = point.u(1) ?? 0
+    if (t === 100) {
+      // a star's point says how many it has, and how far in its inner corners are
+      const n = Math.round(point.msg(2)?.float(1) ?? 5)
+      const inner = point.msg(2)?.float(2) ?? 0
+      if (n !== 5 && n > 2 && n <= MAX_CORNERS) return regular(n, inner > 0 && inner < 1 ? inner : 0.5)
+    }
     return prst(t === 0 ? 'leftArrow' : t === 1 ? 'rightArrow' : t === 10 ? 'leftRightArrow' : t === 100 ? 'star5' : 'plus')
   }
   if (src.msg(6)) return prst('wedgeRoundRectCallout')
@@ -313,6 +339,8 @@ export class KeynoteConverter {
   /** the drawables being drawn, one inside the other: one of them inside itself is not drawn again */
   private open = new Set<number>()
   private slideIndex = 0
+  /** the number that slide shows: skipped slides are not counted */
+  private slideNo = 1
 
   constructor(private pkg: IworkPackage) {
     this.st = new IworkStyles(pkg)
@@ -382,7 +410,10 @@ export class KeynoteConverter {
     const m = this.pkg.get(id)
     if (!m || !(type === NUMBER_ATTACHMENT || (type !== undefined && TEXTUAL_ATTACHMENT.has(type)))) return ''
     if ((m.msg(1)?.u(2) ?? m.u(2)) !== 0) return ''
-    const n = this.slideIndex + 1
+    const n = this.slideNo
+    // a slide number field counts every slide of a PowerPoint file: after a skipped one, the number is written as it is
+    // (not on a layout, which many slides show)
+    if (n !== this.slideIndex + 1 && this.part.path.includes('/slides/')) return `<a:r>${rPr}<a:t>${n}</a:t></a:r>`
     return `<a:fld id="{5C2D6F14-7E0B-4C3A-9D1E-${String(n).padStart(12, '0')}}" type="slidenum">${rPr}<a:t>${n}</a:t></a:fld>`
   }
 
@@ -500,7 +531,7 @@ export class KeynoteConverter {
     box.flipV = geom.flipV
     const ln = lineXml(line, { head: shapeArchive.msg(4), tail: shapeArchive.msg(5) })
     const body = storage !== undefined ? this.storage(storage, { baseStyle: paraStyle }) : ''
-    const textOk = /<a:(r|fld)>/.test(body)
+    const textOk = /<a:(r|fld)[ >]/.test(body)
     // a box sized by its text is placed by the point its text is aligned to (center, right / bottom edge)
     if (textOk && !(f.flags & 1)) {
       const s = this.pkg.get(storage)
@@ -561,7 +592,7 @@ export class KeynoteConverter {
 
   /**
    * A group: children are drawn at their own place. Their frames are in the group's coordinates when they fall
-   * inside the group's size but not inside its frame on the slide.
+   * inside the group's size but not inside its frame on the slide. A turned group is written as a group, turned.
    */
   private group(m: Msg, offset: { x: number; y: number }): string {
     const f = frameOf(m.msg(1))
@@ -572,7 +603,16 @@ export class KeynoteConverter {
     const inside = (ox: number, oy: number) => frames.every((c) => !c || (c.x >= ox - 1 && c.y >= oy - 1 && c.x + c.w <= ox + f.w + 1 && c.y + c.h <= oy + f.h + 1))
     const relative = !inside(f.x, f.y) && inside(0, 0)
     const at = relative ? { x: offset.x + f.x, y: offset.y + f.y } : offset
-    return kids.map((k) => this.drawable(k, at)).join('')
+    // (its number before its children's)
+    const nv = f.rot && f.w && f.h ? this.nv('GrpSp', 'Group', '<p:cNvGrpSpPr/>') : ''
+    const xml = kids.map((k) => this.drawable(k, at)).join('')
+    return nv && xml ? this.turned(nv, { ...f, x: offset.x + f.x, y: offset.y + f.y }, xml) : xml
+  }
+
+  /** a group turned as DrawingML says it: on the group, about its middle, over children at their places before the turn */
+  private turned(nv: string, f: Frame, xml: string): string {
+    const at = (off: string, ext: string) => `<a:${off} x="${emu(f.x)}" y="${emu(f.y)}"/><a:${ext} cx="${emu(f.w)}" cy="${emu(f.h)}"/>`
+    return `<p:grpSp>${nv}<p:grpSpPr><a:xfrm rot="${Math.round(f.rot * 60000)}">${at('off', 'ext')}${at('chOff', 'chExt')}</a:xfrm></p:grpSpPr>${xml}</p:grpSp>`
   }
 
   private cellFill(id: number | undefined): string | undefined {
@@ -727,6 +767,7 @@ export class KeynoteConverter {
     const presRels = new Part('ppt/presentation.xml')
     presRels.rel('slideMaster', 'slideMasters/slideMaster1.xml')
     let sldIds = ''
+    let shown = 0
     slides.forEach(({ slide: slideId, hidden }, k) => {
       const slide = pkg.get(slideId)!
       const masterId = slide.ref(17)
@@ -736,6 +777,8 @@ export class KeynoteConverter {
       this.part = part
       this.ids = 1
       this.slideIndex = k
+      this.slideNo = shown + 1
+      if (!hidden) shown++
       const bg = this.background(slide, pkg.get(masterId))
       const shapes = this.order(slide).map((d) => this.drawable(d)).join('')
       pack.addPart(part, pmlSlideXml(shapes, { bg, hidden }), `${PML_CT}.slide+xml`, true)

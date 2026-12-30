@@ -506,3 +506,44 @@ describe('a row that starts after the first column keeps its cells in their colu
     expect(docxBodyHtml(st.blocks)).toMatch(/<tr><td><\/td><td[^>]*>e<\/td>[\s\S]*<tr><td colspan="2"><\/td><td[^>]*>i<\/td>/)
   })
 })
+
+describe('a row that ends before the last column adds up to the grid (#744)', () => {
+  const cell = (text: string) => `<w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr>${para(text)}</w:tc>`
+  const short = (n: number) => `<w:trPr><w:gridAfter w:val="${n}"/><w:wAfter w:w="${n * 2000}" w:type="dxa"/></w:trPr>`
+  const tbl = (cols: number, ...rows: string[]) => `<w:tbl><w:tblPr/><w:tblGrid>${'<w:gridCol w:w="2000"/>'.repeat(cols)}</w:tblGrid>${rows.map((r) => `<w:tr>${r}</w:tr>`).join('')}</w:tbl>`
+  /** A1 B1 C1 / A2 B2 C2 / A3 B3 _ */
+  const steps = () => file(tbl(3, cell('A1') + cell('B1') + cell('C1'), cell('A2') + cell('B2') + cell('C2'), short(1) + cell('A3') + cell('B3')))
+  /** of each row in the file: its cells and the columns it says it leaves out, `cells+left out` */
+  const rows = async (d: Doc) => {
+    const xml = await xmlOf(await d.client.call('save'))
+    return [...xml.matchAll(/<w:tr>.*?<\/w:tr>/g)].map(([tr]) => `${tr.match(/<w:tc>/g)!.length}+${/gridAfter w:val="(\d+)"/.exec(tr)?.[1] ?? 0}`)
+  }
+  const widths = async (d: Doc) => [...(await xmlOf(await d.client.call('save'))).matchAll(/<w:wAfter w:w="(\d+)"/g)].map((m) => Number(m[1]))
+
+  // [the cell of the caret, the command, the rows of the file, the widths they leave out]
+  for (const [name, at, kind, want, wide] of [
+    ['the last column deleted', [0, 2], 'delCol', ['2+0', '2+0', '2+0'], []],
+    ['the first column deleted', [0, 0], 'delCol', ['2+0', '2+0', '1+1'], [3000]],
+    ['a column left of the last', [0, 2], 'colLeft', ['4+0', '4+0', '3+1'], [1500]],
+    ['a column right of the last', [0, 2], 'colRight', ['4+0', '4+0', '3+1'], [1500]],
+    ['a row below the short one', [2, 0], 'rowBelow', ['3+0', '3+0', '2+1', '2+1'], [2000, 2000]],
+  ] as [string, [number, number], Parameters<Doc['ed']['tableOp']>[0], string[], number[]][]) test(name, async () => {
+    const d = await open(await steps())
+    op(d, at, kind)
+    await settle(d)
+    expect(await rows(d)).toEqual(want)
+    expect(await widths(d)).toEqual(wide)
+    d.ed.undo()
+    await settle(d)
+    expect(await rows(d)).toEqual(['3+0', '3+0', '2+1'])
+    expect(await widths(d)).toEqual([2000])
+  })
+
+  test('two columns left out, one of them deleted', async () => {
+    const d = await open(await file(tbl(3, cell('a') + cell('b') + cell('c'), short(2) + cell('d'))))
+    op(d, [0, 2], 'delCol')
+    await settle(d)
+    expect(await rows(d)).toEqual(['2+0', '1+1'])
+    expect(grid(await reopened(d))).toEqual(['0,0 a', '0,1 b', '1,0 d'])
+  })
+})

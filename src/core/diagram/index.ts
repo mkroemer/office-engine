@@ -40,6 +40,9 @@ export const FENCE_LANG: Record<string, DiagramLang> = dict({
 
 export const DIAGRAM_NAME: Record<DiagramLang, string> = { mermaid: 'Mermaid', plantuml: 'PlantUML', graphviz: 'Graphviz' }
 
+/** the words that stand for a diagram's picture, with the lines it says it lacks */
+export const diagramAlt = (lang: DiagramLang, image: Rendered): string => `${DIAGRAM_NAME[lang]} diagram${image.note ? `. ${image.note}` : ''}`
+
 /** a Mermaid header line: the diagram keyword alone (prose that starts with "pie" or "timeline" is not one) */
 const MERMAID_START =
   /^(?:(?:graph|flowchart)(?:\s+(?:TB|TD|BT|RL|LR))?\s*(?:;.*)?|(?:sequenceDiagram|classDiagram(?:-v2)?|stateDiagram(?:-v2)?|erDiagram|gantt|mindmap|journey|gitGraph|timeline|quadrantChart|requirementDiagram|C4Context|C4Container|C4Component|C4Dynamic|C4Deployment|sankey-beta|xychart-beta|block-beta|packet-beta|kanban|architecture-beta)\s*|pie(?:\s+showData)?(?:\s+title\s+.*)?\s*)$/

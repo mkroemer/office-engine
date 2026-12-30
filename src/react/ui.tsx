@@ -2,7 +2,8 @@ import { createContext, useContext, useLayoutEffect, useMemo, useRef, type Compo
 import type { DropOption, IconName, Icons } from './edit/Toolbar'
 import { IconsProvider } from './edit/Toolbar'
 import { isTextEntry } from './common/hooks'
-import { StringsProvider, type Locale, type StringsOverride } from './strings'
+import { langOf, StringsProvider, useStrings, type Locale, type StringsOverride } from './strings'
+import { isElement, focused } from './common/dom'
 
 /**
  * A toolbar button. `onMouseDown` must reach the rendered element: it prevents the default so the document keeps
@@ -150,7 +151,7 @@ export function focusElsewhere(el: Element): boolean {
 function useDialogFocus(back: RefObject<HTMLDivElement | null>, unasked?: boolean) {
   // what has the focus as the dialog is first drawn: before a field of it takes it
   const before = useRef<Element | null | undefined>(undefined)
-  if (before.current === undefined) before.current = typeof document === 'undefined' ? null : document.activeElement
+  if (before.current === undefined) before.current = typeof document === 'undefined' ? null : focused()
   const activeIn = (el: Element) => (el.getRootNode() as Document | ShadowRoot).activeElement
   const enter = () => {
     const el = back.current
@@ -182,7 +183,7 @@ function useDialogFocus(back: RefObject<HTMLDivElement | null>, unasked?: boolea
         if (!root?.isConnected || focusElsewhere(root)) return
         const was = before.current
         // (inside a shadow root the page only knows the host: the document is looked for instead)
-        const opener = was instanceof HTMLElement && was.isConnected && root.contains(was) ? was : null
+        const opener = isElement(was) && was.isConnected && root.contains(was) ? (was as HTMLElement) : null
         const doc = (q: string) => root.querySelector<HTMLElement>(q)
         for (const to of [opener, doc('.de-pages[contenteditable="true"]'), doc('.de-grid'), doc('.de-scroll'), root]) {
           if (!to) continue
@@ -264,6 +265,7 @@ export interface BuiltinDialogProps extends DialogProps {
 }
 
 export function DefaultDialog(props: BuiltinDialogProps) {
+  const lang = langOf(useStrings())
   const body = (
     <>
       <div className="de-dialog-title">{props.title}</div>
@@ -289,6 +291,7 @@ export function DefaultDialog(props: BuiltinDialogProps) {
     props.onSubmit?.()
   }
   const box = {
+    lang,
     className: props.className ? `de-dialog ${props.className}` : 'de-dialog',
     role: props.kind === 'alert' ? 'alertdialog' : 'dialog',
     'aria-modal': true,
@@ -310,8 +313,9 @@ export function DefaultDialog(props: BuiltinDialogProps) {
 }
 
 export function DefaultToast({ text }: ToastProps) {
+  const lang = langOf(useStrings())
   return (
-    <div className="de-toast" role="status">
+    <div className="de-toast" role="status" lang={lang}>
       {text}
     </div>
   )

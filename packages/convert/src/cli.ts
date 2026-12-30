@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 /** office-convert: converts files on the command line, or runs the HTTP service (`office-convert serve`). */
-import { closeSync, constants, createReadStream, existsSync, fstatSync, ftruncateSync, openSync, readFileSync, statSync, writeSync, type Stats } from 'node:fs'
+import { closeSync, constants, createReadStream, existsSync, fstatSync, ftruncateSync, mkdirSync, openSync, readFileSync, statSync, writeSync, type Stats } from 'node:fs'
 import { availableParallelism } from 'node:os'
-import { basename, delimiter, dirname, extname, join, resolve } from 'node:path'
+import { basename, delimiter, dirname, extname, join, resolve, sep } from 'node:path'
 import { parseArgs } from 'node:util'
 import pkg from '../package.json' with { type: 'json' }
-import { pageRanges, targetOf, zoneOf, type Target } from './convert'
+import { pageRanges, TARGETS, targetOf, zoneOf, type Target } from './convert'
 import { findFonts, systemFontDirs } from './fonts'
 import { Converter } from './pool'
 import { createHandler } from './server'
@@ -21,7 +21,8 @@ Usage:
 Options:
   -t, --to <format>     docx, xlsx, pptx, pdf, txt, md, html, csv, tsv
                         (default: the Office format the file opens as: .doc → .docx, .csv → .xlsx)
-  -o, --out <path>      the output file (one input; - for stdout) or an existing directory
+  -o, --out <path>      the output file (one input; - for stdout) or a directory: one that exists, or a path
+                        that ends in /, which is made
       --name <name>     the name of the file read from stdin (-): its extension tells text formats
       --sheet <n|name>  CSV / TSV: the sheet written (default: the one the file was saved on);
                         PDF: the one sheet written (default: all but the hidden ones)
@@ -137,20 +138,33 @@ async function convertFiles() {
   let inputs = positionals
   let out = o.out
   let to: Target | undefined
-  if (o.to) to = targetOf(o.to) ?? fail(`Unknown format “${o.to}”: docx, xlsx, pptx, pdf, txt, md, html, csv, tsv`)
+  const formats = TARGETS.join(', ')
+  if (o.to) to = targetOf(o.to) ?? fail(`Unknown format “${o.to}”: ${formats}`)
+  /** an output's extension that cannot be written: a file of another format would be written under it */
+  const unwritable = (path: string) => `${path}: a ${extname(path)} file cannot be written. The formats that can: ${formats} (or name one with --to)`
   // office-convert in.doc out.docx: a second name with a format's extension is the output, when it is no file yet; one that
   // is a file is an input, but not with --force, where writing it may have been meant
-  if (!out && !to && inputs.length === 2 && targetOf(extname(inputs[1]))) {
-    if (!existsSync(inputs[1])) {
+  if (!out && !to && inputs.length === 2 && inputs[1] !== '-' && extname(inputs[1])) {
+    if (!targetOf(extname(inputs[1]))) {
+      // an output of a format that cannot be written (result.odt), or an input that is not there: nothing is written for a
+      // guess at which, so no n.docx turns up where result.odt was asked for
+      if (!existsSync(inputs[1])) fail(`${unwritable(inputs[1])}. No such input file either`)
+    } else if (!existsSync(inputs[1])) {
       out = inputs[1]
       inputs = [inputs[0]]
     } else if (o.force) fail(`${inputs[1]} exists: give --out ${inputs[1]} to write it, or --to / --out <directory> to convert both files`)
   }
   if (!inputs.length) fail(`No file given\n\n${USAGE}`)
-  const outDir = out && out !== '-' && existsSync(out) && statSync(out).isDirectory() ? out : undefined
+  // a path that ends in a separator says a directory, also one that is not there yet
+  const saysDir = !!out && (out.endsWith('/') || out.endsWith(sep))
+  if (saysDir) {
+    const at = resolve(out!)
+    if (existsSync(at) && !statSync(at).isDirectory()) fail(`${out} is not a directory`)
+  }
+  const outDir = out && out !== '-' && (saysDir || (existsSync(out) && statSync(out).isDirectory())) ? out : undefined
   if (out && !outDir && inputs.length > 1) fail('--out names a file, but there are several inputs: give a directory')
   // the output's extension is the format, when --to does not say
-  if (out && !outDir && out !== '-' && !to) to = targetOf(extname(out)) ?? undefined
+  if (out && !outDir && out !== '-' && !to && extname(out)) to = targetOf(extname(out)) ?? fail(unwritable(out))
   const maxBytes = num(o['max-size'], undefined, 100, '--max-size') * 1024 * 1024
   const tooBig = () => new Error(`larger than ${maxBytes / 1024 / 1024} MB (--max-size)`)
   // (no byte budget: as many files are read as there are threads, each within --max-size)
@@ -206,6 +220,7 @@ async function convertFiles() {
     claimed.set(resolve(dest), input)
     // without --force, the file is created only when there is none (a link left in its place included); with it, the file
     // opened is checked before anything in it is replaced, so it is not one of the inputs whatever its name
+    makeDir(dirname(dest))
     const fd = openSync(dest, o.force ? constants.O_WRONLY | constants.O_CREAT : 'wx')
     try {
       if (inputIds.has(idOf(fstatSync(fd)))) throw new Error(`${dest} is one of the inputs: give --out or --to`)
@@ -236,6 +251,18 @@ async function convertFiles() {
   await converter.close()
   // (not process.exit: what is still going to stdout is written first)
   process.exitCode = failed ? 1 : 0
+}
+
+/** the folder an output goes into, made where it is not there; a file in its place is said to be one */
+function makeDir(dir: string): void {
+  try {
+    mkdirSync(dir, { recursive: true })
+  } catch (e) {
+    let at = dir
+    while (!existsSync(at) && dirname(at) !== at) at = dirname(at)
+    if (existsSync(at) && !statSync(at).isDirectory()) throw new Error(`${at} is not a folder`)
+    throw e
+  }
 }
 
 /** a stream read whole, refused past `max` bytes as soon as it gets there */

@@ -1,3 +1,4 @@
+import { isHidden } from '../../core/docx/table-look'
 import type { Block, Paragraph, Table, TableCell, TableRow } from '../../core/docx/types'
 
 export interface GridCell {
@@ -75,17 +76,40 @@ export function gapsOf(t: Table): Gap[][] {
 export type NewPara = (template: TableCell) => Paragraph
 
 function blankCell(tpl: TableCell, mk: NewPara, colSpan = 1): TableCell {
-  return { ...tpl, blocks: [mk(tpl)], colSpan, rowSpan: 1, made: true }
+  return { ...tpl, blocks: [mk(tpl)], colSpan, rowSpan: 1, made: true, tc: undefined }
 }
 
-function scaleCols(cols: number[], total: number): number[] {
+export function scaleCols(cols: number[], total: number): number[] {
   const sum = cols.reduce((a, b) => a + b, 0) || 1
   return cols.map((w) => +((w * total) / sum).toFixed(2))
 }
 
+/**
+ * A row that was shown stays so: one the file hides is, for a merged cell that begins in it (see `isHidden`), and it is no
+ * longer hidden once that cell is split, or taken out, with text still in it. `rows`: those of `t`, changed.
+ */
+export function keepShown(t: Table, rows: TableRow[]) {
+  rows.forEach((r, i) => {
+    if (isHidden(r) && !isHidden(t.rows[i])) r.hidden = false
+  })
+}
+
+/**
+ * Where a row put in at row `ri` goes. Below it, that is after the hidden rows a merged cell goes on in: the cell is seen
+ * to end above them, and would take the new row in.
+ */
+export function newRowAt(t: Table, ri: number, below: boolean): number {
+  if (!below) return ri
+  let to = ri + 1
+  if (!t.rows[to] || !isHidden(t.rows[to])) return to
+  const { cells } = gridOf(t)
+  while (t.rows[to] && isHidden(t.rows[to]) && cells.some((c) => c.ri < to && c.ri + c.cell.rowSpan > to)) to++
+  return to
+}
+
 export function insertRow(t: Table, ri: number, below: boolean, mk: NewPara): Table {
   const { cells, nCols, at } = gridOf(t)
-  const target = below ? ri + 1 : ri
+  const target = newRowAt(t, ri, below)
   const rows = t.rows.map((r) => ({ ...r, cells: [...r.cells] }))
   const newCells: TableCell[] = []
   /** the columns the new row leaves out before its first cell */
@@ -109,14 +133,18 @@ export function insertRow(t: Table, ri: number, below: boolean, mk: NewPara): Ta
     } else {
       if (newCells.length) for (const [, n] of holes) newCells.push(blankCell(above.cell, mk, n))
       holes = []
-      newCells.push(blankCell(above.cell, mk, above.cell.colSpan))
+      // (a column put in, or deleted, as a tracked change is so in the new row too)
+      const { tc } = above.cell
+      const all = tc && cells.every((c) => c.g + c.cell.colSpan <= g || c.g >= g + above.cell.colSpan || c.cell.tc?.k === tc.k)
+      newCells.push({ ...blankCell(above.cell, mk, above.cell.colSpan), ...(all ? { tc } : {}) })
     }
     g += above.cell.colSpan
   }
-  void cells
   const tplRow = t.rows[ri]
   // (a new row is not the deleted one it stands beside)
-  const row: TableRow = { ...tplRow, ...(tplRow.before !== undefined ? { before } : {}), cells: newCells, del: undefined, made: true }
+  const row: TableRow = { ...tplRow, ...(tplRow.before !== undefined ? { before } : {}), cells: newCells, tc: undefined, made: true }
+  // (nor a hidden one: one that is shown for its merged cell, see `isHidden`)
+  if (row.hidden) row.hidden = false
   rows.splice(target, 0, row)
   return { ...t, rows }
 }
@@ -141,14 +169,24 @@ export function deleteRow(t: Table, ri: number, mk: NewPara): Table | null {
   for (const c of cells) {
     if (c.ri < ri && c.ri + spanOf(c) > ri) rows[c.ri].cells[c.ci] = { ...rows[c.ri].cells[c.ci], rowSpan: spanOf(c) - 1 }
   }
-  // a merged cell that starts in the row goes on in the next one (alone there when one row of it is left): else that row loses its column
-  const next = ri + 1
+  // a merged cell that starts in the row goes on in the next one that is shown (alone there when one row of it is left),
+  // with an empty cell in each hidden row before that: else those rows lose their column. Where none of the others is
+  // shown the cell was in this row alone, for who sees the page: it goes with it
   const starts = cells.filter((c) => c.ri === ri && spanOf(c) > 1).sort((a, b) => b.g - a.g)
+  const own: GridCell[][] = rows.map(() => [])
+  if (starts.length) for (const c of cells) own[c.ri].push(c)
   for (const c of starts) {
-    const before = cells.filter((x) => x.ri === next && x.g < c.g).length
-    const cell = { ...c.cell, rowSpan: spanOf(c) - 1 }
-    rows[next].cells.splice(before, 0, cell, ...fillBefore(rows[next], c.g, cell, cells.filter((x) => x.ri < ri && x.ri + x.cell.rowSpan > next), mk))
+    const end = ri + spanOf(c)
+    for (let next = ri + 1; next < end; next++) {
+      const seen = !isHidden(t.rows[next])
+      const cell = seen ? { ...c.cell, rowSpan: end - next } : blankCell(c.cell, mk, c.cell.colSpan)
+      const before = own[next].filter((x) => x.g < c.g).length
+      const over = rows[next].before ? cells.filter((x) => x.ri < ri && x.ri + x.cell.rowSpan > next) : []
+      rows[next].cells.splice(before, 0, cell, ...fillBefore(rows[next], c.g, cell, over, mk))
+      if (seen) break
+    }
   }
+  keepShown(t, rows)
   rows.splice(ri, 1)
   return { ...t, rows }
 }
@@ -201,6 +239,7 @@ export function deleteCol(t: Table, g: number): Table | null {
       return rowSpan === c.rowSpan ? c : { ...c, rowSpan }
     })
   })
+  keepShown(t, rows)
   const left = rows.filter((r) => r.cells.length)
   // (short rows: no cell stood in another column)
   if (!left.length) return null
@@ -248,19 +287,64 @@ export interface CellSeed {
   blocks: Block[]
   colSpan: number
   rowSpan: number
+  /** the cell's own background */
+  fill?: string
+}
+
+/**
+ * The widths (pt) of `n` columns that take `width` together, from those a pasted table gives its own: a column without
+ * one gets an equal share of what the others leave (or, when they leave too little, as much as they have on average).
+ */
+export function shareWidth(n: number, width: number, said: { pt?: number; part?: number }[] = []): number[] {
+  const given = Array.from({ length: n }, (_, i) => said[i]?.pt ?? (said[i]?.part ?? 0) * width)
+  const none = given.filter((w) => !w).length
+  if (none === n) return new Array(n).fill(+(width / n).toFixed(2))
+  const sum = given.reduce((a, b) => a + b, 0)
+  const rest = none && width - sum >= none * LEAST ? (width - sum) / none : sum / Math.max(1, n - none)
+  const all = given.map((w) => w || rest)
+  const total = all.reduce((a, b) => a + b, 0)
+  // (no column too narrow for a letter, the others giving what it lacks)
+  const least = Math.min(LEAST, width / n)
+  const wide = all.map((w) => Math.max(least, (w * width) / total))
+  const over = wide.reduce((a, b) => a + b, 0) - width
+  const room = wide.reduce((a, w) => a + w - least, 0)
+  return wide.map((w) => +(w - (over > 0 && room > 0 ? (over * (w - least)) / room : 0)).toFixed(2))
+}
+
+/** pt a column of a pasted table has at least, where there is room */
+const LEAST = 18
+
+/** every cell of `rows` (as HTML has them) with the column it starts in */
+export function placedCells<C extends { colSpan: number; rowSpan: number }>(rows: C[][], each: (cell: C, column: number) => void) {
+  const taken: boolean[][] = []
+  rows.forEach((row, r) => {
+    let g = 0
+    for (const c of row) {
+      while (taken[r]?.[g]) g++
+      for (let y = r; y < Math.min(rows.length, r + c.rowSpan); y++) for (let x = g; x < g + c.colSpan; x++) (taken[y] ??= [])[x] = true
+      each(c, g)
+      g += c.colSpan
+    }
+  })
+}
+
+/** how many columns `rows` are: a row with fewer cells than another can reach further, beside a cell from above (a column span alone does not) */
+export function columnsIn(rows: { colSpan: number; rowSpan: number }[][]): number {
+  let n = Math.max(1, ...rows.map((row) => row.reduce((sum, c) => sum + c.colSpan, 0)))
+  placedCells(rows, (_, g) => (n = Math.max(n, g + 1)))
+  return n
 }
 
 /**
  * A table from rows of cells as HTML has them (a cell with a row span is left out of the rows it covers; short rows are
- * filled up with empty cells), `width` pt wide, with the grid of a table the toolbar inserts.
+ * filled up with empty cells), `width` pt wide, with the grid of a table the toolbar inserts; `said`: what its columns say of their widths.
  */
-export function tableFromRows(seeds: CellSeed[][], width: number, mk: () => Paragraph): Table {
+export function tableFromRows(seeds: CellSeed[][], width: number, mk: () => Paragraph, said?: { pt?: number; part?: number }[]): Table {
   const border = '0.5pt solid #000000'
   const occ: boolean[][] = []
   const rows: Table['rows'] = []
-  let nCols = 1
-  for (const row of seeds) nCols = Math.max(nCols, row.reduce((n, c) => n + c.colSpan, 0))
-  const cell = (c: CellSeed): TableCell => ({ blocks: c.blocks.length ? c.blocks : [mk()], colSpan: c.colSpan, rowSpan: c.rowSpan, borders: { t: border, r: border, b: border, l: border }, pad: [0, 5.4, 0, 5.4] })
+  const nCols = columnsIn(seeds)
+  const cell = (c: CellSeed): TableCell => ({ blocks: c.blocks.length ? c.blocks : [mk()], colSpan: c.colSpan, rowSpan: c.rowSpan, borders: { t: border, r: border, b: border, l: border }, pad: [0, 5.4, 0, 5.4], ...(c.fill ? { shd: c.fill, set: { shd: true } } : {}) })
   seeds.forEach((row, ri) => {
     const cells: TableCell[] = []
     let g = 0
@@ -282,8 +366,7 @@ export function tableFromRows(seeds: CellSeed[][], width: number, mk: () => Para
     }
     rows.push({ cells })
   })
-  const w = +(width / nCols).toFixed(2)
-  return { t: 'tbl', cols: new Array(nCols).fill(w), rows }
+  return { t: 'tbl', cols: shareWidth(nCols, width, said), rows }
 }
 
 /** the most columns a table of Word has */
@@ -293,6 +376,7 @@ const MOST_COLUMNS = 63
  * `t` with the cells of `seeds` (rows of cells as HTML has them) in place of what its cells hold, the first in the cell
  * at column `g0` of row `r0`. Rows it has too few of are added at its end, columns at its right, its width kept. All that
  * lands in a merged cell is in that one, in reading order; what lands where a row has no cell, in the one beside it.
+ * Hidden rows are passed over: nothing goes into them, and they do not count.
  * `put` gives what a cell holds from now on (nothing lands in it: an empty list); `at` is the last cell of the block.
  * Null: more columns than a table can have.
  */
@@ -318,20 +402,27 @@ export function fillCells(t: Table, r0: number, g0: number, seeds: CellSeed[][],
   if (!wide || g0 + wide > MOST_COLUMNS) return null
   let next = t
   for (let n = gridOf(next).nCols; n < g0 + wide; n++) next = insertCol(next, n - 1, true, mk)
-  if (next.rows.length < r0 + seeds.length) {
-    next = insertRow(next, next.rows.length - 1, true, mk)
-    const { rows } = next
-    const last = rows[rows.length - 1]
-    while (rows.length < r0 + seeds.length) rows.push({ ...last, cells: last.cells.map((c) => ({ ...c, blocks: [mk(c)] })) })
+  /** the rows of the table that those of the block go into */
+  const into = () => next.rows.flatMap((row, ri) => (ri >= r0 && !isHidden(row) ? [ri] : []))
+  let to = into()
+  if (!to.length) return null
+  if (to.length < seeds.length) {
+    const low = to[to.length - 1]
+    const at = newRowAt(next, low, true)
+    next = insertRow(next, low, true, mk)
+    const made = next.rows[at]
+    const more = Array.from({ length: seeds.length - to.length - 1 }, () => ({ ...made, cells: made.cells.map((c) => ({ ...c, blocks: [mk(c)] })) }))
+    next.rows.splice(at + 1, 0, ...more)
+    to = into()
   }
   // the cell at each place of the table
   const { cells } = gridOf(next)
   const over: GridCell[][] = []
-  for (const c of cells) for (let r = Math.max(r0, c.ri); r < Math.min(r0 + seeds.length, c.ri + c.cell.rowSpan); r++) for (let g = c.g; g < c.g + c.cell.colSpan; g++) (over[r] ??= [])[g] = c
-  const into = new Map<GridCell, Block[]>()
+  for (const c of cells) for (let r = Math.max(r0, c.ri); r < Math.min(to[seeds.length - 1] + 1, c.ri + c.cell.rowSpan); r++) for (let g = c.g; g < c.g + c.cell.colSpan; g++) (over[r] ??= [])[g] = c
+  const get = new Map<GridCell, Block[]>()
   let end: GridCell | undefined
   for (const { r, g, blocks } of block.sort((a, b) => a.r - b.r || a.g - b.g)) {
-    const row = over[r0 + r] ?? []
+    const row = over[to[r]] ?? []
     let c = row[g0 + g]
     if (!c) {
       if (!blocks.length) continue
@@ -340,14 +431,14 @@ export function fillCells(t: Table, r0: number, g0: number, seeds: CellSeed[][],
       c ??= row.find((x) => x)!
       if (!c) continue
     }
-    const held = into.get(c)
-    if (!held) into.set(c, [...blocks])
+    const held = get.get(c)
+    if (!held) get.set(c, [...blocks])
     else for (const b of blocks) held.push(b)
     end = c
   }
   if (!end) return null
   const rows = [...next.rows]
-  for (const [c, blocks] of into) {
+  for (const [c, blocks] of get) {
     if (rows[c.ri] === next.rows[c.ri]) rows[c.ri] = { ...rows[c.ri], cells: [...rows[c.ri].cells] }
     rows[c.ri].cells[c.ci] = { ...c.cell, blocks: put(c.cell, blocks) }
   }
@@ -394,9 +485,13 @@ export function rectOf(t: Table, a: [number, number], b: [number, number]): Cell
   return r
 }
 
-/** cells whose top-left corner lies in the rectangle, in reading order */
-export function cellsIn(t: Table, r: CellRect): GridCell[] {
-  return gridOf(t).cells.filter((c) => c.ri >= r.r0 && c.ri <= r.r1 && c.g >= r.g0 && c.g <= r.g1)
+/**
+ * cells whose top-left corner lies in the rectangle, in reading order. Not those of hidden rows: what is done to the cells
+ * selected is done to what is seen selected; a look alone (`hidden`) goes to them too, for a range that is shown later
+ * to look as one.
+ */
+export function cellsIn(t: Table, r: CellRect, hidden = false): GridCell[] {
+  return gridOf(t).cells.filter((c) => c.ri >= r.r0 && c.ri <= r.r1 && c.g >= r.g0 && c.g <= r.g1 && (hidden || !isHidden(t.rows[c.ri])))
 }
 
 /** the cells of a rectangle as a table of their own (to be written out: its cells are those of `t`) */
@@ -404,7 +499,8 @@ export function tableOfCells(t: Table, r: CellRect): Table {
   const rows: TableRow[] = []
   for (let ri = r.r0; ri <= r.r1; ri++) {
     const { before = 0, ...row } = t.rows[ri]
-    rows.push({ ...row, ...(before > r.g0 ? { before: Math.min(before, r.g1 + 1) - r.g0 } : {}), cells: [] })
+    // (one shown for a merged cell that is not among these is shown here too)
+    rows.push({ ...row, hidden: isHidden(t.rows[ri]) || undefined, ...(before > r.g0 ? { before: Math.min(before, r.g1 + 1) - r.g0 } : {}), cells: [] })
   }
   for (const c of cellsIn(t, r)) rows[c.ri - r.r0].cells.push(c.cell)
   return { t: 'tbl', cols: t.cols.slice(r.g0, r.g1 + 1), rows }
@@ -412,7 +508,11 @@ export function tableOfCells(t: Table, r: CellRect): Table {
 
 export const blankPara = (p: Block) => p.t === 'p' && !p.runs.some((x) => x.t !== 'text' || x.text.length > 0)
 
-/** Merges every cell of the rectangle into its top-left one (contents kept, in reading order). Null: nothing to merge. */
+/**
+ * Merges every cell of the rectangle into its top-left one (contents kept, in reading order). Null: nothing to merge.
+ * The cells of hidden rows in it go too, as a merged cell covers all rows, and what they hold with them: it was not on the
+ * page, and would be.
+ */
 export function mergeCells(t: Table, r: CellRect): Table | null {
   const inside = cellsIn(t, r)
   if (inside.length < 2) return null
@@ -420,20 +520,31 @@ export function mergeCells(t: Table, r: CellRect): Table | null {
   if (first.ri !== r.r0 || first.g !== r.g0) return null
   const filled = inside.filter((c) => !c.cell.blocks.every(blankPara))
   const blocks = filled.length ? filled.flatMap((c) => c.cell.blocks) : first.cell.blocks
-  const drop = new Set(inside.slice(1).map((c) => `${c.ri}:${c.ci}`))
+  const drop = new Set(cellsIn(t, r, true).slice(1).map((c) => `${c.ri}:${c.ci}`))
+  const low = lastShown(t, r.r1)
   const rows = t.rows.map((row, ri) => ({
     ...row,
     cells: row.cells.flatMap((cell, ci) => {
       if (drop.has(`${ri}:${ci}`)) return []
       if (ri === first.ri && ci === first.ci) {
         const last = inside.find((c) => c.ri === r.r0 && c.g + c.cell.colSpan - 1 === r.g1)?.cell ?? cell
-        const bottom = inside.find((c) => c.ri + c.cell.rowSpan - 1 === r.r1)?.cell ?? cell
-        return [{ ...cell, blocks, colSpan: r.g1 - r.g0 + 1, rowSpan: r.r1 - r.r0 + 1, borders: { ...cell.borders, r: last.borders.r, b: bottom.borders.b } }]
+        const bottom = inside.find((c) => c.ri + c.cell.rowSpan - 1 >= low)?.cell ?? cell
+        // (lines set here are written as the cell's own: those of the sides the merged cell now has)
+        const own = cell.set?.borders ? { own: { ...cell.own, borders: { ...cell.own?.borders, r: last.own?.borders?.r, b: bottom.own?.borders?.b } } } : {}
+        return [{ ...cell, blocks, colSpan: r.g1 - r.g0 + 1, rowSpan: r.r1 - r.r0 + 1, borders: { ...cell.borders, r: last.borders.r, b: bottom.borders.b }, ...own }]
       }
       return [cell]
     }),
   }))
+  keepShown(t, rows)
   return { ...t, rows }
+}
+
+/** the last row that is shown of those up to row `ri` */
+function lastShown(t: Table, ri: number): number {
+  let r = Math.min(ri, t.rows.length - 1)
+  while (r > 0 && isHidden(t.rows[r])) r--
+  return r
 }
 
 /** Splits a merged cell back into single cells (the content stays in the top-left one). Null: the cell isn't merged. */
@@ -444,12 +555,13 @@ export function unmergeCell(t: Table, ri: number, ci: number, mk: NewPara): Tabl
   const { colSpan, rowSpan } = gc.cell
   const rows = t.rows.map((r) => ({ ...r, cells: [...r.cells] }))
   // the new cells look like the merged one (its properties as template, its changes marked to be written)
-  const blank = (): TableCell => ({ ...gc.cell, blocks: [mk(gc.cell)], colSpan: 1, rowSpan: 1, made: true })
+  const blank = (): TableCell => ({ ...gc.cell, blocks: [mk(gc.cell)], colSpan: 1, rowSpan: 1, made: true, tc: undefined })
   rows[ri].cells.splice(ci, 1, { ...gc.cell, colSpan: 1, rowSpan: 1 }, ...Array.from({ length: colSpan - 1 }, blank))
   for (let r = ri + 1; r < ri + rowSpan && r < rows.length; r++) {
     const at = cells.filter((c) => c.ri === r && c.g < gc.g).length
     rows[r].cells.splice(at, 0, ...Array.from({ length: colSpan }, blank), ...fillBefore(rows[r], gc.g, gc.cell, overRow(cells, r).filter((x) => x !== gc), mk))
   }
+  keepShown(t, rows)
   return { ...t, rows }
 }
 
@@ -461,19 +573,28 @@ const OPP: Record<Side, Side> = { t: 'b', b: 't', l: 'r', r: 'l' }
 
 /**
  * Sets the borders of the cells in the rectangle. `css`: the line drawn ('0.5pt solid #000000').
- * Lines on the edge of the rectangle are also set on the neighbouring cells, so both sides agree.
+ * Lines on the edge of the rectangle are also set on the neighbouring cells, so both sides agree. Rows with hidden ones
+ * between them stand next to each other on the page: a line between them is one of both.
  */
 export function setBorders(t: Table, r: CellRect, preset: BorderPreset, css: string): Table {
   const { cells } = gridOf(t)
   const rows = t.rows.map((row) => ({ ...row, cells: [...row.cells] }))
   const put = (gc: GridCell, side: Side, v: string) => {
     const c = rows[gc.ri].cells[gc.ci]
-    rows[gc.ri].cells[gc.ci] = { ...c, borders: { ...c.borders, [side]: v }, set: { ...c.set, borders: true } }
+    rows[gc.ri].cells[gc.ci] = { ...c, borders: { ...c.borders, [side]: v }, own: { ...c.own, borders: { ...c.own?.borders, [side]: v } }, set: { ...c.set, borders: true } }
   }
-  for (const gc of cellsIn(t, r)) {
+  /** how many of the rows before row `ri` are shown */
+  const seen = [0]
+  for (const row of t.rows) seen.push(seen[seen.length - 1] + (isHidden(row) ? 0 : 1))
+  const upTo = (ri: number) => seen[Math.min(ri, t.rows.length)]
+  const shown = (c: GridCell) => !isHidden(t.rows[c.ri])
+  /** whether nothing that is shown is between row `a`, the one after the upper of two cells, and row `b`, the lower one's first */
+  const next = (a: number, b: number) => a === b || (a < b && upTo(a) === upTo(b))
+  for (const gc of cellsIn(t, r, true)) {
+    const after = gc.ri + gc.cell.rowSpan
     const edge: Record<Side, boolean> = {
       t: gc.ri === r.r0,
-      b: gc.ri + gc.cell.rowSpan - 1 === r.r1,
+      b: after === r.r1 + 1 || (shown(gc) && next(after, r.r1 + 1)),
       l: gc.g === r.g0,
       r: gc.g + gc.cell.colSpan - 1 === r.g1,
     }
@@ -494,8 +615,8 @@ export function setBorders(t: Table, r: CellRect, preset: BorderPreset, css: str
         const rowsMeet = n.ri <= gc.ri + gc.cell.rowSpan - 1 && nr1 >= gc.ri
         const colsMeet = n.g <= gc.g + gc.cell.colSpan - 1 && ng1 >= gc.g
         const touches =
-          (side === 't' && nr1 === gc.ri - 1 && colsMeet) ||
-          (side === 'b' && n.ri === gc.ri + gc.cell.rowSpan && colsMeet) ||
+          (side === 't' && next(nr1 + 1, gc.ri) && colsMeet) ||
+          (side === 'b' && next(after, n.ri) && colsMeet) ||
           (side === 'l' && ng1 === gc.g - 1 && rowsMeet) ||
           (side === 'r' && n.g === gc.g + gc.cell.colSpan && rowsMeet)
         if (touches) put(n, OPP[side], v)
@@ -505,9 +626,9 @@ export function setBorders(t: Table, r: CellRect, preset: BorderPreset, css: str
   return { ...t, rows }
 }
 
-/** Gives every cell of the rectangle the change `patch` (shading, vertical alignment). */
+/** Gives every cell of the rectangle the change `patch` (shading, vertical alignment), those of hidden rows in it too. */
 export function patchCells(t: Table, r: CellRect, patch: (c: TableCell) => TableCell): Table {
-  const hit = new Set(cellsIn(t, r).map((c) => `${c.ri}:${c.ci}`))
+  const hit = new Set(cellsIn(t, r, true).map((c) => `${c.ri}:${c.ci}`))
   return { ...t, rows: t.rows.map((row, ri) => ({ ...row, cells: row.cells.map((c, ci) => (hit.has(`${ri}:${ci}`) ? patch(c) : c)) })) }
 }
 

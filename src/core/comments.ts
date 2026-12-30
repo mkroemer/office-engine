@@ -30,8 +30,13 @@ export interface DocComment {
   /** id of the thread's root comment, for replies */
   parent?: string
   author: CommentUser
-  /** ISO 8601 */
+  /**
+   * ISO 8601. One without a zone (`2026-12-24T09:15:00`) is what the clock of its author said, in a zone nobody knows:
+   * a DOCX file can say no more (see `momentOf`). `new Date(time)` reads it as local time, as Word does
+   */
   time: string
+  /** DOCX: how many minutes the clock of its author was ahead of UTC when it was made (the file has that clock's time too) */
+  zone?: number
   /** plain text, lines separated by '\n'; mentions are written in it as "@Name" */
   text: string
   /** people mentioned in `text` */
@@ -56,6 +61,10 @@ const cmp = (a: string | number, b: string | number) => (a < b ? -1 : a > b ? 1 
  * ones after them by time; replies by time. Ties go to the file's order, then to the id: the order is the comments'
  * own, never the order in which they were added (two replicas that took the same comments in another order list
  * them alike, and so does a comment deleted and brought back).
+ *
+ * Times that name no zone cannot be told apart from those that do without one: a view (no `rank`) reads them as local
+ * time, as it shows them; where `rank` is given, which has to be the same in every zone, replies of both kinds go by
+ * their place in the file, the new ones after them.
  */
 export function threadsOf(list: Iterable<DocComment>, rank?: (id: string) => number): CommentThread[] {
   const out: CommentThread[] = []
@@ -71,7 +80,16 @@ export function threadsOf(list: Iterable<DocComment>, rank?: (id: string) => num
   }
   const at = rank ?? (() => Infinity)
   for (const r of replies) byId.get(r.parent!)?.replies.push(r)
-  for (const t of out) t.replies.sort((a, b) => cmp(a.time, b.time) || cmp(at(a.id), at(b.id)) || cmp(a.id, b.id))
+  const local = (c: DocComment) => {
+    const t = Date.parse(c.time)
+    return Number.isNaN(t) ? -Infinity : t
+  }
+  for (const t of out) {
+    const mixed = !!rank && t.replies.some((c) => hasZone(c.time)) && t.replies.some((c) => !hasZone(c.time))
+    const place = (a: DocComment, b: DocComment) => cmp(at(a.id), at(b.id))
+    const time = (a: DocComment, b: DocComment) => (rank ? cmp(a.time, b.time) : cmp(local(a), local(b)))
+    t.replies.sort((a, b) => (mixed ? place(a, b) || time(a, b) : time(a, b) || place(a, b)) || cmp(a.id, b.id))
+  }
   if (rank) out.sort((a, b) => cmp(at(a.root.id), at(b.root.id)) || cmp(a.root.time, b.root.time) || cmp(a.root.id, b.root.id))
   return out
 }
@@ -170,6 +188,7 @@ export function checkedComment(c: unknown): DocComment | null {
   const text = str(x.text, 100_000)
   if (!id || !/^[\w{}-]+$/.test(id) || !author || time === undefined || text === undefined) return null
   const out: DocComment = { id, author, time, text }
+  if (Number.isInteger(x.zone) && Math.abs(x.zone as number) <= 15 * 60) out.zone = x.zone as number
   const parent = str(x.parent, 100)
   if (parent) out.parent = parent
   if (Array.isArray(x.mentions)) {
@@ -207,8 +226,20 @@ export function fileText(s: string): string {
   return out
 }
 
+/**
+ * `c`, set by one who did not touch its text (Resolve, an undo of one): with the text and the mentions of the comment
+ * there is `now`, which may have others by then. Null where there is none: it was deleted meanwhile, and stays so.
+ * (It has no text of its own to come back with, and the one it was made with may be the file's from before a decision.)
+ */
+export function keptText(c: DocComment, now: DocComment | null | undefined): DocComment | null {
+  if (!now) return null
+  const { mentions: _, ...rest } = c
+  return { ...rest, text: now.text, ...(now.mentions ? { mentions: now.mentions } : {}) }
+}
+
 /** ISO time without milliseconds (what Office writes) */
-export const nowIso = () => new Date().toISOString().replace(/\.\d{3}Z$/, 'Z')
+export const isoOf = (t: number) => new Date(t).toISOString().replace(/\.\d{3}Z$/, 'Z')
+export const nowIso = () => isoOf(Date.now())
 
 /**
  * The comments of a document as the worker keeps them. Formats keep what they need to write a comment back as it was
@@ -262,8 +293,12 @@ export class CommentStore<Orig = unknown> {
    * Sets (null: deletes) comment `id` as someone asks for it (an editor, a collaborator): kept as the file would give
    * it back (`key`, `canon`), within what the format allows (`place`). Returns what it was.
    */
-  put(id: string, c: DocComment | null): DocComment | null {
+  put(id: string, c: DocComment | null, kept?: boolean): DocComment | null {
     const k = this.key(id)
+    if (kept && c) {
+      c = keptText(c, this.map.get(k))
+      if (!c) return null
+    }
     const next = c ? this.place(this.canon({ ...c, id: k })) : null
     // (what the format has no place for: nothing changes)
     if (next === undefined) return this.map.get(k) ?? null
@@ -329,4 +364,30 @@ export function asDateTime(v: string): string {
     out = `${mail[3]}-${month}-${mail[1].padStart(2, '0')}T${mail[4]}${mail[5] ?? ':00'}${zone(mail[6])}`
   }
   return isDateTime(out) ? out : ''
+}
+
+/** whether an ISO time says its zone */
+export const hasZone = (iso: string) => /(?:Z|[+-]\d\d:\d\d)$/.test(iso)
+
+/** the time of day `zone` minutes ahead of UTC at the moment `t`, as Word writes it: with a `Z` that is not meant */
+export const wallTime = (t: number, zone: number) => isoOf(Math.floor(t / 1000) * 1000 + zone * 60_000)
+
+/**
+ * The time of a comment or a tracked change of a DOCX file, from its `w:date` and the attribute beside it that is in
+ * UTC (`w16cex:dateUtc`, `w16du:dateUtc`; older files have none). Word writes the time of its user's clock in `w:date`
+ * and puts a `Z` after it, which it does not mean ([MS-OI29500] 2.1.313): without the other attribute all that is known
+ * is what that clock said, and the time is given without a zone. '' for none.
+ */
+export function momentOf(date: string | undefined, utc: string | undefined): string {
+  const u = asDateTime(utc ?? '')
+  const t = u ? (hasZone(u) ? u : `${u}Z`) : asDateTime(date ?? '').replace(/Z$/, '')
+  return hasZone(t) && !t.endsWith('Z') ? isoOf(Date.parse(t)) : t
+}
+
+/** a time as people read it: in their zone; one that names none as it stands; undefined for what is no time */
+export function timeText(iso: string, locale: string | undefined): string | undefined {
+  const zoned = hasZone(iso)
+  // (not by way of local time, which may skip that hour)
+  const d = new Date(zoned ? iso : `${iso}Z`)
+  return Number.isNaN(d.getTime()) ? undefined : d.toLocaleString(locale, zoned ? undefined : { timeZone: 'UTC' })
 }

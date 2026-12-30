@@ -348,6 +348,226 @@ describe('copies that went their own way are found', () => {
     expect(cs.map((c) => c.told())).toEqual([[1], [1]])
   })
 
+  test('a copy that could not apply an operation: the arbiter is asked at once, and only a copy unlike the room’s log is told', async () => {
+    // (never quiet, `digestDelay`: the fingerprints of the others are not reported)
+    const log = (room: string, seq: number) => (asked.push(seq), hub.rooms.get(room)!.log.filter((b) => b.seq <= seq).flatMap((b) => b.ops as string[]).filter((w) => w !== 'never').join(' '))
+    const asked: number[] = []
+    const hub: CollabHub = new CollabHub({ arbiter: log })
+    const cs = Array.from({ length: 2 }, (_, i) => client(hub, `u${i}`))
+    const err = console.error
+    console.error = () => {}
+    try {
+      for (const [i, c] of cs.entries()) {
+        const apply = c.adapter.apply.bind(c.adapter)
+        c.adapter.apply = (op) => {
+          if (op === 'never' || (op === 'here' && i === 1)) throw new Error(`cannot: ${op}`)
+          return apply(op)
+        }
+      }
+      await until(() => cs.every((c) => c.session.status === 'live'), 'live')
+      // (what no copy can apply comes to nothing alike: nobody stops)
+      await put(cs[0], 'word')
+      cs[0].transport.send({ t: 'ops', id: 'by hand', base: 1, ops: ['never'] })
+      await until(() => asked.length > 0, 'asked')
+      await sleep(30)
+      expect(cs.map((c) => c.session.status)).toEqual(['live', 'live'])
+      expect(asked).toEqual([2])
+      // (what one copy could not: it has not what the others have)
+      await put(cs[0], 'here')
+      await until(() => cs[1].session.status === 'error', 'it stops')
+      expect(cs[1].session.error).toContain('out of step')
+      expect(cs[0].session.status).toBe('live')
+      expect(asked).toEqual([2, 3])
+    } finally {
+      console.error = err
+      for (const c of cs) c.session.close()
+    }
+  })
+
+  /** a hub whose arbiter answers when it is told to, and what it was asked */
+  const slow = async (n: number) => {
+    const answers: ((d?: string) => void)[] = []
+    const asked: number[] = []
+    const cs = await raw(new CollabHub({ arbiter: (_, seq) => (asked.push(seq), new Promise((r) => answers.push(r))) }), n)
+    let made = 1
+    const op = () => cs[0].conn.receive({ t: 'ops', id: `x.${++made}.a`, base: made - 1, ops: ['w'] })
+    const say = (i: number, seq: number, d: string, failed = false) => cs[i].conn.receive({ t: 'digest', seq, d, ...(failed ? { failed } : {}) })
+    /** the arbiter's answer to question `n`, once it is asked */
+    const answer = async (n: number, d?: string) => {
+      await until(() => asked.length > n, `question ${n + 1}`)
+      answers[n](d)
+      await sleep(10)
+    }
+    return { cs, asked, op, say, answer, told: () => cs.map((c) => c.told()) }
+  }
+
+  test('a report that did not come through, the connection having broken, is made again', async () => {
+    const asked: number[] = []
+    const hub = new CollabHub({ arbiter: (_, seq) => (asked.push(seq), 'the room') })
+    const a = client(hub, 'Ann')
+    const b = client(hub, 'Bo')
+    const err = console.error
+    console.error = () => {}
+    try {
+      await until(() => a.session.status === 'live' && b.session.status === 'live', 'live')
+      await put(a, 'first')
+      b.adapter.apply = () => {
+        throw new Error('cannot')
+      }
+      const send = b.transport.send.bind(b.transport)
+      b.transport.send = (m) => void (m.t === 'digest' || send(m))
+      await put(a, 'word')
+      await sleep(30)
+      expect(asked).toEqual([])
+      b.transport.send = send
+      b.transport.drop()
+      b.transport.connect()
+      await until(() => b.session.status === 'error', 'found')
+      expect(b.session.error).toContain('out of step')
+      expect(asked).toEqual([2])
+    } finally {
+      console.error = err
+      for (const c of [a, b]) c.session.close()
+    }
+  })
+
+  test('of a copy that failed an operation the arbiter is asked one question at a time, about the last state it reported', async () => {
+    const { asked, op, say, answer, told, cs } = await slow(2)
+    op()
+    op()
+    say(0, 1, 'a', true)
+    // (it goes on, and reports later states: not asked for one after the other)
+    say(0, 2, 'b')
+    say(0, 3, 'c', true)
+    await sleep(10)
+    expect(asked).toEqual([1])
+    await answer(0, 'a')
+    await answer(1, undefined)
+    expect(asked).toEqual([1, 3])
+    // no answer decides nothing, and it is not asked again
+    say(0, 3, 'c')
+    await sleep(30)
+    expect(asked).toEqual([1, 3])
+    expect(told()).toEqual([[], []])
+    // alone in the room, a majority of itself, and still not what the log says
+    cs[1].conn.close()
+    op()
+    say(0, 4, 'd', true)
+    await answer(2, 'x')
+    expect(told()).toEqual([[4], []])
+    // (told once: what it says after that speaks for nobody)
+    op()
+    say(0, 5, 'e', true)
+    await sleep(30)
+    expect(asked).toEqual([1, 3, 4])
+  })
+
+  test('the arbiter’s answer on a copy that failed is held against no copy that did not', async () => {
+    // (it reads the document as that copy does, and cannot apply the operation either)
+    const { asked, say, answer, told } = await slow(3)
+    say(0, 1, 'without', true)
+    await answer(0, 'without')
+    say(1, 1, 'with')
+    say(2, 1, 'with')
+    await sleep(10)
+    expect(asked).toEqual([1])
+    expect(told()).toEqual([[1], [], []])
+  })
+
+  test('nor against copies that failed one too, and have what most have', async () => {
+    // (one that nobody can apply: the arbiter reads the document as the first does, and says what that one has)
+    const { asked, say, answer, told } = await slow(3)
+    say(0, 1, 'paged', true)
+    say(1, 1, 'whole', true)
+    say(2, 1, 'whole', true)
+    await answer(0, 'paged')
+    await sleep(20)
+    expect(asked).toEqual([1])
+    expect(told()).toEqual([[1], [], []])
+  })
+
+  test('copies that left count for what they had, and against no majority of those there', async () => {
+    const { asked, say, answer, told, cs } = await slow(4)
+    say(0, 1, 'wrong')
+    say(1, 1, 'wrong')
+    cs[0].conn.close()
+    cs[1].conn.close()
+    say(2, 1, 'good')
+    say(3, 1, 'good')
+    await answer(0, 'good')
+    expect(asked).toEqual([1])
+    expect(told()).toEqual([[], [], [], []])
+  })
+
+  test('an answer the arbiter did not have the first time is asked for again', async () => {
+    const { asked, say, answer, told } = await slow(2)
+    say(0, 1, 'bad', true)
+    await answer(0, undefined)
+    expect(told()).toEqual([[], []])
+    say(1, 1, 'good')
+    await answer(1, 'good')
+    expect(asked).toEqual([1, 1])
+    expect(told()).toEqual([[1], []])
+  })
+
+  test('an arbiter that never answers once is asked the next question all the same', async () => {
+    const later = globalThis.setTimeout
+    // (minutes are as good as nothing here)
+    globalThis.setTimeout = ((f: () => void, ms?: number, ...x: unknown[]) => later(f, ms! >= 60_000 ? 30 : ms, ...x)) as typeof setTimeout
+    try {
+      const { asked, op, say, answer, told } = await slow(2)
+      op()
+      say(0, 1, 'a', true)
+      say(0, 2, 'bad')
+      say(1, 2, 'good')
+      await answer(1, 'good')
+      expect(asked.slice(0, 2)).toEqual([1, 2])
+      expect(told()).toEqual([[2], []])
+    } finally {
+      globalThis.setTimeout = later
+    }
+  })
+
+  test('a copy found out has no vote on the others', async () => {
+    const { asked, op, say, answer, told } = await slow(3)
+    op()
+    say(0, 1, 'bad', true)
+    await answer(0, 'good')
+    expect(told()).toEqual([[1], [], []])
+    say(1, 1, 'good')
+    say(2, 1, 'good')
+    // (two are there that count: the arbiter settles it)
+    say(1, 2, 'good')
+    say(2, 2, 'other')
+    await answer(1, 'good')
+    expect(asked).toEqual([1, 2])
+    expect(told()).toEqual([[1], [], [2]])
+  })
+
+  test('such reports take a part of the server’s time only', async () => {
+    let asked = 0
+    const d = (seq: number) => `d${seq}`
+    const cs = await raw(new CollabHub({ arbiter: async (_, seq) => (asked++, await sleep(20), d(seq)) }), 1)
+    for (let seq = 2; seq <= 60; seq++) {
+      cs[0].conn.receive({ t: 'ops', id: `x.${seq}.a`, base: seq - 1, ops: ['w'] })
+      cs[0].conn.receive({ t: 'digest', seq, d: d(seq), failed: true })
+      await sleep(5)
+    }
+    expect(asked).toBeGreaterThan(0)
+    expect(asked).toBeLessThan(8)
+    expect(cs[0].told()).toEqual([])
+  })
+
+  test('a hub without an arbiter takes such a report as any other', async () => {
+    const cs = await raw(new CollabHub(), 3)
+    cs[0].conn.receive({ t: 'digest', seq: 1, d: 'bad', failed: true })
+    await sleep(10)
+    expect(cs.map((c) => c.told())).toEqual([[], [], []])
+    for (const c of cs.slice(1)) c.conn.receive({ t: 'digest', seq: 1, d: 'good' })
+    await sleep(10)
+    expect(cs.map((c) => c.told())).toEqual([[1], [], []])
+  })
+
   test('a hub that does not compare fingerprints (one from before them) is sent none, and the session goes on', async () => {
     const hub = new CollabHub()
     const sent: string[] = []

@@ -128,7 +128,8 @@ describe('P2-029 / P2-028: CSV export', () => {
   test('texts a spreadsheet would run as formulas are neutralized, numbers stay numbers', async () => {
     const { eng } = await openCsv('"=2+2","+cmd","@SUM(A1)","-b",-5,+7,plain,"=x"\r\n')
     expect(await cellText(eng, 0, 4)).toBe('-5')
-    expect(await exportedText(eng, ',')).toBe(`'=2+2,'+cmd,'@SUM(A1),'-b,-5,7,plain,'=x\r\n`)
+    // (`+7` is a number whose format keeps the sign, #232)
+    expect(await exportedText(eng, ',')).toBe(`'=2+2,'+cmd,'@SUM(A1),'-b,-5,+7,plain,'=x\r\n`)
   })
 
   test('a formula result that is text starting with = is neutralized too', async () => {

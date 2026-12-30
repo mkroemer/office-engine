@@ -77,10 +77,11 @@ describe('OoxmlPack', () => {
 // A document's fingerprint is made of the bytes of its parts, `[Content_Types].xml` among them: the same file converted by
 // another version of the engine has to give the same bytes, so neither the order of its list nor a type in it is free to
 // change. The checksum covers the whole part (the types of pictures too); the list says what moved when it differs.
+// (The RTF sample has `\info`, so its document has had a `docProps/core.xml` since converted files keep their properties.)
 describe('[Content_Types].xml of a converter keeps its bytes', () => {
   test.each([
     ['doc', 'document header1 footer1 footnotes styles numbering settings fontTable', 'a7f23cd1', async () => unzip((await convertCfb(await sample('test/fixtures/legacy/sample.doc'))).file)],
-    ['rtf', 'document styles numbering settings footnotes header1 footer1', 'b7ca27b9', async () => unzip((await convertRtf(await sample('test/fixtures/legacy/sample.rtf'))).file)],
+    ['rtf', 'document styles numbering settings footnotes header1 footer1', 'd5f58437', async () => unzip((await convertRtf(await sample('test/fixtures/legacy/sample.rtf'))).file)],
     ['odt', 'document styles settings numbering footnotes header1 footer2', '4a232a0e', async () => unzip((await convertOdfZip(await unzip(await sample('test/fixtures/legacy/sample.odt'))))!.file)],
     ['xls', 'workbook styles sharedStrings sheet1-3', 'db4fee3c', async () => unzip((await convertCfb(await sample('test/fixtures/legacy/sample.xls'))).file)],
     ['ods', 'workbook styles sharedStrings sheet1-4 comments1', 'cbff5e13', async () => unzip((await convertOdfZip(await unzip(await sample('test/fixtures/legacy/sample.ods'))))!.file)],

@@ -74,8 +74,8 @@ export interface RoomStoreOptions {
   onError?: (error: Error, room: string) => void
 }
 
-/** `upload`: the snapshot has a `.init`, and is joined by opening the upload; `rev`: see `Snapshot.rev` */
-type SnapMeta = Version & { sites?: number; upload?: true; rev?: number }
+/** `upload`: the snapshot has a `.init`, and is joined by opening the upload; `rev`, `origin` (of one without): see `Snapshot` */
+type SnapMeta = Version & { sites?: number; upload?: true; rev?: number; origin?: string }
 
 const pad = (n: number) => String(n).padStart(12, '0')
 const enc = new TextEncoder()
@@ -298,7 +298,10 @@ export class RoomStore {
     })
   }
 
-  /** hub `loadLog`: the latest snapshot and the batches after it (plus `retain` before it) */
+  /**
+   * hub `loadLog`: the latest snapshot and the batches after it (plus `retain` before it). Earlier snapshots are read
+   * only when a client joins from one (`RoomLog.snapshotAt`): each may be large, and few joins ask.
+   */
   load(room: string): Promise<RoomLog | undefined> {
     return this.flushRoom(room).then(() =>
       this.run(room, async () => {
@@ -309,10 +312,24 @@ export class RoomStore {
         const log = await this.batches(room, Math.max(0, head.seq - (this.opts.retain ?? 1000)), Infinity, head.epoch)
         // (one joined by opening the upload whose `init` is gone: offered without it, it would be the upload taken for
         // the document at its seq; the room has no snapshot to join from then)
-        if (!snapshot && head.seq > 0 && (await this.opens(room, head.seq, head.epoch)) === 0) return { log }
-        return { log, snapshot: snapshot ?? { seq: head.seq, ctx: [] } }
+        const snapshotAt = (seq: number, keep: number) => this.earlier(room, head.epoch, seq, keep)
+        if (!snapshot && head.seq > 0 && (await this.opens(room, head.seq, head.epoch)) === 0) return { log, snapshotAt }
+        return { log, snapshot: snapshot ?? { seq: head.seq, ctx: [] }, snapshotAt }
       }),
     )
+  }
+
+  /** snapshot `seq` of the upload `epoch`, when it is one of the `keep` latest and its metadata is still there */
+  private earlier(room: string, epoch: string, seq: number, keep: number): Promise<Snapshot | undefined> {
+    return this.run(room, async () => {
+      const head = await this.readHead(room)
+      if (head?.epoch !== epoch || seq >= head.seq) return undefined
+      const newer = (await this.blobs.list(`${this.epochDir(room, epoch)}snap/`)).filter((k) => {
+        const n = Number(/(\d+)\.json$/.exec(k)?.[1])
+        return n > seq && n <= head.seq
+      })
+      return newer.length < keep ? ((await this.snapshot(room, seq, epoch)) ?? undefined) : undefined
+    })
   }
 
   /**
@@ -331,7 +348,7 @@ export class RoomStore {
       const at = `${d}snap/${pad(snap.seq)}`
       const init = snap.init ? [this.blobs.put(`${at}.init`, enc.encode(encode({ init: snap.init, ...(snap.origin !== undefined ? { origin: snap.origin } : {}) })))] : []
       await Promise.all([this.blobs.put(`${at}.bin`, file), this.blobs.put(`${at}.ctx`, enc.encode(encode(snap.ctx))), ...init])
-      await this.blobs.put(`${at}.json`, json({ seq: snap.seq, size: file.length, time, sites: snap.sites, ...(snap.init ? { upload: true as const } : {}), ...(snap.rev ? { rev: snap.rev } : {}) } satisfies SnapMeta))
+      await this.blobs.put(`${at}.json`, json({ seq: snap.seq, size: file.length, time, sites: snap.sites, ...(snap.init ? { upload: true as const } : {}), ...(snap.rev ? { rev: snap.rev } : {}), ...(!snap.init && snap.origin !== undefined ? { origin: snap.origin } : {}) } satisfies SnapMeta))
       const next: RoomHead = { ...head, seq: snap.seq, size: file.length, time }
       await this.blobs.put(this.dir(room) + 'head.json', json(next))
       this.heads.set(room, next)

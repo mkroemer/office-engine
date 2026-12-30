@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { en, formatBytes, formatCount, formatNumber, resolveStrings } from '../src/react/strings'
+import { en, formatBytes, formatCount, formatNumber, langOf, resolveStrings } from '../src/react/strings'
 import { de } from '../src/locales/de'
 import { zhCn } from '../src/locales/zh-cn'
 
@@ -41,8 +41,8 @@ describe('UI strings', () => {
     expect(en.locale).toBeUndefined()
     expect(resolveStrings('de-DE').common.cancel).toBe(en.common.cancel)
     expect(resolveStrings('zh-CN').common.cancel).toBe(en.common.cancel)
-    expect(resolveStrings(undefined, de)).toEqual(de)
-    expect(resolveStrings(undefined, zhCn)).toEqual(zhCn)
+    expect(resolveStrings(undefined, de)).toEqual({ ...de, lang: 'de-DE' })
+    expect(resolveStrings(undefined, zhCn)).toEqual({ ...zhCn, lang: 'zh-CN' })
     expect(de.common.close).toBe('Schließen')
     expect(de.details.fileSize).toBe('Dateigröße')
     expect(de.headerFooter.kinds.footer).toBe('Fußzeile')
@@ -142,4 +142,34 @@ test('clipboard feedback is translated and receives numeric counts', () => {
   expect(en.xlsx.pasteLimit(100000, 100001, 'en-US')).toBe('Only the first 100,000 of the 100,001 cells were pasted')
   expect(zhCn.xlsx.clipboardCopyBlocked).toContain('剪贴板')
   expect(zhCn.xlsx.pasteLimit(100000, 100001, zhCn.locale)).toBe('仅粘贴了前 100,000 个单元格，共 100,001 个')
+})
+
+describe('#378 the language of the texts', () => {
+  const lang = (...a: Parameters<typeof resolveStrings>) => langOf(resolveStrings(...a))
+  test('a table is in its locale, or in the language it names', () => {
+    expect(lang()).toBe('en')
+    expect(lang(undefined, de)).toBe('de-DE')
+    expect(lang(undefined, zhCn)).toBe('zh-CN')
+    expect(lang(undefined, { ...en, locale: 'fr-FR' })).toBe('fr-FR')
+    expect(lang(undefined, { ...en, locale: 'fr-FR', lang: 'fr-CA' })).toBe('fr-CA')
+    expect(lang(undefined, { ...de, lang: 'not_a_tag' })).toBe('de-DE')
+  })
+  test('how numbers are written says nothing of the texts', () => {
+    expect(lang('de-DE')).toBe('en')
+    expect(lang('en-US', de)).toBe('de-DE')
+    expect(lang(undefined, { locale: 'de-DE' })).toBe('en')
+  })
+  test('a few texts make no other language of the rest, a whole table does', () => {
+    const german = resolveStrings(undefined, de)
+    expect(lang(undefined, { file: { menu: 'Ablage' } }, german)).toBe('de-DE')
+    expect(lang('en-GB', { locale: 'en-GB', edit: { textColor: 'Text colour' } }, german)).toBe('de-DE')
+    expect(lang(undefined, en, german)).toBe('en')
+  })
+  test('a whole table that does not say its language: none', () => {
+    const french = { ...en, common: { ...en.common, cancel: 'Annuler' } }
+    expect(lang(undefined, french)).toBeUndefined()
+    expect(lang('fr-FR', french, resolveStrings(undefined, de))).toBeUndefined()
+    expect(lang(undefined, { file: { menu: 'Fichier' } }, resolveStrings(undefined, french))).toBeUndefined()
+    expect(lang(undefined, { ...french, lang: 'fr' })).toBe('fr')
+  })
 })

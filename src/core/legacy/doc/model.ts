@@ -1,4 +1,5 @@
 /** Everything read from a Word binary document before it is written out: text, styles, lists, sections, notes, marks. */
+import { pageColor } from '../art/word'
 import type { Cfb } from '../cfb'
 import { Bytes, Plc, sttb } from './bin'
 import { Drawings, readFspa, type Fspa } from './art'
@@ -29,6 +30,10 @@ export interface Comment {
   cp1: number
   author: string
   initials: string
+  /** when it was written (DTTM; 0: not said) */
+  date: number
+  /** the comment it answers */
+  parent?: number
   /** the commented range, when it has one */
   start?: number
   end?: number
@@ -86,6 +91,13 @@ export class DocModel {
   /** document properties (DOP) */
   readonly facingPages: boolean
   readonly mirrorMargins: boolean
+  /** the space after a paragraph and the space before the next are added up */
+  readonly addSpace: boolean
+  readonly trackRevisions: boolean
+  readonly autoHyphenation: boolean
+  readonly protection?: 'forms' | 'trackedChanges' | 'comments'
+  /** the page's colour (hex) */
+  readonly background?: string
   readonly defaultTab: number
 
   constructor(readonly cfb: Cfb) {
@@ -140,9 +152,17 @@ export class DocModel {
 
     const dop = fib.fc(FC.dop)
     this.facingPages = dop.lcb > 0 && !!(this.tbl.u8(dop.fc) & 1)
-    // (fMirrorMargins is bit 5 of byte 6; bit 7 of byte 5 is fRevMarking: a document with its changes tracked)
+    // (fMirrorMargins is bit 5 of byte 6)
     this.mirrorMargins = dop.lcb > 6 && !!(this.tbl.u8(dop.fc + 6) & 0x20)
     this.defaultTab = (dop.lcb > 11 && this.tbl.u16(dop.fc + 10)) || 720
+
+    // (fDontUseHTMLParagraphAutoSpacing of the Copts, in the Dop since Word 2000: Word 97 always added the spaces up)
+    this.addSpace = dop.lcb <= 512 || !!(this.tbl.u8(dop.fc + 512) & 0x04)
+
+    this.trackRevisions = dop.lcb > 5 && !!(this.tbl.u8(dop.fc + 5) & 0x80)
+    this.autoHyphenation = dop.lcb > 5 && !!(this.tbl.u8(dop.fc + 5) & 0x10)
+    const lock = dop.lcb > 7 ? { atn: this.tbl.u8(dop.fc + 6) & 0x10, forms: this.tbl.u8(dop.fc + 7) & 0x02, rev: this.tbl.u8(dop.fc + 7) & 0x40 } : undefined
+    this.protection = lock?.forms ? 'forms' : lock?.rev ? 'trackedChanges' : lock?.atn ? 'comments' : undefined
 
     const dg = fib.fc(FC.dggInfo)
     if (dg.lcb) {
@@ -152,6 +172,8 @@ export class DocModel {
         this.drawings = undefined
       }
     }
+    const page = this.drawings?.background
+    this.background = page && pageColor(page)
     const fld: [number, number][] = [[FC.plcfFldMom, 0], [FC.plcfFldHdr, this.at.hdd], [FC.plcfFldFtn, this.at.ftn], [FC.plcfFldAtn, this.at.atn], [FC.plcfFldEdn, this.at.edn], [FC.plcfFldTxbx, this.at.txbx], [FC.plcfFldHdrTxbx, this.at.hdrTxbx]]
     for (const [i, base] of fld) {
       const plc = this.plc(i, 2)
@@ -250,16 +272,23 @@ export class DocModel {
       const end = bkl.cps[ibkl]
       if (end !== undefined) byTag.set(tag, [bkf.cps[j], end])
     }
+    // AtrdExtra: for each comment its date and where in the list the comment it answers is (18 bytes each)
+    const extra = this.fib.fc(FC.atrdExtra)
     const n = Math.min(ref.n, txt.cps.length - 1, MAX_NOTES)
+    const nExtra = Math.floor(Math.min(extra.lcb, this.tbl.length - extra.fc) / 18)
     for (let i = 0; i < n; i++) {
       const o = ref.at(i)
+      const x = i < nExtra ? extra.fc + i * 18 : -1
+      const date = x < 0 ? 0 : this.tbl.u32(x)
+      const to = x < 0 ? 0 : this.tbl.i32(x + 10)
       const initials = this.tbl.utf16(o + 2, Math.min(9, this.tbl.u16(o)))
       const ibst = this.tbl.i16(o + 20)
       const tag = this.tbl.i32(o + 26)
       const range = tag !== -1 ? byTag.get(tag) : undefined
       const cp0 = atn + Math.min(ccp, txt.cps[i])
       const cp1 = Math.max(cp0, atn + Math.min(ccp, txt.cps[i + 1]))
-      const c: Comment = { ref: ref.cps[i], cp0, cp1, author: owners[ibst] ?? '', initials }
+      const c: Comment = { ref: ref.cps[i], cp0, cp1, author: owners[ibst] ?? '', initials, date }
+      if (to < 0 && i + to >= 0) c.parent = i + to
       if (range && range[0] <= range[1] && this.storyOf(range[0]) === 0 && this.storyOf(Math.max(range[0], range[1] - 1)) === 0) {
         c.start = range[0]
         c.end = range[1]

@@ -166,6 +166,7 @@ const SIDES = Object.keys(SIDE_BIT) as Side[]
 /** the rows hidden on a sheet, as runs, with how many are hidden above each */
 interface Hidden {
   rev: number
+  zero: boolean
   runs: RowRuns
   above: number[]
 }
@@ -179,13 +180,23 @@ const hiddenBy = new WeakMap<SheetData['rowAttrs'], Hidden>()
 function hiddenRows(d: SheetData) {
   const rev = d.rowAttrs.rev ?? 0
   let had = hiddenBy.get(d.rowAttrs)
-  if (had?.rev !== rev) {
+  if (had?.rev !== rev || had.zero !== d.zeroHeight) {
     const rows: number[] = []
-    for (const [r, a] of d.rowAttrs) if (a.hidden) rows.push(r)
-    const runs = runsOf(rows)
+    for (const [r, a] of d.rowAttrs) if (d.rowHidden(r, a) !== d.zeroHeight) rows.push(r)
+    // (where the sheet hides what its file does not list, `rows` are those shown: hidden is all between them)
+    let runs = runsOf(rows)
+    if (d.zeroHeight) {
+      let next = 0
+      const between: [number, number][] = []
+      for (const [a, b] of [...runs, [d.rowLimit, d.rowLimit] as const]) {
+        if (a > next) between.push([next, a - 1])
+        next = b + 1
+      }
+      runs = between
+    }
     let sum = 0
     const above = runs.map(([a, b]) => (sum += b - a + 1) - (b - a + 1))
-    hiddenBy.set(d.rowAttrs, (had = { rev, runs, above }))
+    hiddenBy.set(d.rowAttrs, (had = { rev, zero: d.zeroHeight, runs, above }))
   }
   const { runs, above } = had
   /** the first run that ends at `r` or after */

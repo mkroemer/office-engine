@@ -7,7 +7,9 @@
  * place in it is a paragraph and an offset. A join takes out the start of a paragraph, an Enter puts one in: a paragraph
  * is there (with its id, its style) as long as its start is, and holds the text from there to the next start.
  */
+import { markedAs } from '../../core/docx/spec'
 import type { Inline, ParaDirty, Paragraph } from '../../core/docx/types'
+import { bothParas, bothRuns, givenPara, givenRuns, isGiven } from './given'
 import { endAlike, normalize, plen, runsText, sliceRuns, textDiff, type RRun } from '../edit/rich'
 
 /** what a change replaced: `del` characters at `at` of the paragraphs as one text, by `ins` others */
@@ -25,6 +27,8 @@ export interface ParaEdit {
   /** in order, apart from each other */
   cuts: Cut[]
   look?: Look
+  /** the names of what the look changed (`given.ts`), where that is known */
+  given?: string[]
   /** a change of the text of one paragraph: `next` is that paragraph only where the change put something */
   text?: true
 }
@@ -138,7 +142,7 @@ function tidy(cuts: Cut[]): Cut[] {
  * A change of paragraphs as `mergeParas` takes it; `cuts`: what it replaced, where that is known (it is checked).
  * Undefined: it cannot be told (the texts are not known).
  */
-export function paraEdit(before: unknown, base: unknown, next: unknown, cuts?: unknown, look?: unknown): ParaEdit | undefined {
+export function paraEdit(before: unknown, base: unknown, next: unknown, cuts?: unknown, look?: unknown, given?: unknown): ParaEdit | undefined {
   if (!Array.isArray(before) || !Array.isArray(base) || !Array.isArray(next) || !before.length || !next.length || base.length !== before.length) return undefined
   if (!base.every((t) => typeof t === 'string') || !next.every((p) => Array.isArray(p?.runs) && typeof p.pid === 'number' && Array.isArray(p.orig ?? []))) return undefined
   const pids = next.map((p) => p.pid as number)
@@ -146,7 +150,84 @@ export function paraEdit(before: unknown, base: unknown, next: unknown, cuts?: u
   const known = holds(cuts, before, base, pids, texts)
   const all = tidy(known ? (cuts as Cut[]) : told(before, base, pids, texts))
   const isRange = Array.isArray(look) && look.length === 2 && look.every((n) => Number.isSafeInteger(n)) && 0 <= look[0] && look[0] < look[1] && look[1] <= lengthOf(base)
-  return { before, base, next, cuts: all, ...(look || !all.length ? { look: isRange || look === 'paras' ? (look as Look) : true } : {}) }
+  return { before, base, next, cuts: all, ...(look || !all.length ? { look: isRange || look === 'paras' ? (look as Look) : true } : {}), ...(look && isGiven(given) ? { given } : {}) }
+}
+
+/** where the offset `o` of `a` is once it was changed to `b`; in what was replaced: after what took its place */
+export function mapByDiff(o: number, a: string, b: string): number {
+  const d = textDiff(a, b)
+  if (!d || o <= d.at) return o
+  return Math.max(o, d.at + d.del) + d.ins - d.del
+}
+
+/** the characters [x, y) of paragraphs as one text */
+const textIn = (texts: string[], starts: number[], x: number, y: number) => {
+  const out: string[] = []
+  for (let j = rowAt(starts, x); j < texts.length && starts[j] <= y; j++) out.push(texts[j].slice(Math.max(0, x - starts[j]), y - starts[j]))
+  return out.join(SEP)
+}
+
+/**
+ * Where the place `o` in entry `row` of the paragraphs a change found is in those it left: entry and offset. `start`: at
+ * the place where something is put in, after that. Undefined: it cannot be told.
+ */
+export function editPos(op: { before: unknown; base?: unknown; next: Paragraph[]; cuts?: unknown }, row: number, o: number, start: boolean): [row: number, o: number] | undefined {
+  const e = paraEdit(op.before, op.base, op.next, op.cuts)
+  if (!e) return undefined
+  const [starts, texts] = [startsOf(e.base), e.next.map(textOf)]
+  const now = startsOf(texts)
+  const g = starts[row] + Math.min(o, e.base[row].length)
+  let to = g
+  let shift = 0
+  for (const [at, del, ins] of e.cuts) {
+    if (g < at) break
+    const put = () => textIn(texts, now, at + shift, at + shift + ins)
+    if (g > at && g < at + del) to = at + shift + mapByDiff(g - at, textIn(e.base, starts, at, at + del), put())
+    // (lines put in before a paragraph: a caret at its start goes on with its text)
+    else if (g > at || (!del && (start || (!o && !!e.base[row] && put().includes(SEP))))) to = g + shift + ins - del
+    else to = g + shift
+    shift += ins - del
+    if (g < at + del) break
+  }
+  const i = rowAt(now, to)
+  return [i, to - now[i]]
+}
+
+/** what a change replaced in a text, and what it put in there */
+export interface Written {
+  at: number
+  was: string
+  put: string
+}
+
+/**
+ * Whether `cuts`, in order and apart from each other, took out all that `text` says from `from` to `to`. The same words
+ * in capitals now are there still; a break between two lines is no word.
+ */
+export function takesAll(text: string, cuts: Written[], from: number, to: number): boolean {
+  let at = from
+  let left = ''
+  for (const c of cuts) {
+    if (c.put.toUpperCase() === c.was.toUpperCase()) continue
+    left += text.slice(at, Math.max(at, Math.min(c.at, to)))
+    at = Math.max(at, c.at + c.was.length)
+  }
+  return !(left + text.slice(at, Math.max(at, to))).replaceAll('\n', '').replaceAll(SEP, '')
+}
+
+/** whether a change took out all of the text from one place (as `editPos` takes them) to another after it */
+export function editTakes(op: Parameters<typeof editPos>[0], [row, o]: [row: number, o: number], [last, end]: [row: number, o: number]): boolean {
+  const e = paraEdit(op.before, op.base, op.next, op.cuts)
+  if (!e || row > last) return false
+  const [starts, texts] = [startsOf(e.base), e.next.map(textOf)]
+  const now = startsOf(texts)
+  let shift = 0
+  const cuts = e.cuts.map(([at, del, ins]): Written => {
+    const c = { at, was: textIn(e.base, starts, at, at + del), put: textIn(texts, now, at + shift, at + shift + ins) }
+    shift += ins - del
+    return c
+  })
+  return takesAll(e.base.join(SEP), cuts, starts[row] + o, starts[last] + end)
 }
 
 /** whether what a change replaced has to be said: the paragraphs and their texts tell another thing */
@@ -163,41 +244,53 @@ export function cutOf(before: Paragraph[], next: Paragraph[], [head, tail]: [num
 
 /** `x` as JSON, whatever order its keys were set in */
 const stable = (x: unknown) => JSON.stringify(x, (_, v: unknown) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))) : v))
-const lookOf = (p: Paragraph, pd = p.pd) => stable([p.sid, pd, p.ps])
+const lookOf = (p: Paragraph, pd = p.pd) => stable([p.sid, markedAs(pd, undefined), p.ps])
 /** what the second half of a split paragraph says besides: the page break before the paragraph stays with the first */
 const half = (pd?: ParaDirty): ParaDirty => ({ ...pd, pageBreak: false })
 /** `p` with the style, list and spacing of `like` */
-const withLook = (p: Paragraph, { sid, pd, ps, lst, ilvl, marker, markSz, markFont, code }: Paragraph): Paragraph => ({ ...p, sid, pd: p.pd?.pageBreak === false ? half(pd) : pd, ps, lst, ilvl, marker, markSz, markFont, code })
+const withLook = (p: Paragraph, { sid, pd, ps, lst, ilvl, marker, markSz, markFont, code }: Paragraph): Paragraph => ({ ...p, sid, pd: markedAs(p.pd?.pageBreak === false ? half(pd) : pd, p.pd?.mark), ps, lst, ilvl, marker, markSz, markFont, code })
 
-/** what the change of `before` to `next`, besides replacing `cuts`, gave another look */
-export function relooked(before: Paragraph[], next: Paragraph[], cuts: Cut[]): Look | undefined {
+/** what the change of `before` to `next`, besides replacing `cuts`, gave another look; `names`: gets those of what it changed */
+export function relooked(before: Paragraph[], next: Paragraph[], cuts: Cut[], names = new Set<string>()): Look | undefined {
   /** [x, y) of the paragraphs: the look of those that start in it, and of its text, run by run */
   const looks = (ps: Paragraph[], starts: number[]) => (x: number, y: number) => {
     const paras: string[] = []
-    const text: [n: number, look: string][] = []
+    const at: Paragraph[] = []
+    const text: [n: number, look: string, run?: Inline][] = []
     for (let j = rowAt(starts, x); j < ps.length && starts[j] <= y; j++) {
       if (starts[j] > x) {
         paras.push(lookOf(ps[j]))
+        at.push(ps[j])
         text.push([1, ''])
       }
       // (not where in the file each comes from: runs alike become one, which has that of the first)
-      for (const r of sliceRuns(ps[j].runs as RRun[], Math.max(0, x - starts[j]), y - starts[j])) text.push([plen([r]), stable(r.t === 'text' ? { ...r, text: '', src: undefined, rp: undefined } : r)])
+      // (a paragraph mark marked as a change, or no longer: the paragraph's look, for this)
+      const mark = starts[j] + plen(ps[j].runs as RRun[])
+      if (ps[j].end && mark >= x && mark <= y) paras.push(stable(ps[j].end))
+      for (const r of sliceRuns(ps[j].runs as RRun[], Math.max(0, x - starts[j]), y - starts[j])) text.push([plen([r]), stable(r.t === 'text' ? { ...r, text: '', src: undefined, rp: undefined } : r), r as Inline])
     }
-    return { paras: paras.join(), text }
+    return { paras: paras.join(), at, text }
   }
   const a = looks(before, startsOf(before.map(textOf)))
   const b = looks(next, startsOf(next.map(textOf)))
   let i = 0
   let j = 0
   let styled = lookOf(before[0]) !== lookOf(next[0])
+  if (styled) givenPara(before[0], next[0], names)
   let [from, to] = [Infinity, 0]
   for (const [at, del, ins] of [...cuts, [lengthOf(before.map(textOf)), 0, 0] as Cut]) {
     const [x, y] = [a(i, at), b(j, j + at - i)]
-    styled ||= x.paras !== y.paras
+    if (x.paras !== y.paras) {
+      styled = true
+      x.at.forEach((p, n) => y.at[n] && givenPara(p, y.at[n], names))
+    }
     for (let g = i, k = 0, l = 0, [n, m] = [0, 0]; k < x.text.length && l < y.text.length; ) {
       // (where the next run of the one or the other ends)
       const step = Math.min(x.text[k][0] - n, y.text[l][0] - m)
-      if (step && x.text[k][1] !== y.text[l][1]) [from, to] = [Math.min(from, g), g + step]
+      if (step && x.text[k][1] !== y.text[l][1]) {
+        ;[from, to] = [Math.min(from, g), g + step]
+        if (x.text[k][2] && y.text[l][2]) givenRuns([x.text[k][2]!], [y.text[l][2]!], names)
+      }
       g += step
       if ((n += step) === x.text[k][0]) k++, (n = 0)
       if ((m += step) === y.text[l][0]) l++, (m = 0)
@@ -209,13 +302,13 @@ export function relooked(before: Paragraph[], next: Paragraph[], cuts: Cut[]): L
 }
 
 /** a change of the text of one paragraph, `ins` in place of `del` characters at `at` (`typed`: be they the same), as `mergeParas` takes it */
-export function textEdit(pid: number, text: string, at: number, del: number, ins: Inline[], typed = false): ParaEdit {
+export function textEdit(pid: number, text: string, at: number, del: number, ins: Inline[], typed = false, given?: unknown): ParaEdit {
   const a = Math.max(0, Math.min(at, text.length))
   const d = Math.max(0, Math.min(del, text.length - a))
   const t = (s: string) => (s ? [{ t: 'text', text: s } as Inline] : [])
   const next = [{ t: 'p', pid, ps: {}, runs: [...t(text.slice(0, a)), ...ins, ...t(text.slice(a + d))] } as Paragraph]
   // (the same characters with another look: they are the ones that were there)
-  if (d && !typed && runsText(ins as RRun[]) === text.slice(a, a + d)) return { before: [pid], base: [text], next, cuts: [], look: [a, a + d], text: true }
+  if (d && !typed && runsText(ins as RRun[]) === text.slice(a, a + d)) return { before: [pid], base: [text], next, cuts: [], look: [a, a + d], ...(isGiven(given) ? { given } : {}), text: true }
   const n = plen(ins as RRun[])
   return { before: [pid], base: [text], next, cuts: d || n ? [[a, d, n]] : [], text: true }
 }
@@ -250,7 +343,7 @@ function sideOf(e: ParaEdit, first: number, starts: number[]): Side {
 }
 
 /** what a cut put in: the paragraphs it starts, and its text */
-function putIn(s: Side, at: number, ins: number): { pids: number[]; text: string; typed: boolean; runs: () => string } {
+function putIn(s: Side, at: number, ins: number): { pids: number[]; text: string; typed: boolean; follows: boolean; runs: () => string } {
   const rows: [number, number, number][] = []
   for (let j = rowAt(s.starts, at); j < s.starts.length && s.starts[j] <= at + ins; j++) rows.push([j, Math.max(0, at - s.starts[j]), at + ins - s.starts[j]])
   const texts = rows.map(([j, a, b]) => textOf(s.next[j]).slice(a, b))
@@ -258,13 +351,28 @@ function putIn(s: Side, at: number, ins: number): { pids: number[]; text: string
     pids: rows.slice(1).map(([j]) => s.pids[j]),
     text: texts.join(SEP),
     typed: texts.some(Boolean),
+    follows: follows(s, at),
     runs: () => JSON.stringify(rows.map(([j, a, b]) => sliceRuns(s.next[j].runs as RRun[], a, b))),
   }
 }
 
 type Put = ReturnType<typeof putIn>
+/**
+ * Whether what `s` puts in at `at` of what it made stands for what it struck right before: the new text of a tracked
+ * change. What someone else puts at that place goes behind both.
+ */
+function follows(s: Side, at: number): boolean {
+  const j = rowAt(s.starts, at)
+  const o = at - s.starts[j]
+  if (!o) return false
+  const near = sliceRuns(s.next[j].runs as RRun[], o - 1, o + 1) as (RRun & { tc?: { k: string; author?: string; date?: string } })[]
+  const [was, put] = [near[0]?.tc, near[1]?.tc]
+  return was?.k === 'del' && put?.k === 'ins' && was.author === put.author && was.date === put.date
+}
+
 /** whether what `a` put in comes before what `b` did, at the same place: asked the other way round, the same one is first */
 function isFirst(a: Side, x: Put, xDel: number, b: Side, y: Put, yDel: number): boolean {
+  if (x.follows !== y.follows) return x.follows
   // (what took the place of something goes with what comes after)
   if (!xDel !== !yDel) return !xDel
   // typing at the place of an Enter stays in the first half, and so do lines pasted
@@ -316,15 +424,21 @@ export function mergeParas(a: ParaEdit, b: ParaEdit, earlier = false): ParaEdit 
   const rows: Row[] = []
   /** the paragraph of the result each of `ids` is in, or that its text went to */
   const into: number[] = []
-  /** adds [x, y) of what `s` made, a paragraph that starts in it by `start` */
-  const put = (s: Side, x: number, y: number, start: (j: number) => void) => {
+  /** [x, y) of what `s` made, which is in one paragraph */
+  const textAt = (s: Side, x: number, y: number) => {
+    const j = rowAt(s.starts, x)
+    return sliceRuns(s.next[j].runs as RRun[], x - s.starts[j], y - s.starts[j]) as Inline[]
+  }
+  /** adds [x, y) of what `s` made, a paragraph that starts in it by `start`; `over`: with what `s` gave it put over the look the other side did, whose text it is `by` places on */
+  const put = (s: Side, x: number, y: number, start: (j: number) => void, over?: { s: Side; by: number }) => {
     for (let j = rowAt(s.starts, x); x < y; j++) {
       const end = j + 1 < s.starts.length ? s.starts[j + 1] - 1 : Infinity
       const to = Math.min(y, end)
       if (to > x) {
         const { runs } = s.next[j]
         const whole = x === s.starts[j] && to - x === plen(runs as RRun[])
-        for (const r of whole ? runs : (sliceRuns(runs as RRun[], x - s.starts[j], to - s.starts[j]) as Inline[])) rows[rows.length - 1].runs.push(r)
+        const own = whole ? runs : (sliceRuns(runs as RRun[], x - s.starts[j], to - s.starts[j]) as Inline[])
+        for (const r of over ? bothRuns(textAt(over.s, x + over.by, to + over.by), own, s.given!) : own) rows[rows.length - 1].runs.push(r)
       }
       if (y <= end) return
       start(j + 1)
@@ -349,7 +463,14 @@ export function mergeParas(a: ParaEdit, b: ParaEdit, earlier = false): ParaEdit 
     const renamed = (s: Side) => s.renamed && i === s.first
     const mine = renamed(A) !== renamed(B) ? renamed(A) : pick(A.styled, B.styled) === A
     into[i] = rows.length
-    rows.push({ p: (p && q ? (mine ? p : q) : (p ?? q))!, part: isPart(ids, i), made: false, runs: [] })
+    const [won, lost] = !p || (q && !mine) ? [q!, p] : [p, q]
+    const { given } = won === p ? A : B
+    // (who gave it a look, or won a tie, need not be the one whose edit gave its mark one)
+    const both = lost && A.styled && B.styled && given && won.pid === lost.pid
+    let row = both ? bothParas(lost, won, given) : won.pd?.mark || !lost?.pd?.mark ? won : { ...won, pd: markedAs(won.pd, lost.pd.mark) }
+    // (a change of the paragraph mark that one of the two made is not lost to the other's look)
+    if (!row.end && lost?.end) row = { ...row, end: lost.end, edited: true }
+    rows.push({ p: row, part: isPart(ids, i), made: false, runs: [] })
   }
   const insert = (s: Side, at: number, ins: number) =>
     put(s, at, at + ins, (j) => {
@@ -419,7 +540,9 @@ export function mergeParas(a: ParaEdit, b: ParaEdit, earlier = false): ParaEdit 
     if (!outA && !outB) {
       const isIn = (s: Side) => g >= s.from && g < s.to && (!s.text || looks(s, g))
       const s = isIn(A) && isIn(B) ? pick(looks(A, g), looks(B, g)) : isIn(A) ? A : B
-      put(s, g - s.from + s.shift, to - s.from + s.shift, () => open(i, q + starts[i++] - g))
+      const t = s === A ? B : A
+      const both = isIn(t) && looks(A, g) && looks(B, g) && s.given
+      put(s, g - s.from + s.shift, to - s.from + s.shift, () => open(i, q + starts[i++] - g), both ? { s: t, by: s.from - s.shift - t.from + t.shift } : undefined)
       if (Array.isArray(A.look) && looks(A, g)) looked.push([q, q + to - g])
     } else {
       for (; i < starts.length && starts[i] <= to; i++) {
@@ -503,5 +626,6 @@ function within(before: number[], base: string[], next: Paragraph[], cuts: Cut[]
     next: next.slice(lo, next.length - (before.length - 1 - hi)),
     cuts: cuts.map(([at, del, ins]) => [at - s, del, ins]),
     ...(look ? { look } : {}),
+    ...(look && a.given ? { given: a.given } : {}),
   }
 }

@@ -55,11 +55,11 @@ async function write(v: Viewer, text: string) {
 }
 
 describe('comments in a shared room', () => {
-  for (const [where, find, placed] of [
-    ['another paragraph', 'Highlights', true],
-    ['the paragraph of its words', 'This document', false],
+  for (const [where, find, words] of [
+    ['another paragraph', 'Highlights', 'This document shows'],
+    ['its words', 'This document', 'This documents shows'],
   ] as const) {
-    test(`docx: a collaborator types in ${where} while a comment is put away: it is ${placed ? 'posted on its words' : 'to be placed again'}`, async () => {
+    test(`docx: a collaborator types in ${where} while a comment is put away: it is posted on its words`, async () => {
       const id = await room('sample.docx')
       const a = await join(id, 'Ann', 'shared.docx')
       const b = await join(id, 'Bob', 'shared.docx')
@@ -75,19 +75,13 @@ describe('comments in a shared room', () => {
       await a.page.locator('[data-testid="de-comments-toggle"]').click()
       const box = a.page.locator('.de-cm-draft textarea')
       await box.press('Enter')
-      if (placed) {
-        await a.waitEvent('comment', 1)
-        await until(b, async () => (await b.page.locator('.de-pages [data-cm]').allInnerTexts()).join('') === 'This document shows', 'range at Bob')
-      } else {
-        await a.page.locator('.de-cm-unplaced').waitFor()
-        expect(await box.inputValue()).toBe('a remark')
-        expect(await a.events('comment')).toEqual([])
-      }
+      await a.waitEvent('comment', 1)
+      await until(b, async () => (await b.page.locator('.de-pages [data-cm]').allInnerTexts()).join('') === words, 'range at Bob')
       expect(a.errors).toEqual([])
     })
   }
 
-  test('docx: a collaborator edits the words while their reader is in view mode: the draft is to be placed again', async () => {
+  test('docx: a collaborator edits the words while their reader is in view mode: the draft is posted on them', async () => {
     const id = await room('sample.docx')
     const a = await join(id, 'Ann', 'shared.docx')
     const b = await join(id, 'Bob', 'shared.docx')
@@ -101,11 +95,9 @@ describe('comments in a shared room', () => {
     await b.page.keyboard.type('s')
     await until(a, async () => (await a.page.locator('.de-pages').innerText()).includes('This documents'), 'typing at Ann')
     await a.barButton('Edit').click()
-    await a.page.locator('.de-cm-unplaced').waitFor()
-    const box = a.page.locator('.de-cm-draft textarea')
-    await box.press('Enter')
-    expect(await box.inputValue()).toBe('a remark')
-    expect(await a.events('comment')).toEqual([])
+    await a.page.locator('.de-cm-draft textarea').press('Enter')
+    await a.waitEvent('comment', 1)
+    await until(b, async () => (await b.page.locator('.de-pages [data-cm]').allInnerTexts()).join('') === 'This documents shows', 'range at Bob')
     expect(a.errors).toEqual([])
   })
 

@@ -151,7 +151,8 @@ function attachInput(ed: DocxEditor) {
   const on = new Map<string, (e: unknown) => void>()
   const g = globalThis as Record<string, unknown>
   const doc = g.document
-  g.document = { addEventListener() {}, removeEventListener() {} }
+  const page = { addEventListener() {}, removeEventListener() {}, getSelection: () => null }
+  g.document = page
   try {
     ed.input.attach({
       addEventListener: (type: string, fn: (e: unknown) => void) => on.set(type, fn),
@@ -159,7 +160,7 @@ function attachInput(ed: DocxEditor) {
       contains: () => false,
       querySelectorAll: () => [],
       getRootNode: () => ({}),
-      ownerDocument: { getSelection: () => null },
+      ownerDocument: page,
     } as unknown as HTMLElement)
   } finally {
     g.document = doc

@@ -72,8 +72,8 @@ describe('docx table formatting', () => {
     const v = await open()
     await dragCells(v, 'South', '110')
     await v.btn('Cell color').click()
-    const sw = v.page.locator('.de-tb-color .de-tb-grid button[title^="#"]').nth(3)
-    const color = (await sw.getAttribute('title'))!.toLowerCase()
+    const sw = v.page.locator('.de-tb-color .de-tb-grid button[data-color]').nth(3)
+    const color = (await sw.getAttribute('data-color'))!.toLowerCase()
     await sw.click()
     await v.page.waitForTimeout(150)
 

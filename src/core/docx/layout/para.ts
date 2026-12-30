@@ -7,6 +7,8 @@
  * room floats leave), `drawLine` (the commands of one line at its place on the page).
  */
 import type { Font } from '../../font/font'
+import { mirrored, orderLine, resolveBidi, RTL } from '../../bidi'
+import { around, type Around } from '../../font/joining'
 import { composedAt, isHidden } from '../../font/text'
 import { stdAdvance, stdCode, stdFont, stdWidth } from '../../draw/stdfont'
 import { parseColor, rectPath } from '../../draw/path'
@@ -18,9 +20,12 @@ import { awayLabel } from '../away'
 import { served, servingFont, symbolFontOf, symbolText } from '../../draw/symbol'
 import { isSymbolFont } from '../../symbol'
 import { highlight, languageOf } from '../../syntax'
+import { scriptParts } from '../scripts'
 import { isSectionPages } from '../sections'
-import type { Block, Inline, ListMarker, NoteRef, Paragraph, PTab, RunStyle, SymChar, TabLeader } from '../types'
+import { effectOf, fontFeatures, type Effect } from '../charlook'
+import type { Block, Border, Inline, ListMarker, NoteRef, Paragraph, ParaStyle, PTab, RunStyle, SymChar, TabLeader } from '../types'
 import { over, type Env, type FieldValues } from './env'
+import { Tagger, type ParaTags } from './tags'
 
 export const PX = 96 / 72
 const BLACK: Rgba = { r: 0, g: 0, b: 0, a: 1 }
@@ -65,6 +70,13 @@ export interface TextSeg {
   desc: number
   gap: number
   underline?: { kind: string; pos: number; th: number; color: Rgba }
+  /** how much of `rise` is asked for by itself (w:position), px */
+  pos?: number
+  /** the box around it (w:bdr) */
+  bdr?: Border
+  /** the marks over or under its letters: how large (px), and the room they take of the line above and below the text */
+  marks?: { kind: NonNullable<RunStyle['em']>; size: number; up: number; down: number }
+  fx?: Effect
   strike?: { n: 1 | 2; pos: number; th: number }
   highlight?: Rgba
   href?: string
@@ -75,6 +87,8 @@ export interface TextSeg {
   leaders?: Partial<Record<TabLeader, { glyph: number; adv: number; font: Font | StdFont }>>
   /** the list marker */
   marker?: boolean
+  /** its language, where that is not the document's (a tagged PDF says it) */
+  lang?: string
   /** right-to-left text (Hebrew, Arabic…): its glyphs are drawn from right to left (an odd `lvl`) */
   rtl?: boolean
   /** the embedding level of text of a paragraph with right-to-left text: 0 and 2 run left to right, 1 right to left */
@@ -118,6 +132,33 @@ function awayBox(size: number, label: TextSeg[], dots: TextSeg[]): ObjSeg {
   }
 }
 
+/** between the text and the guide text of a ruby, in the list its measured parts are kept in */
+const GUIDE: TextSeg = { k: 'text', text: '', size: 0, rise: 0, color: BLACK, pieces: [], adv: new Float64Array(0), starts: new Uint8Array(0), asc: 0, desc: 0, gap: 0 }
+
+/** text with its guide text over it (furigana, pinyin): as wide as the wider of the two, the other in the middle; no line ends in it */
+function rubyBox(text: TextSeg[], guide: TextSeg[]): ObjSeg {
+  const width = (segs: TextSeg[]) => segs.reduce((n, s) => n + s.adv.reduce((a, b) => a + b, 0), 0)
+  const most = (segs: TextSeg[], k: 'asc' | 'desc' | 'gap') => Math.max(0, ...segs.map((s) => s[k]))
+  const [wt, wg] = [width(text), width(guide)]
+  const w = Math.max(wt, wg)
+  const [asc, desc] = [most(text, 'asc'), most(guide, 'desc')]
+  // (raised or lowered text has its guide with it)
+  const { rise = 0, pos = 0 } = text[0] ?? {}
+  const draw = (segs: TextSeg[], x: number, y: number, out: DrawItem[]) => {
+    segs.forEach((s, si) => (x = emit(out, s, 0, s.text.length, x, y, () => 0, { tabs: new Map() } as Line, si)))
+  }
+  return {
+    k: 'obj',
+    w,
+    asc: asc + desc + most(guide, 'asc') + rise,
+    text: { asc, desc: most(text, 'desc'), gap: most(text, 'gap'), rise, pos },
+    draw: (x, baseline, out) => {
+      draw(text, x + (w - wt) / 2, baseline, out)
+      draw(guide, x + (w - wg) / 2, baseline - rise - asc - desc, out)
+    },
+  }
+}
+
 /** a picture, a chart, a text box in the line: drawn by itself */
 export interface ObjSeg {
   k: 'obj'
@@ -127,6 +168,13 @@ export interface ObjSeg {
   /** `room`: the width of the line it stands on */
   draw(x: number, baseline: number, out: DrawItem[], room?: number): void
   href?: string
+  /** it is text (with ruby over it): the metrics of that, which the line has as it has those of the text beside it */
+  text?: { asc: number; desc: number; gap: number; rise: number; pos: number }
+  bdr?: Border
+  /** the language of its text, as a text's */
+  lang?: string
+  /** a picture or chart, with its description (a tagged PDF's Figure) */
+  figure?: { alt?: string }
   /** its embedding level where the paragraph's directions were resolved (as a text's `lvl`): it stands with the text around it */
   lvl?: number
 }
@@ -139,6 +187,8 @@ export interface FloatObj {
   inl: Extract<Inline, { t: 'img' | 'box' | 'shape' }>
   w: number
   h: number
+  /** how far a turned picture's frame reaches past the unturned one, left and above */
+  lean?: [number, number]
   draw(x: number, y: number, out: DrawItem[]): void
 }
 
@@ -159,10 +209,21 @@ export interface MPara {
   tabs: { pos: number; a: string; ld?: TabLeader }[]
   /** the decimal symbol of the document, where that says it */
   decimal?: string
+  /** a justified line that ends with a line break is not stretched (`Env.breakShort`) */
+  breakShort?: boolean
   /** the field values the paragraph was measured with (measured again when they change) */
   key: string
   /** for each bookmark of the paragraph, the segment it stands before */
   bm?: number[]
+  /** the soft hyphens, by the segment of the character before them */
+  soft?: Map<number, Soft>
+}
+
+/** soft hyphens after characters of a segment: where they stand in its text, and the hyphen a line that ends at one shows */
+interface Soft {
+  at: Set<number>
+  hyphen: TextSeg
+  w: number
 }
 
 /** where text is set on a line: from `x` (px from the text margin), `w` wide, the line's top at `top` */
@@ -197,75 +258,12 @@ export interface Line {
   inked: number
   /** the tabs of the line: their widths and leaders by `s:i` */
   tabs: Map<string, TabW>
-  /** the paragraph ends on it, or a line break: not stretched when justified (a break is, as in Word) */
+  /** the paragraph ends on it, or a line break: not stretched when justified (one that ends with a break is, unless the document says not to) */
   last: boolean
+  /** the hyphen it ends with: it was broken at a soft hyphen */
+  hyphen?: TextSeg
   notes: NoteRef[]
 }
-
-/**
- * Characters that are strong right to left: the blocks of the right-to-left scripts (Hebrew, Arabic, Syriac, Thaana, N'Ko,
- * Samaritan, Mandaic…; their presentation forms), those of the supplementary planes (Phoenician, Adlam, Mende Kikakui,
- * Arabic mathematical symbols…), and the marks U+200F and U+061C. Every test of a direction goes by these ranges.
- */
-const RTL_RANGES: [number, number][] = [[0x590, 0x8ff], [0x200f, 0x200f], [0xfb1d, 0xfdff], [0xfe70, 0xfeff], [0x10800, 0x10fff], [0x1e800, 0x1efff]]
-const isRtlCp = (cp: number) => cp >= 0x590 && RTL_RANGES.some(([a, b]) => cp >= a && cp <= b)
-/** text with a right-to-left character in it (a surrogate pair is one character: the `u` flag) */
-const RTL = new RegExp(`[${RTL_RANGES.map(([a, b]) => `\\u{${a.toString(16)}}-\\u{${b.toString(16)}}`).join('')}]`, 'u')
-const isDigitCp = (cp: number) => (cp >= 0x30 && cp <= 0x39) || (cp >= 0x660 && cp <= 0x669) || (cp >= 0x6f0 && cp <= 0x6f9)
-
-/**
- * The direction of each UTF-16 unit of `text` by the basic rules of the Unicode bidirectional algorithm (no explicit
- * embeddings): 1 for right-to-left letters, 2 for numbers (digits with `. , : / -` between them: drawn left to right, but
- * after right-to-left text standing in its sequence), 0 for the rest. A number after left-to-right text is left to
- * right; a neutral (space, punctuation) between two of one direction goes the way they do, otherwise the way of the
- * paragraph (`base`: 1 when it is right to left). The two units of a surrogate pair go alike.
- */
-function resolveBidi(text: string, base: 0 | 1): Uint8Array {
-  const n = text.length
-  // 0 left to right, 1 right to left, 2 number, 3 neutral
-  const cls = new Uint8Array(n).fill(3)
-  let prev = 3
-  for (let i = 0; i < n; ) {
-    const cp = text.codePointAt(i)!
-    const w = cp > 0xffff ? 2 : 1
-    let c: number
-    if (isDigitCp(cp)) c = 2
-    else if (isRtlCp(cp)) c = 1
-    else if ((cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a) || cp === 0x200e) c = 0
-    else if (cp < 0xaa) c = 3
-    // (a mark goes the way of the letter it is on)
-    else c = cp >= 0x300 && /\p{M}/u.test(String.fromCodePoint(cp)) ? prev : /\p{L}/u.test(String.fromCodePoint(cp)) ? 0 : 3
-    for (let k = 0; k < w; k++) cls[i + k] = c
-    prev = c
-    i += w
-  }
-  // a separator between two digits is part of the number
-  for (let i = 1; i + 1 < n; i++) if (cls[i] === 3 && cls[i - 1] === 2 && cls[i + 1] === 2 && '.,:/-'.includes(text[i])) cls[i] = 2
-  // a number after left-to-right text (or at the start of a left-to-right paragraph) is left to right
-  let strong: number = base
-  for (let i = 0; i < n; i++) {
-    if (cls[i] < 2) strong = cls[i]
-    else if (cls[i] === 2 && strong === 0) cls[i] = 0
-  }
-  // neutrals: a number counts as right to left next to them
-  const side = (c: number) => (c === 0 ? 0 : 1)
-  for (let i = 0; i < n; ) {
-    if (cls[i] !== 3) {
-      i++
-      continue
-    }
-    let j = i
-    while (j < n && cls[j] === 3) j++
-    const left = i > 0 ? side(cls[i - 1]) : base
-    const right = j < n ? side(cls[j]) : base
-    cls.fill(left === right ? left : base, i, j)
-    i = j
-  }
-  return cls
-}
-
-/** the embedding level of text of direction `d` (see `resolveBidi`) in a paragraph of level `base` */
-const levelOf = (d: number, base: 0 | 1) => (d === 1 ? 1 : d === 2 ? 2 : base ? 2 : 0)
 
 /** where the directions of a text change (to tell whether text measured for other neighbours is still the same) */
 function dirSig(d: Uint8Array): string {
@@ -292,33 +290,7 @@ export function mixedDirections(p: Paragraph): boolean {
 }
 const rtlText = new WeakMap<Paragraph, boolean>()
 /** the directions a paragraph's text was last resolved to, and the texts of its fields then (they change by the page) */
-const resolved = new WeakMap<Paragraph, { fields: string; dirs: Map<number, Uint8Array> }>()
-
-/** the items of a line in the order they are drawn from the left: the reversals of the bidirectional algorithm's rule L2 */
-function visualOrder<T>(items: T[], levels: number[]): T[] {
-  let max = 0
-  let minOdd = Infinity
-  for (const l of levels) {
-    if (l > max) max = l
-    if (l & 1 && l < minOdd) minOdd = l
-  }
-  const out = items.slice()
-  const lv = levels.slice()
-  for (let l = max; l >= minOdd; l--) {
-    for (let i = 0; i < out.length; ) {
-      if (lv[i] < l) {
-        i++
-        continue
-      }
-      let j = i
-      while (j < out.length && lv[j] >= l) j++
-      out.splice(i, j - i, ...out.slice(i, j).reverse())
-      lv.splice(i, j - i, ...lv.slice(i, j).reverse())
-      i = j
-    }
-  }
-  return out
-}
+const resolved = new WeakMap<Paragraph, { fields: string; dirs: Map<number, Uint8Array>; joins: Map<number, Around> }>()
 
 /** appends a list to another one item by item (a spread of a long list would pass the runtime's limit of arguments) */
 function add<T>(to: T[], from: T[]) {
@@ -326,6 +298,18 @@ function add<T>(to: T[], from: T[]) {
 }
 
 const isSpace = (c: string) => c === ' ' || c === '\u3000'
+
+const SOFT = '\u00ad'
+/** a run's text as it is measured: without its soft hyphens (letters join and stand as if they were not there) */
+const unsoft = (text: string) => text.replaceAll(SOFT, '')
+/** where the soft hyphens of a run's text stand in the text measured (capitals can be more characters: ß) */
+function softAt(text: string, s: RunStyle): number[] {
+  const out: number[] = []
+  let at = 0
+  const parts = text.split(SOFT)
+  for (const part of parts.slice(0, -1)) out.push((at += s.caps || s.smallCaps ? part.toUpperCase().length : part.length))
+  return out
+}
 /** characters a line breaks around: CJK ideographs, kana, Hangul */
 const isCjk = (cp: number) => (cp >= 0x2e80 && cp <= 0x9fff) || (cp >= 0xac00 && cp <= 0xd7af) || (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xff00 && cp <= 0xffef) || (cp >= 0x20000 && cp <= 0x323af)
 /** characters a CJK line does not start with (kinsoku), and does not end with */
@@ -335,7 +319,7 @@ const NO_END = new Set([...'‘“（〔［｛〈《「『【([{'])
 /** a RunStyle's look as drawn: the size, the font, the colors (px) */
 export function runLook(env: Env, s: RunStyle) {
   const size = (s.sz ?? env.size) * PX
-  return { font: s.font ?? env.font, size, bold: !!s.b, italic: !!s.i, color: color(s.color) ?? color(autoInk(runFill(s) ?? env.behind)) ?? BLACK }
+  return { font: s.font ?? env.font, size, bold: !!s.b, italic: !!s.i, color: color(s.color) ?? color(env.ink) ?? color(autoInk(runFill(s) ?? env.behind)) ?? BLACK }
 }
 
 export const color = (hex: string | undefined): Rgba | undefined => (hex ? (parseColor(hex) ?? undefined) : undefined)
@@ -350,35 +334,42 @@ function orderOf(clusters: number[]): 'asc' | 'desc' | null {
   return asc ? 'asc' : desc ? 'desc' : null
 }
 
-type TextExtra = { href?: string; note?: NoteRef; ptab?: PTab; marker?: boolean; tc?: Inline['tc']; math?: boolean }
+type TextExtra = { around?: Around; href?: string; note?: NoteRef; ptab?: PTab; marker?: boolean; tc?: Inline['tc']; math?: boolean }
 
 /**
  * Text in one style measured, one segment for each stretch of one direction (`dirs`: the directions of its units as the
  * paragraph's text gives them, else worked out from the text alone; `base`: the paragraph's level, 1 when it is right to left).
  */
 async function measureText(env: Env, text: string, s: RunStyle, extra: TextExtra & { dirs?: Uint8Array; base?: 0 | 1 }): Promise<TextSeg[]> {
-  const { dirs: given, base = 0, ...rest } = extra
+  const { dirs: given, base = 0, around: outer, ...rest } = extra
   const dirs = given && given.length === text.length ? given : base || RTL.test(text) ? resolveBidi(text, base) : undefined
-  if (!dirs) return measureOne(env, text, s, rest)
+  if (!dirs) return measureOne(env, text, s, rest, undefined, outer)
   const out: TextSeg[] = []
   for (let a = 0; a < text.length; ) {
     let b = a + 1
     while (b < text.length && dirs[b] === dirs[a]) b++
-    add(out, await measureOne(env, text.slice(a, b), s, rest, levelOf(dirs[a], base)))
+    add(out, await measureOne(env, text.slice(a, b), s, rest, dirs[a], around(text, a, b, outer)))
     a = b
   }
   return out
 }
 
 /** text of one direction in one style measured: its pieces in the fonts that serve it, the line metrics of the first */
-async function measureOne(env: Env, text: string, s: RunStyle, extra: TextExtra, lvl?: number): Promise<TextSeg[]> {
+async function measureOne(env: Env, text: string, s: RunStyle, extra: TextExtra, lvl?: number, outer?: Around): Promise<TextSeg[]> {
+  // the characters of other scripts, in their fonts and sizes
+  const parts = scriptParts(text, s)
+  if (parts) {
+    const out: TextSeg[] = []
+    for (const p of parts) add(out, await measureOne(env, text.slice(p.from, p.to), p.s, extra, lvl, around(text, p.from, p.to, outer)))
+    return out
+  }
   // small capitals: lower case letters as capitals of 4/5 the size (each stretch measured alone)
   if (s.smallCaps && !s.caps && /\p{Ll}/u.test(text)) {
     const out: TextSeg[] = []
     // (a letter's combining marks stay with it)
     for (const m of text.matchAll(/(?:\p{Ll}\p{M}*)+|[^\p{Ll}]+/gu)) {
       const lower = /\p{Ll}/u.test(m[0])
-      add(out, await measureOne(env, lower ? m[0].toUpperCase() : m[0], lower ? { ...s, smallCaps: false, sz: (s.sz ?? env.size) * 0.8 } : { ...s, smallCaps: false }, extra, lvl))
+      add(out, await measureOne(env, lower ? m[0].toUpperCase() : m[0], lower ? { ...s, smallCaps: false, sz: (s.sz ?? env.size) * 0.8 } : { ...s, smallCaps: false }, extra, lvl, around(text, m.index, m.index + m[0].length, outer)))
     }
     return out
   }
@@ -386,12 +377,12 @@ async function measureOne(env: Env, text: string, s: RunStyle, extra: TextExtra,
   const shown = s.caps ? text.toUpperCase() : text
   const sizeNominal = look.size
   const size = s.va ? sizeNominal * (2 / 3) : sizeNominal
-  const rise = s.va === 'sup' ? sizeNominal * 0.33 : s.va === 'sub' ? -sizeNominal * 0.14 : 0
+  const rise = (s.va === 'sup' ? sizeNominal * 0.33 : s.va === 'sub' ? -sizeNominal * 0.14 : 0) + (s.pos ?? 0) * PX
   const weight = s.b ? 700 : 400
   // character spacing as Word allows it (-1584 to 1584 pt)
   const spacing = s.spacing ? Math.max(-1584, Math.min(1584, s.spacing)) * PX : 0
   // (Word sets text without kerning or ligatures unless the document asks for them)
-  const m = await env.fonts.measure({ text: shown, font: look.font, size, weight, italic: !!s.i, kerning: false, ligatures: false, letterSpacing: spacing })
+  const m = await env.fonts.measure({ text: shown, font: look.font, size, weight, italic: !!s.i, ...fontFeatures(s, sizeNominal / PX, shown), letterSpacing: spacing, ...(lvl !== undefined && lvl & 1 ? { rtl: true } : {}), ...(outer ? { around: outer } : {}) })
   const adv = new Float64Array(shown.length)
   const starts = new Uint8Array(shown.length)
   const pieces: Piece[] = []
@@ -437,7 +428,7 @@ async function measureOne(env: Env, text: string, s: RunStyle, extra: TextExtra,
         // (a letter and its marks that Helvetica has as one character)
         const c = composedAt(shown, i)
         if (c && c.end <= p.to && c.text.length === 1 && stdCode(c.text.charCodeAt(0)) !== 0x3f) (cp = c.text.charCodeAt(0)), (next = c.end)
-        const code = stdCode(cp)
+        const code = stdCode(lvl !== undefined && lvl & 1 ? mirrored(cp) : cp)
         const w = (stdAdvance(cp, code, !!s.b) * size) / 1000 + (isHidden(cp) ? 0 : spacing)
         glyphs.push(code)
         advances.push(w)
@@ -456,7 +447,8 @@ async function measureOne(env: Env, text: string, s: RunStyle, extra: TextExtra,
   // tracked changes as the view shows them: inserted text underlined, deleted text struck through, in the author's color
   const tc = extra.tc
   const tcColor = tc ? (color(env.authorColor(tc.author)) ?? look.color) : undefined
-  const fg = tcColor ?? look.color
+  const fx = effectOf(s)
+  const fg = tcColor ?? color(fx?.ink) ?? look.color
   const u = s.u && s.u !== 'none' ? s.u : tc?.k === 'ins' ? 'single' : undefined
   const seg: TextSeg = {
     k: 'text',
@@ -470,13 +462,19 @@ async function measureOne(env: Env, text: string, s: RunStyle, extra: TextExtra,
     asc: metrics.asc,
     desc: metrics.desc,
     gap: metrics.gap,
-    ...(u ? { underline: { kind: u, pos: metrics.ul[0], th: metrics.ul[1], color: fg } } : {}),
+    ...(u ? { underline: { kind: u, pos: metrics.ul[0], th: metrics.ul[1], color: tcColor ?? color(s.uc) ?? fg } } : {}),
+    ...(s.pos ? { pos: s.pos * PX } : {}),
+    ...(s.bdr ? { bdr: s.bdr } : {}),
+    ...(s.em ? { marks: { kind: s.em, size, up: s.em === 'underDot' ? 0 : (metrics.asc + metrics.desc) / 2, down: s.em === 'underDot' ? (metrics.asc + metrics.desc) / 2 : 0 } } : {}),
+    ...(fx ? { fx } : {}),
     ...(s.strike || s.dstrike || tc?.k === 'del' ? { strike: { n: s.dstrike ? 2 : 1, pos: metrics.st[0], th: metrics.st[1] } } : {}),
     ...(s.hl || s.shd ? { highlight: color(s.hl ?? s.shd) } : {}),
     ...(extra.href ? { href: extra.href } : {}),
     ...(extra.note ? { note: extra.note } : {}),
     ...(extra.ptab ? { ptab: extra.ptab } : {}),
     ...(extra.marker ? { marker: true } : {}),
+    // (a marker's style is the numbering's, not a run's read for its language)
+    ...(s.lang && !extra.marker ? { lang: s.lang } : {}),
     ...(lvl !== undefined ? { lvl, ...(lvl & 1 ? { rtl: true } : {}) } : {}),
   }
   if (shown.includes('\t')) seg.leaders = await leaders(env, s, size)
@@ -509,6 +507,34 @@ async function leaders(env: Env, s: RunStyle, size: number): Promise<TextSeg['le
   return out
 }
 
+const rooms = new WeakMap<readonly string[], Map<string, number>>()
+
+/** `segs` of run `x`, as wide as the widest of what it may come to show (`hold`): the rest is left empty after it */
+async function roomed(env: Env, x: Extract<Inline, { t: 'text' | 'ref' }>, segs: TextSeg[]): Promise<TextSeg[]> {
+  const last = segs[segs.length - 1]
+  if (!x.hold || !last) return segs
+  const width = (list: TextSeg[]) => list.reduce((w, s) => w + s.adv.reduce((a, b) => a + b, 0), 0)
+  let byLook = rooms.get(x.hold)
+  if (!byLook) rooms.set(x.hold, (byLook = new Map()))
+  const look = JSON.stringify(x.s)
+  let room = byLook.get(look)
+  if (room === undefined) {
+    room = 0
+    for (const text of x.hold) room = Math.max(room, width(await measureText(env, text, x.s, {})))
+    byLook.set(look, room)
+  }
+  const more = room - width(segs)
+  const piece = last.pieces[last.pieces.length - 1]
+  if (more <= 0 || !piece) return segs
+  const adv = last.adv.slice()
+  let i = adv.length - 1
+  while (i > 0 && !last.starts[i]) i--
+  adv[i] += more
+  const advances = piece.advances.slice()
+  advances[advances.length - 1] += more
+  return [...segs.slice(0, -1), { ...last, adv, pieces: [...last.pieces.slice(0, -1), { ...piece, advances }] }]
+}
+
 /** the text a field shows, with the values of where it is */
 export function fieldText(x: Extract<Inline, { t: 'field' }>, f: FieldValues): string {
   if (x.kind === 'PAGE') return f.page(x.instr)
@@ -523,6 +549,8 @@ export function fieldText(x: Extract<Inline, { t: 'field' }>, f: FieldValues): s
 function lateTexts(p: Paragraph, f: FieldValues): Map<number, string> {
   const out = new Map<number, string>()
   const runs = p.runs
+  // (the fields worked out already: what stands between two runs of one does not make it show twice)
+  const done = new Set<string>()
   for (let i = 0; i < runs.length; ) {
     const x = runs[i]
     if (x.t !== 'text' || !x.fld) {
@@ -533,7 +561,10 @@ function lateTexts(p: Paragraph, f: FieldValues): Map<number, string> {
     while (end < runs.length && runs[end].t === 'text' && (runs[end] as typeof x).fld === x.fld && (runs[end] as typeof x).fn === x.fn) end++
     const parts = runs.slice(i, end) as (typeof x)[]
     const value = f.late(x.fld, parts.map((r) => r.text).join(''))
-    parts.forEach((r, k) => out.set(i + k, value === undefined ? r.text : k ? '' : value))
+    const key = `${x.fn}\0${x.fld}`
+    const shown = x.fn !== undefined && done.has(key)
+    if (value !== undefined) done.add(key)
+    parts.forEach((r, k) => out.set(i + k, value === undefined ? r.text : k || shown ? '' : value))
     i = end
   }
   return out
@@ -642,10 +673,46 @@ async function symbolIn(env: Env, text: string, s: RunStyle, { font, char }: Sym
   return [got === own ? glyph : text, got ? { ...s, font: got } : s]
 }
 
+/**
+ * A check box of a form: its character where a font has it (then the look it is set in), else a box drawn as large: the
+ * built-in fonts have none, and a form that prints `?` says nothing of what was ticked.
+ */
+async function formBox(env: Env, text: string, s: RunStyle): Promise<RunStyle | ObjSeg> {
+  const look = runLook(env, s)
+  const got = await foundOnce(env, [text, '', look.font, s.b ? 'b' : '', s.i ? 'i' : ''].join('\0'), () => servingFont(env.fonts, text, look.font, [], look))
+  if (got) return { ...s, font: got }
+  const w = look.size * 0.7
+  const gap = look.size * 0.08
+  return {
+    k: 'obj', w: w + 2 * gap, asc: w,
+    draw(x, base, out) {
+      const [l, t] = [x + gap, base - w]
+      const cross: Seg[] = text === '\u2612' ? [{ k: 'M', x: l + w * 0.2, y: t + w * 0.2 }, { k: 'L', x: l + w * 0.8, y: t + w * 0.8 }, { k: 'M', x: l + w * 0.8, y: t + w * 0.2 }, { k: 'L', x: l + w * 0.2, y: t + w * 0.8 }] : []
+      out.push({ t: 'path', d: [...rectPath(l, t, w, w), ...cross], stroke: { paint: { t: 'color', color: look.color }, width: Math.max(0.5, look.size * (s.b ? 0.09 : 0.06)) } })
+    },
+  }
+}
+
+/** what `obj` draws, its first `width` px of it, and what reaches `past` px beyond its frame */
+function cut(obj: NonNullable<Awaited<ReturnType<Env['object']>>>, width: number, past = 0): typeof obj {
+  return {
+    w: width,
+    h: obj.h,
+    draw(x, y, out) {
+      const items: DrawItem[] = []
+      obj.draw(x, y, items)
+      out.push({ t: 'group', clip: rectPath(x - past, y - past, width + 2 * past, obj.h + 2 * past), items })
+    },
+  }
+}
+
 /** Measures a paragraph's runs (cached by paragraph, field values and the width text boxes are laid out in). */
-export async function measurePara(on: Env, p: Paragraph, f: FieldValues): Promise<MPara> {
+export async function measurePara(on: Env, p: Paragraph, f: FieldValues, room?: number): Promise<MPara> {
   const env = over(on, p.ps.shd)
-  const { key, late } = fieldKey(p, f)
+  const fields = fieldKey(p, f)
+  const late = fields.late
+  // (a horizontal rule is as wide as the room it is measured for)
+  const key = p.runs.some((x) => x.t === 'shape' && x.rule) ? `${fields.key}~${room}` : fields.key
   let byPara = mcache.get(env)
   if (!byPara) mcache.set(env, (byPara = new WeakMap()))
   let byKey = byPara.get(p)
@@ -677,6 +744,8 @@ export async function measurePara(on: Env, p: Paragraph, f: FieldValues): Promis
   // the directions of the paragraph's text, worked out over all of it (a space between two runs goes the way both sides do)
   const base = ps.bidi ? 1 : 0
   let dirs = new Map<number, Uint8Array>()
+  /** for each run with letters of another next to them that they join with */
+  let joins = new Map<number, Around>()
   if (mixedDirections(p)) {
     // (the text of every run but its fields' is the same on every page: the directions are those of the last time
     // while the fields show the same)
@@ -687,32 +756,37 @@ export async function measurePara(on: Env, p: Paragraph, f: FieldValues): Promis
       else if (x.t === 'ref' && x.fld && !x.ptab) fields += `${ri}:${f.late(x.fld, x.text) ?? x.text}\0`
     })
     const known = resolved.get(p)
-    if (known && known.fields === fields) dirs = known.dirs
+    if (known && known.fields === fields) ({ dirs, joins } = known)
     else {
       const parts: [number, string][] = []
       if (p.marker?.text) parts.push([-1, p.marker.text + (p.marker.tab ? '\t' : '')])
       p.runs.forEach((x, ri) => {
-        if (x.t === 'text') parts.push([ri, (x.fld ? (late.get(ri) ?? x.text) : x.text).replace(/\u00ad/g, '')])
+        if (x.t === 'text') parts.push([ri, unsoft(x.fld ? (late.get(ri) ?? x.text) : x.text)])
         else if (x.t === 'field') parts.push([ri, fieldText(x, f)])
         else if (x.t === 'ref' && x.note && !x.text) parts.push([ri, JOINER])
         else if (x.t === 'ref') parts.push([ri, x.ptab ? '\t' : x.fld ? (f.late(x.fld, x.text) ?? x.text) : x.text])
         // (a picture or box; one that floats takes no room in the line)
         else if (!x.fl) parts.push([ri, '\uFFFC'])
       })
-      const all = resolveBidi(parts.map((x) => x[1]).join(''), base)
+      const whole = parts.map((x) => x[1]).join('')
+      const all = resolveBidi(whole, base)
       let at = 0
-      for (const [ri, t] of parts) dirs.set(ri, all.subarray(at, (at += t.length)))
-      resolved.set(p, { fields, dirs })
+      for (const [ri, t] of parts) {
+        const near = around(whole, at, at + t.length)
+        if (near) joins.set(ri, near)
+        dirs.set(ri, all.subarray(at, (at += t.length)))
+      }
+      resolved.set(p, { fields, dirs, joins })
     }
   }
   /** a run's cache key: its text, and the directions it is measured with */
-  const keyOf = (ri: number, text: string) => (dirs.size ? `${text}\0${base}${dirSig(dirs.get(ri) ?? new Uint8Array(0))}` : text)
+  const keyOf = (ri: number, text: string) => (dirs.size ? `${text}\0${base}${dirSig(dirs.get(ri) ?? new Uint8Array(0))}\0${joins.get(ri)?.join('\0') ?? ''}` : text)
   // (how far the first line starts before its place, for a number that ends there or is centred on it)
   let early = 0
   if (p.marker && p.marker.text) {
     add(segs, await once(p.marker, async () => {
       const m = p.lst === 'bullet' ? await bullet(env, p, p.marker!) : p.marker!
-      return measureText(env, m.text + (m.tab ? '\t' : ''), m.s, { marker: true, dirs: dirs.get(-1), base })
+      return measureText(env, m.text + (m.tab ? '\t' : ''), m.s, { marker: true, dirs: dirs.get(-1), around: joins.get(-1), base })
     }))
     if (p.marker.jc) {
       for (const s of segs) if (s.k === 'text') for (let i = 0; i < s.text.length; i++) if (s.text[i] !== '\t') early += s.adv[i]
@@ -726,6 +800,38 @@ export async function measurePara(on: Env, p: Paragraph, f: FieldValues): Promis
   let at = 0
   /** for each run, the segment it begins with */
   const segAt: number[] = []
+  const soft = new Map<number, Soft>()
+  /** the soft hyphens of a run, `ats` characters after the start of segment `si`: each kept with the character before it, whose look its hyphen has */
+  const addSoft = async (si: number, ats: number[]) => {
+    let k = si
+    // (how many characters are before segment k)
+    let from = 0
+    for (const at of ats) {
+      let own = k
+      let n = at
+      if (at) {
+        for (let s = segs[k]; s?.k === 'text' && at - from > s.text.length; s = segs[++k]) from += s.text.length
+        own = k
+        n = at - from
+      }
+      // (it begins its run: the character before is of a run before)
+      else for (own = si - 1; own >= 0 && segs[own].k === 'text' && !(n = (segs[own] as TextSeg).text.length); ) own--
+      const s = segs[own]
+      if (!n || s?.k !== 'text' || s.marker) continue
+      let so = soft.get(own)
+      if (!so) {
+        let ri = segAt.length - 1
+        while (segAt[ri] > own) ri--
+        const x = p.runs[ri] as Inline | undefined
+        if (!x || !('s' in x)) continue
+        const [h] = await measureText(env, '-', x.s, { href: 'href' in x ? linkOf(x.href) : undefined, tc: x.tc })
+        // (a PDF says that it is a soft one: who copies or searches the text has the word whole)
+        so = { at: new Set(), hyphen: { ...h, text: SOFT, ...(s.lvl !== undefined ? { lvl: s.lvl } : {}), ...(s.rtl ? { rtl: true } : {}) }, w: h.adv[0] }
+        soft.set(own, so)
+      }
+      so.at.add(n)
+    }
+  }
   for (const [ri, x] of p.runs.entries()) {
     segAt.push(segs.length)
     const from = at
@@ -748,12 +854,13 @@ export async function measurePara(on: Env, p: Paragraph, f: FieldValues): Promis
         }
         // (text in a symbol font read as Unicode, from an RTF file: the font's own glyphs, where its file is there)
         const sym = symbolFontOf(x.s.font)
-        const measure = async () => measureText(env, (sym ? await symbolText(env.fonts, text, sym, runLook(env, x.s)) : text).replace(/\u00ad/g, ''), x.s, { href: linkOf(x.href), tc: x.tc, dirs: dirs.get(ri), base })
+        const measure = async () => roomed(env, x, await measureText(env, unsoft(sym ? await symbolText(env.fonts, text, sym, runLook(env, x.s)) : text), x.s, { href: linkOf(x.href), tc: x.tc, dirs: dirs.get(ri), around: joins.get(ri), base }))
         add(segs, await (x.fld || dirs.size ? byText(x, keyOf(ri, text), measure) : once(x, measure)))
+        if (text.includes(SOFT)) await addSoft(segAt[ri], softAt(text, x.s))
         break
       }
       case 'field':
-        add(segs, await measureText(env, fieldText(x, f), x.s, { tc: x.tc, dirs: dirs.get(ri), base }))
+        add(segs, await measureText(env, fieldText(x, f), x.s, { tc: x.tc, dirs: dirs.get(ri), around: joins.get(ri), base }))
         break
       case 'ref': {
         // a run with an alignment tab is kept as one object: here its text is set around its tabs, each of its kind
@@ -772,13 +879,27 @@ export async function measurePara(on: Env, p: Paragraph, f: FieldValues): Promis
           break
         }
         const text = x.ptab ? '\t' : x.fld ? (f.late(x.fld, x.text) ?? x.text) : x.text
-        const math = !!x.math || /^"Cambria Math"/.test(x.s.font ?? '')
-        const measure = async () => measureText(env, ...(x.sym ? await symbolIn(env, text, x.s, x.sym) : ([text, x.s] as const)), { ...(x.note ? { note: x.note } : {}), ...(x.ptab ? { ptab: x.ptab } : {}), tc: x.tc, math, dirs: dirs.get(ri), base })
+        if (x.ruby && text) {
+          const { text: guide, s: look } = x.ruby
+          const measure = async () => [...(await measureText(env, text, x.s, { tc: x.tc })), GUIDE, ...(await measureText(env, guide, look, { tc: x.tc }))]
+          const all = await once(x, measure)
+          const d = dirs.get(ri)?.[0]
+          segs.push({ ...rubyBox(all.slice(0, all.indexOf(GUIDE)), all.slice(all.indexOf(GUIDE) + 1)), ...(x.s.bdr ? { bdr: x.s.bdr } : {}), ...(x.s.lang ? { lang: x.s.lang } : {}), ...(d !== undefined ? { lvl: d } : {}) })
+          break
+        }
+        const math = !!x.math || !!x.eq
+        const look = x.form && /^[\u2610\u2612]$/.test(text) ? await formBox(env, text, x.s) : x.s
+        if ('k' in look) {
+          const d = dirs.get(ri)?.[0]
+          segs.push({ ...look, ...(d !== undefined ? { lvl: d } : {}) })
+          break
+        }
+        const measure = async () => roomed(env, x, await measureText(env, ...(x.sym ? await symbolIn(env, text, x.s, x.sym) : ([text, look] as const)), { ...(x.note ? { note: x.note } : {}), ...(x.ptab ? { ptab: x.ptab } : {}), tc: x.tc, math, dirs: dirs.get(ri), around: joins.get(ri), base }))
         // (a note with a mark of its own, the text after it: nothing is drawn, the line calls the note all the same)
         if (!text && x.note) {
           const look = runLook(env, x.s)
           const d = dirs.get(ri)?.[0]
-          segs.push({ k: 'text', text: JOINER, size: look.size, rise: 0, color: look.color, pieces: [], adv: new Float64Array(1), starts: new Uint8Array([1]), asc: 0, desc: 0, gap: 0, note: x.note, ...(d !== undefined ? { lvl: levelOf(d, base) } : {}) })
+          segs.push({ k: 'text', text: JOINER, size: look.size, rise: 0, color: look.color, pieces: [], adv: new Float64Array(1), starts: new Uint8Array([1]), asc: 0, desc: 0, gap: 0, note: x.note, ...(d !== undefined ? { lvl: d } : {}) })
         }
         if (text) add(segs, await (x.fld || dirs.size ? byText(x, keyOf(ri, text), measure) : once(x, measure)))
         break
@@ -791,16 +912,24 @@ export async function measurePara(on: Env, p: Paragraph, f: FieldValues): Promis
           const sz = env.size * 0.85
           const measure = (t: string) => measureText(env, t, { sz, color: AWAY_INK }, { tc: x.tc })
           const href = linkOf(x.href)
-          segs.push({ ...awayBox(sz * PX, await once(x, () => measure(awayLabel({ alt: x.alt, away: x.away! }))), await measure('…')), ...(href ? { href } : {}) })
+          segs.push({ ...awayBox(sz * PX, await once(x, () => measure(awayLabel({ alt: x.alt, away: x.away! }))), await measure('…')), figure: { alt: x.alt }, ...(href ? { href } : {}) })
           break
         }
-        const obj = await env.object(x, f, x.fl ? undefined : env.behind)
+        let obj = await env.object(x, f, x.fl ? undefined : env.behind, room)
         if (!obj) break
-        if (x.fl) floats.push({ inl: x, w: obj.w, h: obj.h, draw: obj.draw })
+        // (a picture in a line that is wider than its table cell is cut at its edge, as the view's: not over the next cell)
+        // (shapes likewise, the floating ones the view shows in the line too: those with text around them, placed across
+        // by the text)
+        const framed = x.t === 'img' ? !x.fl : x.t === 'shape' && !x.label && (!x.fl || (x.fl.wrap !== 'none' && ['column', 'character', 'text', 'char'].includes(x.fl.hRel)))
+        const most = env.cell === undefined || !framed ? undefined : Math.max(1, env.cell - ((ps.indL ?? 0) + (ps.indR ?? 0)) * PX)
+        if (most !== undefined && obj.w > most) obj = cut(obj, most, x.t === 'shape' ? 6 : 0)
+        if (x.fl) floats.push({ inl: x, w: obj.w, h: obj.h, draw: obj.draw, ...(obj.lean ? { lean: obj.lean } : {}) })
         else {
           // (it stands in the line as the text around it does: its place in the paragraph's text was given a direction)
           const d = dirs.get(ri)?.[0]
-          segs.push({ k: 'obj', w: obj.w, asc: obj.h, draw: (x0, base, out) => obj.draw(x0, base - obj.h, out), ...(x.t === 'img' && linkOf(x.href) ? { href: linkOf(x.href) } : {}), ...(d !== undefined ? { lvl: levelOf(d, base) } : {}) })
+          // (a text box is read as part of its paragraph; a horizontal rule is decoration)
+          const figure = x.t === 'img' || (x.t === 'shape' && !x.rule) ? { figure: { alt: x.alt } } : {}
+          segs.push({ k: 'obj', w: obj.w, asc: obj.h, draw: (x0, base, out) => obj.draw(x0, base - obj.h, out), ...figure, ...(x.t === 'img' && linkOf(x.href) ? { href: linkOf(x.href) } : {}), ...(d !== undefined ? { lvl: d } : {}) })
         }
         break
       }
@@ -825,8 +954,10 @@ export async function measurePara(on: Env, p: Paragraph, f: FieldValues): Promis
     padR: (ps.bidi ? ps.indL ?? 0 : ps.indR ?? 0) * PX,
     tabs: (ps.tabs ?? []).filter((t) => t.a !== 'clear').map((t) => ({ pos: t.pos * PX, a: t.a, ...(t.ld ? { ld: t.ld } : {}) })),
     decimal: env.decimal,
+    breakShort: env.breakShort,
     key,
     ...(p.bm ? { bm: p.bm.map((_, i) => segAt[p.bmAt?.[i] ?? 0] ?? segs.length) } : {}),
+    ...(soft.size ? { soft } : {}),
   }
   if (!byKey) byPara.set(p, (byKey = new Map()))
   // (a paragraph shows a few field values at most: its page numbers)
@@ -883,12 +1014,20 @@ function lineHeight(m: MPara, from: Pos, to: Pos, empty: boolean): { h: number; 
   let desc = 0
   let gap = 0
   let obj = 0
+  const exact = !!m.p.ps.line && m.p.ps.lineRule === 'exact'
   if (!empty) {
     forEachSeg(m, from, to, (s, a, b) => {
-      if (s.k === 'obj') obj = Math.max(obj, s.asc)
-      else if (b > a || s.text.length === 0) {
-        asc = Math.max(asc, s.asc + Math.max(0, s.rise))
-        desc = Math.max(desc, s.desc - Math.min(0, s.rise))
+      if (s.k === 'obj') {
+        obj = Math.max(obj, s.asc)
+        if (s.text) {
+          const rise = exact ? s.text.rise - s.text.pos : s.text.rise
+          ;[asc, desc, gap] = [Math.max(asc, s.text.asc + Math.max(0, rise)), Math.max(desc, s.text.desc - Math.min(0, rise)), Math.max(gap, s.text.gap)]
+        }
+      } else if (b > a || s.text.length === 0) {
+        // (in a line of an exact height marks and raised or lowered text leave the other text where it is)
+        const rise = exact ? s.rise - (s.pos ?? 0) : s.rise
+        asc = Math.max(asc, s.asc + (exact ? 0 : (s.marks?.up ?? 0)) + Math.max(0, rise))
+        desc = Math.max(desc, s.desc + (exact ? 0 : (s.marks?.down ?? 0)) - Math.min(0, rise))
         gap = Math.max(gap, s.gap)
       }
     })
@@ -934,21 +1073,27 @@ export function lineFrom(m: MPara, lines: Line[], si: number): number {
   return k < 0 ? Math.max(0, lines.length - 1) : k
 }
 
+/** how far (px) the lines of a paragraph go out past the right margin: an indent below zero */
+export const pastRight = (ps: ParaStyle): number => (ps.bidi ? 0 : Math.max(0, -(ps.indR ?? 0)) * PX)
+
 /**
  * Breaks a measured paragraph into lines `width` px wide (the text margins of its column or cell). `room(top, h)` says
- * where the line at `top` may go when floats take some of the width (default: all of it, from 0).
+ * where the line at `top` may go when floats take some of the width (default: all of it, from 0). A right indent below
+ * zero takes its lines out past `width`: the room is that much wider (`pastRight`). `past`: how far past the width a tab
+ * stop may be that text still stands at (the page's margin; none in a cell, a box, or a text column).
  */
-export function breakPara(m: MPara, width: number, room?: (top: number, h: number, first: boolean) => Room, from?: Pos): Line[] {
+export function breakPara(m: MPara, width: number, room?: (top: number, h: number, first: boolean) => Room, from?: Pos, past = 0): Line[] {
   const lines: Line[] = []
   const segs = m.segs
   const end: Pos = { s: segs.length, i: 0 }
   const lineH0 = lineHeight(m, { s: 0, i: 0 }, { s: Math.min(1, segs.length), i: 0 }, true).h
   let top = 0
+  const full = width + pastRight(m.p.ps)
   // (from a place in the text: the lines after a page break, laid out again)
   let start: Pos = from ?? { s: 0, i: 0 }
   // (a paragraph of nothing but objects that float is one empty line)
   if (!segs.length) {
-    const r = room?.(0, lineH0, true) ?? { x: 0, w: width, top: 0 }
+    const r = room?.(0, lineH0, true) ?? { x: 0, w: full, top: 0 }
     const { h, base } = lineHeight(m, start, end, true)
     return [{ from: start, to: end, top: r.top, h, base, x: r.x, w: r.w, inked: 0, tabs: new Map(), last: true, notes: [] }]
   }
@@ -958,7 +1103,7 @@ export function breakPara(m: MPara, width: number, room?: (top: number, h: numbe
   for (let guard = 0; before(start, end) && guard < 1e6; guard++) {
     const first = lines.length === 0 && !from
     const indent = m.indL + (first ? m.indFirst : 0)
-    const r0 = room ? room(top, lineH0, first) : { x: 0, w: width, top }
+    const r0 = room ? room(top, lineH0, first) : { x: 0, w: full, top }
     top = r0.top
     // the line's room inside the text margins and the indents (in a right-to-left paragraph the first line's indent is at the right)
     const rtl = !!m.p.ps.bidi
@@ -969,14 +1114,17 @@ export function breakPara(m: MPara, width: number, room?: (top: number, h: numbe
     const avail = Math.max(0, right - left)
     // (tab stops are worked out from the start of the text as the indents give it, as they always were)
     const pen = rtl ? Math.max(r0.x, 0) + (r0.x <= 0 ? indent : Math.max(0, indent - r0.x)) : left
-    const ln = fill(m, start, pen, avail, first)
+    // (a line without the first one's indent: what a word that goes to the next one has)
+    const own = first ? Math.max(0, Math.min(r0.x + r0.w, width - m.padR) - Math.max(r0.x, 0) - (r0.x <= 0 ? m.padL : Math.max(0, m.padL - r0.x))) : avail
+    // (not past a float; the stops of a right-to-left paragraph are not measured from its side)
+    const ln = fill(m, start, pen, avail, first, own, rtl ? 0 : (r0.x + r0.w < full ? r0.x + r0.w : Math.max(full, width + past)) - left)
     const { h, base } = lineHeight(m, start, ln.to, false)
     const notes: NoteRef[] = []
     forEachSeg(m, start, ln.to, (s, a, b) => {
       // (a mark broken over two lines, or set in two fonts, calls its note once)
       if (s.k === 'text' && s.note && b > a && s.note !== called) notes.push((called = s.note))
     })
-    lines.push({ from: start, to: ln.to, top, h, base, x: left, w: avail, inked: ln.inked, tabs: ln.tabs, last: ln.last, notes })
+    lines.push({ from: start, to: ln.to, top, h, base, x: left, w: avail, inked: ln.inked, tabs: ln.tabs, last: ln.last, ...(ln.hyphen ? { hyphen: ln.hyphen } : {}), notes })
     top += h
     start = ln.next
   }
@@ -1034,28 +1182,33 @@ function tabStop(m: MPara, x: number, first: boolean, avail: number, left: numbe
 
 /**
  * Fills one line from `start`: the last break opportunity that fits, or inside a word longer than the line. Tabs are
- * worked out as the pen reaches them.
+ * worked out as the pen reaches them. The text at a right, centre or decimal stop past the line's end, up to the next tab,
+ * stays on the line (the page number of a contents line whose text ends before it), where it ends within `most`. A word
+ * right after the number of a list item that is longer than a line (`own`) is cut beside the number, not below it.
+ * `cut`: the line ends inside a word.
  */
-function fill(m: MPara, start: Pos, left: number, avail: number, first: boolean): { to: Pos; next: Pos; inked: number; tabs: Map<string, TabW>; last: boolean } {
+function fill(m: MPara, start: Pos, left: number, avail: number, first: boolean, own = avail, most = 0): { cut?: boolean; to: Pos; next: Pos; inked: number; tabs: Map<string, TabW>; last: boolean; hyphen?: TextSeg } {
   const segs = m.segs
   let x = 0
   let inked = 0
   /** the line's tabs so far (a break opportunity keeps how many it had) */
   const tabs: [string, TabW][] = []
   /** after the last break opportunity */
-  let brk: { pos: Pos; inked: number; tabs: number } | null = null
+  let brk: { pos: Pos; inked: number; tabs: number; hyphen?: TextSeg; marker?: boolean } | null = null
   let any = false
+  /** where the line ends: further out for the text at such a stop */
+  let end = avail
   for (let k = start.s; k < segs.length; k++) {
     const s = segs[k]
     if (s.k === 'obj') {
-      if (any && x + s.w > avail + 0.01) {
+      if (any && x + s.w > end + 0.01) {
         const at = brk ?? { pos: { s: k, i: 0 }, inked, tabs: tabs.length }
-        return { to: at.pos, next: at.pos, inked: at.inked, tabs: new Map(tabs.slice(0, at.tabs)), last: false }
+        return { to: at.pos, next: at.pos, inked: at.inked, tabs: new Map(tabs.slice(0, at.tabs)), last: false, hyphen: at.hyphen }
       }
       x += s.w
       inked = x
       any = true
-      brk = { pos: { s: k + 1, i: 0 }, inked, tabs: tabs.length }
+      if (!s.text || !NO_START.has(nextChar(segs, k + 1))) brk = { pos: { s: k + 1, i: 0 }, inked, tabs: tabs.length }
       continue
     }
     const t = s.text
@@ -1074,21 +1227,27 @@ function fill(m: MPara, start: Pos, left: number, avail: number, first: boolean)
         ptabUsed = true
         const pen = left + x
         const stop = tabStop(m, pen, first, avail, left, ptab)
+        // (more than the spaces a full line ends with is past its end)
+        const past = end > avail && x > avail + 0.01
         let w = Math.max(0, stop.pos - pen)
         if (stop.a === 'center' || stop.a === 'right' || stop.a === 'decimal') {
           const seg = following(m, { s: k, i: i + 1 }, stop.a === 'decimal')
           w = Math.max(0, w - (stop.a === 'center' ? seg / 2 : seg))
-        }
+          const to = x + w + (stop.a === 'decimal' ? following(m, { s: k, i: i + 1 }, false) : seg)
+          end = w > 0 && to > avail && to <= most + 0.01 ? to : avail
+        } else end = avail
+        // (after text at a stop past the line's end there is no room: the tab ends the line)
+        if (past && end === avail) w = 0
         // a stop past the line's end: the tab ends the line's text there (Word lets a right tab stand past the margin)
-        if (stop.a === 'left' && x + w > avail + 0.01 && any) {
+        else if (stop.a === 'left' && x + w > avail + 0.01 && any) {
           const at = brk ?? { pos: { s: k, i }, inked, tabs: tabs.length }
-          if (brk) return { to: at.pos, next: at.pos, inked: at.inked, tabs: new Map(tabs.slice(0, at.tabs)), last: false }
+          if (brk) return { to: at.pos, next: at.pos, inked: at.inked, tabs: new Map(tabs.slice(0, at.tabs)), last: false, hyphen: at.hyphen }
         }
         tabs.push([`${k}:${i}`, stop.ld ? { w, ld: stop.ld } : { w }])
         x += w
         inked = x
         any = true
-        brk = { pos: { s: k, i: i + 1 }, inked, tabs: tabs.length }
+        brk = { pos: { s: k, i: i + 1 }, inked, tabs: tabs.length, marker: s.marker }
         continue
       }
       const cp = t.codePointAt(i)!
@@ -1099,18 +1258,25 @@ function fill(m: MPara, start: Pos, left: number, avail: number, first: boolean)
         x += w
         any = true
         const next = t[i + 1]
-        if (next === undefined || !isSpace(next)) brk = { pos: { s: k, i: i + 1 }, inked, tabs: tabs.length }
+        if (next === undefined || !isSpace(next)) brk = { pos: { s: k, i: i + 1 }, inked, tabs: tabs.length, marker: s.marker }
         continue
       }
       // a break before an ideograph (not before a character a line does not start with)
       if (isCjk(cp) && any && !NO_START.has(c) && !NO_END.has(prevChar(segs, k, i))) brk = { pos: { s: k, i }, inked, tabs: tabs.length }
-      if (x + w > avail + 0.01 && any) {
-        const at = brk ?? (inked > 0 ? { pos: { s: k, i }, inked, tabs: tabs.length } : null)
-        if (at) return { to: at.pos, next: skipSpaces(segs, at.pos), inked: at.inked, tabs: new Map(tabs.slice(0, at.tabs)), last: false }
+      if (x + w > end + 0.01 && any) {
+        const here = inked > 0 ? { pos: { s: k, i }, inked, tabs: tabs.length, hyphen: undefined } : null
+        const at = brk?.marker && !s.marker && fill(m, brk.pos, 0, own, false).cut ? here : (brk ?? here)
+        if (at) return { ...(at === here ? { cut: true } : {}), to: at.pos, next: skipSpaces(segs, at.pos), inked: at.inked, tabs: new Map(tabs.slice(0, at.tabs)), last: false, hyphen: at.hyphen }
       }
       x += w
       inked = x
       any = true
+      // at a soft hyphen, where there is room for the hyphen
+      const soft = m.soft?.get(k)
+      if (soft && x + soft.w <= end + 0.01) {
+        const to = clusterEnd(s, i, t.length)
+        if (soft.at.has(to)) brk = { pos: { s: k, i: to }, inked: x + soft.w, tabs: tabs.length, hyphen: soft.hyphen }
+      }
       // after hyphens and dashes, and after ideographs, a line can end
       if ((c === '-' || c === '\u2010' || c === '\u2013' || c === '\u2014' || c === '/') && /\w/.test(prevChar(segs, k, i))) brk = { pos: { s: k, i: i + 1 }, inked, tabs: tabs.length }
       else if (isCjk(cp) && !NO_END.has(c)) {
@@ -1160,16 +1326,14 @@ const cmp = (a: Pos, b: Pos) => a.s - b.s || a.i - b.i
 
 /**
  * Draws a line: (x0, y0) is the paragraph's text margin at its content top, the alignment the paragraph's. A justified
- * line (not the paragraph's last) gives the room left to its spaces after its last tab, not to those that end it.
+ * line (not the paragraph's last, nor one before a line break where the document says so) gives the room left to its
+ * spaces after its last tab, not to those that end it.
  */
-export function drawLine(m: MPara, ln: Line, x0: number, y0: number, out: DrawItem[]) {
+export function drawLine(m: MPara, ln: Line, x0: number, y0: number, out: DrawItem[], tags?: ParaTags) {
   const rtl = !!m.p.ps.bidi
-  const a0 = m.p.ps.align ?? 'left'
-  // (left and right are the start and the end of the paragraph, as Word reads them: in a right-to-left paragraph the
-  // start is at the right, which is where one of no alignment of its own begins)
-  const align = rtl ? (a0 === 'left' ? 'right' : a0 === 'right' ? 'left' : a0) : a0
+  // (one of no alignment of its own begins at its start: in a right-to-left paragraph that is the right)
+  const align = m.p.ps.align ?? (rtl ? 'right' : 'left')
   const extra = Math.max(0, ln.w - ln.inked)
-  let x = x0 + ln.x + (align === 'center' ? extra / 2 : align === 'right' ? extra : 0)
   const baseline = y0 + ln.top + ln.base
   let lastTab: Pos = { s: -1, i: 0 }
   let inkEnd: Pos = ln.from
@@ -1184,47 +1348,103 @@ export function drawLine(m: MPara, ln: Line, x0: number, y0: number, out: DrawIt
   const stretchy = (si: number, i: number) => cmp({ s: si, i }, lastTab) > 0 && cmp({ s: si, i }, inkEnd) < 0
   let spaces = 0
   // (a distributed paragraph stretches its last line too, as the viewer's `text-align-last: justify`)
-  if (align === 'distribute' || (align === 'justify' && !(ln.last && isParaEnd(m, ln)))) {
+  if (align === 'distribute' || (align === 'justify' && !(ln.last && (m.breakShort || isParaEnd(m, ln))))) {
     forEachSeg(m, ln.from, ln.to, (s, a, b, si) => {
       if (s.k === 'text') for (let i = a; i < b; i++) if (s.text[i] === ' ' && stretchy(si, i)) spaces++
     })
   }
   const stretch = spaces ? extra / spaces : 0
+  // (a line of a justified right-to-left paragraph that is not stretched begins at the right too)
+  let x = x0 + ln.x + (align === 'center' ? extra / 2 : align === 'right' || (rtl && align === 'justify' && !stretch) ? extra : 0)
   // the line's runs in the order they are drawn: a right-to-left paragraph's from its end (its runs' own order kept)
   let parts: [PSeg, number, number, number][] = []
   forEachSeg(m, ln.from, ln.to, (s, a, b, si) => void parts.push([s, a, b, si]))
+  if (ln.hyphen && parts.length) parts.push([ln.hyphen, 0, 1, parts[parts.length - 1][3]])
   // (right-to-left text, and numbers and left-to-right text in it, stand in the order the bidirectional algorithm gives)
   const base = rtl ? 1 : 0
   if (rtl || parts.some(([s]) => s.lvl)) {
-    // (the spaces that end the line stand at the paragraph's end of it, whatever text they follow)
-    const ordered: typeof parts = []
-    const levels: number[] = []
-    let trail = 0
-    for (const part of parts) {
-      const [s, a, b, si] = part
-      const own = s.lvl !== undefined ? s.lvl : base
-      const cut = s.k === 'obj' || si < inkEnd.s ? b : si > inkEnd.s ? a : Math.min(b, Math.max(a, inkEnd.i))
-      if (cut > a) ordered.push([s, a, cut, si]), levels.push(own)
-      if (cut < b) {
-        ordered.push([s, cut, b, si]), levels.push(base)
-        if (s.k === 'text') for (let i = cut; i < b; i++) trail += s.adv[i]
+    // (a tab stands between what it parts, also inside a run all of one direction)
+    parts = parts.flatMap(([s, a, b, si]) => {
+      if (s.k !== 'text') return [[s, a, b, si] as (typeof parts)[number]]
+      const cut: typeof parts = []
+      // (the part's own characters only: a run can go on for many lines)
+      for (let i = a; i < b; i++) {
+        if (s.text[i] !== '\t') continue
+        if (i > a) cut.push([s, a, i, si])
+        cut.push([s, i, i + 1, si])
+        a = i + 1
       }
-    }
-    parts = visualOrder(ordered, levels)
+      if (b > a) cut.push([s, a, b, si])
+      return cut
+    })
+    // (the spaces that end the line stand at the paragraph's end of it, whatever text they follow)
+    const line = orderLine(
+      parts,
+      base,
+      ([s]) => s.lvl ?? base,
+      ([s, a, b, si]) => (s.k === 'obj' || si < inkEnd.s ? b : si > inkEnd.s ? a : Math.min(b, Math.max(a, inkEnd.i))),
+    )
+    let trail = 0
+    for (const [s, a, b] of line.trail) if (s.k === 'text') for (let i = a; i < b; i++) trail += s.adv[i]
+    parts = line.parts
     // (in a right-to-left paragraph they hang out at the left)
     if (rtl) x -= trail
   }
+  /** the box being drawn around text (w:bdr): the parts beside each other that have the same are in one */
+  let box: { b: Border; x: number; top: number; bottom: number } | undefined
+  const close = (end: number) => {
+    if (box) out.push(...boxLines(box.b, box.x, end, box.top, box.bottom))
+    box = undefined
+  }
   for (const [s, a, b, si] of parts) {
+    const bdr = b > a ? s.bdr : undefined
+    if (box && (s.k === 'obj' || b > a) && !(bdr && sameBorder(bdr, box.b))) close(x)
+    if (bdr) {
+      const { rise, asc, desc } = s.k === 'obj' ? s.text! : s
+      box ??= { b: bdr, x, top: Infinity, bottom: -Infinity }
+      box.top = Math.min(box.top, baseline - rise - asc)
+      box.bottom = Math.max(box.bottom, baseline - rise + desc)
+    }
+    const from = out.length
     if (s.k === 'obj') {
       s.draw(x, baseline, out, ln.w)
       const w = Math.min(s.w, ln.w)
       if (s.href) out.push({ t: 'link', x, y: baseline - s.asc, w, h: s.asc, url: s.href })
+      if (tags) Tagger.mark(tags, out, from, s, [x, baseline - s.asc, w, s.asc])
       x += w
       continue
     }
     // (with more of the line's text after it, a run's spaces are not trailing ones: their lines are drawn)
     x = emit(out, s, a, b, x, baseline, (i) => (stretch && s.text[i] === ' ' && stretchy(si, i) ? stretch : 0), ln, si, si < inkEnd.s || si < lastTab.s)
+    if (tags) Tagger.mark(tags, out, from, s)
   }
+  close(x)
+}
+
+/** a border's line from (x1, y1) to (x2, y2): solid, double, dotted, dashed */
+export function borderLine(b: Border, x1: number, y1: number, x2: number, y2: number): DrawItem[] {
+  const c = color(b.color) ?? { r: 0, g: 0, b: 0, a: 1 }
+  const w = b.w * PX
+  const paint = { t: 'color' as const, color: c }
+  const d: Seg[] = [{ k: 'M', x: x1, y: y1 }, { k: 'L', x: x2, y: y2 }]
+  if (b.style === 'double') {
+    const t = Math.max(w / 3, 0.5)
+    const vertical = x1 === x2
+    const off = (w - t) / 2
+    const at = (o: number): Seg[] => (vertical ? [{ k: 'M', x: x1 + o, y: y1 }, { k: 'L', x: x2 + o, y: y2 }] : [{ k: 'M', x: x1, y: y1 + o }, { k: 'L', x: x2, y: y2 + o }])
+    return [{ t: 'path', d: at(-off), stroke: { paint, width: t } }, { t: 'path', d: at(off), stroke: { paint, width: t } }]
+  }
+  const dash = b.style === 'dotted' ? [w, w * 1.5] : b.style === 'dashed' ? [w * 4, w * 2] : undefined
+  return [{ t: 'path', d, stroke: { paint, width: w, ...(dash ? { dash } : {}) } }]
+}
+
+const sameBorder = (a: Border, b: Border) => a === b || (a.w === b.w && a.style === b.style && a.color === b.color && a.space === b.space)
+
+/** the four lines around text from `l` to `r`, outside it: the text stands where it does without them */
+function boxLines(b: Border, l: number, r: number, t: number, bottom: number): DrawItem[] {
+  const d = ((b.space ?? 0) + b.w / 2) * PX
+  const [x1, x2, y1, y2, half] = [l - d, r + d, t - d, bottom + d, (b.w * PX) / 2]
+  return [borderLine(b, x1 - half, y1, x2 + half, y1), borderLine(b, x1 - half, y2, x2 + half, y2), borderLine(b, x1, y1, x1, y2), borderLine(b, x2, y1, x2, y2)].flat()
 }
 
 const isParaEnd = (m: MPara, ln: Line) => ln.to.s >= m.segs.length
@@ -1305,7 +1525,7 @@ function emit(out: DrawItem[], s: TextSeg, a: number, b: number, x: number, base
       const endAt = clusterEnd(s, Math.max(first, last), to)
       const t = s.text.slice(Math.min(first, last), endAt)
       if (s.color.a > 0 && /\S/.test(text)) {
-        out.push({
+        const item: Extract<DrawItem, { t: 'text' }> = {
           t: 'text',
           x: px,
           y,
@@ -1318,7 +1538,8 @@ function emit(out: DrawItem[], s: TextSeg, a: number, b: number, x: number, base
           clusters: clusters.map((c) => c - Math.min(first, last)),
           fill: s.color,
           ...(p.synthetic ? { synthetic: p.synthetic } : {}),
-        })
+        }
+        out.push(...(s.fx ? effectItems(item, s.fx) : [item]))
       }
       glyphs.length = advances.length = clusters.length = dx.length = dy.length = 0
     }
@@ -1341,6 +1562,7 @@ function emit(out: DrawItem[], s: TextSeg, a: number, b: number, x: number, base
       glyphs.push(p.glyphs[i])
       advances.push(adv)
       clusters.push(c)
+      if (s.marks && s.starts[c] && /[\p{L}\p{N}\p{S}]/u.test(String.fromCodePoint(s.text.codePointAt(c)!))) out.push(emphasis(s, x + adv / 2, y))
       if (p.dx) dx.push(p.dx[i]), dy.push(p.dy![i])
       x += adv
       if (!isSpace(ch)) inkEnd = x
@@ -1366,6 +1588,36 @@ function emit(out: DrawItem[], s: TextSeg, a: number, b: number, x: number, base
     if (s.href) out.push({ t: 'link', x: startX, y: top, w, h, url: s.href })
   }
   return x
+}
+
+/** letters with an effect: those under them first (which are no text of their own, see `echo`), then the letters */
+function effectItems(item: Extract<DrawItem, { t: 'text' }>, fx: Effect): DrawItem[] {
+  const own = fx.line ? { ...item, fill: { ...item.fill, a: 0 }, outline: { color: item.fill, width: fx.line * item.size } } : item
+  return [...(fx.under ?? []).map(([x, y, c]) => ({ ...item, x: item.x + x * item.size, y: item.y + y * item.size, fill: color(c)!, echo: true })), own]
+}
+
+/** the mark over a letter whose middle is at `x` (or under it): a dot, a circle or a drop */
+function emphasis(s: TextSeg, x: number, y: number): DrawItem {
+  const { kind, size } = s.marks!
+  const paint = { t: 'color' as const, color: s.color }
+  const cy = kind === 'underDot' ? y + s.desc + size * 0.3 : y - s.asc - size * 0.22
+  const round = (r: number): Seg[] => {
+    const k = r * 0.5523
+    return [
+      { k: 'M', x: x + r, y: cy },
+      { k: 'C', x1: x + r, y1: cy + k, x2: x + k, y2: cy + r, x, y: cy + r },
+      { k: 'C', x1: x - k, y1: cy + r, x2: x - r, y2: cy + k, x: x - r, y: cy },
+      { k: 'C', x1: x - r, y1: cy - k, x2: x - k, y2: cy - r, x, y: cy - r },
+      { k: 'C', x1: x + k, y1: cy - r, x2: x + r, y2: cy - k, x: x + r, y: cy },
+      { k: 'Z' },
+    ]
+  }
+  if (kind === 'circle') return { t: 'path', d: round(size * 0.1), stroke: { paint, width: size * 0.035 } }
+  if (kind === 'comma') {
+    const r = size * 0.1
+    return { t: 'path', d: [{ k: 'M', x: x - r, y: cy - r }, { k: 'C', x1: x + r * 0.2, y1: cy - r, x2: x + r, y2: cy, x: x + r, y: cy + r }, { k: 'C', x1: x, y1: cy + r, x2: x - r, y2: cy + r * 0.2, x: x - r, y: cy - r }, { k: 'Z' }], fill: paint }
+  }
+  return { t: 'path', d: round(size * 0.07), fill: paint }
 }
 
 function clusterEnd(s: TextSeg, c: number, to: number): number {

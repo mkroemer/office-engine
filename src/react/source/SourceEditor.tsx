@@ -1,8 +1,11 @@
 import { memo, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { indentUnit, nextIndent, shiftLines, wholeLines } from '../../core/indent'
 import { HIGHLIGHT_MAX, LANGUAGE_NAME, languageOf, lineHighlighter, type Token } from '../../core/syntax'
+import { WayOut } from '../common/focus'
+import { isApple } from '../common/keys'
 import { Icon } from '../edit/Toolbar'
-import { useStrings } from '../strings'
+import { langOf, useStrings } from '../strings'
+import { sizeObserver } from '../common/dom'
 
 export interface SourceEditorProps {
   text: string
@@ -100,15 +103,14 @@ export function SourceEditor({ text, language, label, onChange, readOnly, notice
   }
   useLayoutEffect(() => {
     // (a pane resized or shown, or a text of another size: a font arrived, the page zoomed)
-    const seen = new ResizeObserver(look)
+    const seen = sizeObserver(scroll.current!, look)
     seen.observe(scroll.current!)
     seen.observe(code.current!)
     return () => seen.disconnect()
   }, [])
   // (other lines: what is at the place scrolled to may be others)
   useLayoutEffect(look, [lines])
-  // Escape, then Tab or Shift+Tab: leave the editor (alone they indent)
-  const leaving = useRef(false)
+  const [out] = useState(() => new WayOut())
   const insert = (el: HTMLTextAreaElement, s: string) => {
     // execCommand keeps the native undo history; setRangeText where it is gone
     const doc = el.ownerDocument
@@ -134,18 +136,54 @@ export function SourceEditor({ text, language, label, onChange, readOnly, notice
     insert(el, edit.text)
     el.setSelectionRange(edit.start, edit.end, way)
   }
-  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    const el = e.currentTarget
-    if (e.key === 'Escape') {
-      leaving.current = true
+  /**
+   * The pane scrolls across to the character at `at`: the field is as wide as its longest line, and the browser scrolls
+   * for none of the places a script gives the caret. Its place is that of the colored copy, which has the same text.
+   */
+  const show = (at: number) => {
+    const sc = scroll.current!
+    const walk = sc.ownerDocument.createTreeWalker(code.current!, 4 /* NodeFilter.SHOW_TEXT */)
+    for (let n = walk.nextNode() as Text | null, rest = at; n; n = walk.nextNode() as Text | null) {
+      if (rest >= n.length) {
+        rest -= n.length
+        continue
+      }
+      const range = sc.ownerDocument.createRange()
+      range.setStart(n, rest)
+      // (the box of the character there, a line break too: an empty range has none at some places)
+      range.setEnd(n, rest + 1)
+      const x = range.getBoundingClientRect().left
+      const { left, right } = sc.getBoundingClientRect()
+      // (the line numbers stay at the left of the pane)
+      const from = sc.querySelector('.de-src-gutter')!.getBoundingClientRect().right
+      if (x < Math.max(left, from)) sc.scrollLeft -= Math.max(left, from) - x + 24
+      else if (x > right - 24) sc.scrollLeft += x - right + 48
       return
     }
+  }
+  /** Home / End on a Mac, whose browser scrolls the pane and leaves the caret: the ends of the line, as elsewhere here */
+  const toLineEnd = (el: HTMLTextAreaElement, end: boolean, extend: boolean) => {
+    const back = el.selectionDirection === 'backward'
+    const [anchor, focus] = back ? [el.selectionEnd, el.selectionStart] : [el.selectionStart, el.selectionEnd]
+    const next = el.value.indexOf('\n', focus)
+    const to = end ? (next < 0 ? el.value.length : next) : focus && el.value.lastIndexOf('\n', focus - 1) + 1
+    el.setSelectionRange(extend ? Math.min(anchor, to) : to, extend ? Math.max(anchor, to) : to, extend && to < anchor ? 'backward' : 'forward')
+    show(to)
+  }
+  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    const el = e.currentTarget
+    // (a text that is read only has a caret too)
+    if ((e.key === 'Home' || e.key === 'End') && isApple() && !e.altKey && !e.metaKey && !e.ctrlKey) {
+      e.preventDefault()
+      return toLineEnd(el, e.key === 'End', e.shiftKey)
+    }
+    // (Escape then Tab, or Shift+Tab, leaves the field: Tab alone indents)
+    if (e.key === 'Escape') return out.arm()
     // (Shift, on its way to Shift+Tab, is no key of its own)
     if (e.key === 'Shift') return
-    const wasLeaving = leaving.current
-    leaving.current = false
+    const leaves = out.takes(e)
     if (readOnly || e.altKey || e.metaKey || e.ctrlKey || e.nativeEvent.isComposing) return
-    if (e.key === 'Tab' && !wasLeaving) {
+    if (e.key === 'Tab' && !leaves) {
       e.preventDefault()
       if (e.shiftKey || wholeLines(el.value, el.selectionStart, el.selectionEnd)) shift(el, e.shiftKey)
       else insert(el, indentUnit(el.value))
@@ -166,7 +204,7 @@ export function SourceEditor({ text, language, label, onChange, readOnly, notice
   }
   return (
     <div className={full ? 'de-src de-src-full' : 'de-src'} data-testid={full ? 'de-code' : 'de-source'} data-language={id ?? ''}>
-      <div className="de-src-head">
+      <div className="de-src-head" lang={langOf(t)}>
         <span className="de-src-title">
           <Icon name="code" size={15} />
           {name}
@@ -186,7 +224,7 @@ export function SourceEditor({ text, language, label, onChange, readOnly, notice
           </button>
         )}
       </div>
-      {notice && <div className="de-src-notice">{notice}</div>}
+      {notice && <div className="de-src-notice" lang={langOf(t)}>{notice}</div>}
       <div className="de-src-scroll" ref={scroll} onScroll={look}>
         <pre className="de-src-gutter" aria-hidden="true">
           {gutter}

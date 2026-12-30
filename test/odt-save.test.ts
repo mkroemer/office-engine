@@ -1816,3 +1816,47 @@ describe('what was written is looked at again', () => {
     expect(unsound('<a:x xmlns:a="u" xml:id="same"><a:y xml:id = "s&#97;me"/></a:x>')).toBe('xml:id="same"')
   })
 })
+
+describe('links to headings', () => {
+  test('the bookmarks made for them are not written into the file', async () => {
+    const d = await open(await simple('<text:p><text:a xlink:type="simple" xlink:href="#Head|outline">go there</text:a></text:p><text:h text:outline-level="1">Head</text:h>'))
+    const at = d.st.blocks.findIndex((b) => (b as Paragraph).runs.some((r) => r.t === 'text' && r.text === 'Head'))
+    d.select('Head', 4)
+    d.ed.insertText('!')
+    await d.settle()
+    expect(at).toBeGreaterThan(-1)
+    const content = await (await zipOf((await d.save()).blob)).text('content.xml')
+    expect(content).toContain('xlink:href="#Head|outline"')
+    expect(content).not.toContain('text:bookmark')
+  })
+})
+
+describe('links to headings, edited', () => {
+  const link = (to: string) => `<text:a xlink:type="simple" xlink:href="#${to}">to ${to.split('|')[1]}</text:a>`
+  const body =
+    `<text:p>${link('Head|outline')} and ${link('Tail|outline')}</text:p><text:h text:outline-level="1">Head</text:h><text:p>between</text:p><text:h text:outline-level="1">Tail</text:h>`
+
+  test('a heading with other words, or a link taken out, is not reported as lost', async () => {
+    for (const edit of [(d: Doc) => opInsert(d.ed, d.select('Head', 4), '!'), (d: Doc) => opDelete(d.ed, d.select('to outline', 0, 'to outline and '.length))]) {
+      const d = await open(await simple(body))
+      await edit(d)
+      const saved = await d.save()
+      expect(d.warnings).toEqual([])
+      expect(saved.content).toContain('xlink:href="#Tail|outline"')
+    }
+  })
+})
+
+describe('formula objects', () => {
+  test('an edited paragraph keeps the formula as the file has it', async () => {
+    const formula = '<draw:frame text:anchor-type="as-char" svg:width="1cm" svg:height="1cm"><draw:object><math:math xmlns:math="http://www.w3.org/1998/Math/MathML"><math:mi>q</math:mi></math:math></draw:object></draw:frame>'
+    const d = await open(await simple(`<text:p>before ${formula} after</text:p>`))
+    expect((d.st.blocks[0] as Paragraph).runs.some((r) => r.t === 'ref' && r.text === 'q')).toBe(true)
+    d.select('before', 0, 6)
+    d.ed.insertText('changed')
+    await d.settle()
+    const content = await (await zipOf((await d.save()).blob)).text('content.xml')
+    expect(content).toContain('changed')
+    expect(content).toContain('<draw:object><math:math')
+  })
+})

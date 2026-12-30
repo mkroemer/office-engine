@@ -269,15 +269,33 @@ function parseR1C1(text: string, ev: Ev): RefAddr | null {
   }
 }
 
-function indirect(a: Val[], ev: Ev): Val {
-  const text = str(ev.scalar(a[0]))
+function indirect(a: Val[], ev: Ev, top: boolean): Val {
+  // the text: one for each element when it is an array (as OFFSET's offsets are), else the one value
+  const texts = ev.single(a[0], top)
   const a1 = a.length > 1 ? bool(ev.scalar(a[1])) : true
-  // (R1C1 text may also be a name or a table's: what is no R1C1 cell is read as A1 text is)
-  const ref = a1 ? null : parseR1C1(text, ev)
-  if (!ref) return ev.reference(text, a1)
-  if (ref.r0 < 0 || ref.c0 < 0 || ref.r1 > MAX_ROW || ref.c1 > MAX_COL) throw ERR.REF
-  if (ref.sheet !== undefined && !ev.hasSheet(ref.sheet)) throw ERR.REF
-  return new RangeV(ref.sheet ?? ev.sheet, ref.r0, ref.c0, ref.r1, ref.c1)
+  const ref = (t: Value): Val => {
+    const text = str(t)
+    // (R1C1 text may also be a name or a table's: what is no R1C1 cell is read as A1 text is)
+    const r = a1 ? null : parseR1C1(text, ev)
+    if (!r) return ev.reference(text, a1)
+    if (r.r0 < 0 || r.c0 < 0 || r.r1 > MAX_ROW || r.c1 > MAX_COL) throw ERR.REF
+    if (r.sheet !== undefined && !ev.hasSheet(r.sheet)) throw ERR.REF
+    return new RangeV(r.sheet ?? ev.sheet, r.r0, r.c0, r.r1, r.c1)
+  }
+  if (!Array.isArray(texts)) return ref(texts)
+  if (texts.length === 1 && texts[0].length === 1) return ref(texts[0][0])
+  // a reference for each element; a multi-area one (a name for a union) has no place in a RefsV: #VALUE!
+  return new RefsV(
+    texts.map((row) =>
+      row.map((t) =>
+        guard(() => {
+          const v = ref(t)
+          if (!(v instanceof RangeV)) throw ERR.VALUE
+          return v
+        }),
+      ),
+    ),
+  )
 }
 
 function rowcol(a: Val[], ev: Ev, top: boolean, isRow: boolean): Val {

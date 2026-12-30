@@ -222,7 +222,7 @@ describe('table edge cases', () => {
 
 // ---------------------------------------------------------------- tracking
 import type { Inline, TrackMark } from '../src/core/docx/types'
-import { deleteRange, insertText, type RRun } from '../src/react/edit/rich'
+import { deleteRange, insertText, plen, type RRun, type Sel } from '../src/react/edit/rich'
 import { resolveRuns, trackEdit } from '../src/react/docx/track'
 
 const ME: TrackMark = { k: 'ins', author: 'Vy', date: '2026-11-08T10:00:00Z' }
@@ -230,24 +230,30 @@ const P = (runs: Inline[]): Paragraph => ({ t: 'p', ps: {}, runs, pid: 1 })
 const T = (text: string, tc?: TrackMark): Inline => ({ t: 'text', text, s: {}, ...(tc ? { tc } : {}) })
 const at = (o: number) => ({ a: { pa: '0', o }, f: { pa: '0', o } })
 const show = (p: Paragraph) => p.runs.map((r) => (r.t !== 'text' ? '￼' : r.tc ? `[${r.tc.k === 'ins' ? '+' : '-'}${r.text}]` : r.text)).join('')
+/** `trackEdit` of an edit that replaced the selection `on` (a caret: what is next to it) */
+const trackSel = (before: Paragraph[], next: Paragraph[], pa0: string, sel: Sel, on: Sel, mark: TrackMark) => {
+  const [a, b] = [on.a, on.f].sort((x, y) => Number(x.pa) - Number(y.pa) || x.o - y.o)
+  const last = before[Number(b.pa) - Number(pa0)]
+  return trackEdit(before, next, pa0, sel, on, mark, [a.o, plen(last.runs as RRun[]) - b.o])
+}
 
 describe('tracking edge cases', () => {
   test('Backspace over an emoji keeps the whole pair', () => {
     const b = P([T('a😀b')])
     const n = P(deleteRange(b.runs as RRun[], 1, 3) as Inline[])
-    expect(show(trackEdit([b], [n], '0', at(1), at(3), ME).next[0])).toBe('a[-😀]b')
+    expect(show(trackSel([b], [n], '0', at(1), at(3), ME).next[0])).toBe('a[-😀]b')
   })
 
   test('typing at the very start and the very end', () => {
     const b = P([T('mid')])
-    expect(show(trackEdit([b], [P(insertText(b.runs as RRun[], 0, '>') as Inline[])], '0', at(1), at(0), ME).next[0])).toBe('[+>]mid')
-    expect(show(trackEdit([b], [P(insertText(b.runs as RRun[], 3, '<') as Inline[])], '0', at(4), at(3), ME).next[0])).toBe('mid[+<]')
+    expect(show(trackSel([b], [P(insertText(b.runs as RRun[], 0, '>') as Inline[])], '0', at(1), at(0), ME).next[0])).toBe('[+>]mid')
+    expect(show(trackSel([b], [P(insertText(b.runs as RRun[], 3, '<') as Inline[])], '0', at(4), at(3), ME).next[0])).toBe('mid[+<]')
   })
 
   test('typing the same letter that follows the caret is still put where it was typed', () => {
     const b = P([T('aab')])
     const n = P(insertText(b.runs as RRun[], 1, 'a') as Inline[])
-    expect(show(trackEdit([b], [n], '0', at(2), at(1), ME).next[0])).toBe('a[+a]ab')
+    expect(show(trackSel([b], [n], '0', at(2), at(1), ME).next[0])).toBe('a[+a]ab')
   })
 
   test("deleting across someone else's insertion and deletion", () => {
@@ -255,7 +261,7 @@ describe('tracking edge cases', () => {
     const b = P([T('x'), T('NEW', lan), T('old', { k: 'del', author: 'Lan' }), T('y')])
     const n = P(deleteRange(b.runs as RRun[], 0, 7) as Inline[])
     // "x" and Lan's insertion become my deletion (the reviewer still sees them; the insertion stays under it), Lan's deletion stays hers
-    const r = trackEdit([b], [n], '0', at(0), { a: { pa: '0', o: 0 }, f: { pa: '0', o: 7 } }, ME)
+    const r = trackSel([b], [n], '0', at(0), { a: { pa: '0', o: 0 }, f: { pa: '0', o: 7 } }, ME)
     expect(show(r.next[0])).toBe('[-x][-NEW][-old]y')
     expect(r.next[0].runs.filter((x) => x.t === 'text' && x.tc).map((x) => (x as { tc: TrackMark }).tc.author)).toEqual(['Vy', 'Vy', 'Lan'])
     expect((r.next[0].runs[1] as { tc: TrackMark }).tc.ins?.author).toBe('Lan')
@@ -265,7 +271,7 @@ describe('tracking edge cases', () => {
     const img: Inline = { t: 'img', target: 'x.png', w: 1, h: 1 }
     const b = P([T('a'), img, T('b')])
     const n = P(deleteRange(b.runs as RRun[], 0, 3) as Inline[])
-    expect(show(trackEdit([b], [n], '0', at(0), { a: { pa: '0', o: 0 }, f: { pa: '0', o: 3 } }, ME).next[0])).toBe('[-ab]')
+    expect(show(trackSel([b], [n], '0', at(0), { a: { pa: '0', o: 0 }, f: { pa: '0', o: 3 } }, ME).next[0])).toBe('[-ab]')
   })
 
   test('accepting part of a change leaves the rest of it (the two ends join again)', () => {
@@ -323,7 +329,7 @@ describe('review findings', () => {
   test("tracking: deleting someone else's insertion leaves a deletion", () => {
     const b = P([T('ab'), T('XYZ', { k: 'ins', author: 'Ann' })])
     const n = P(deleteRange(b.runs as RRun[], 2, 5) as Inline[])
-    const r = trackEdit([b], [n], '0', at(2), { a: { pa: '0', o: 2 }, f: { pa: '0', o: 5 } }, { ...ME, author: 'Bob' })
+    const r = trackSel([b], [n], '0', at(2), { a: { pa: '0', o: 2 }, f: { pa: '0', o: 5 } }, { ...ME, author: 'Bob' })
     expect(show(r.next[0])).toBe('ab[-XYZ]')
   })
 

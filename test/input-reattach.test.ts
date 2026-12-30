@@ -16,6 +16,7 @@ beforeEach(() => {
   frames = []
   selChange = null
   g.document = {
+    getSelection: () => null,
     addEventListener: (type: string, fn: Fn) => type === 'selectionchange' && (selChange = fn),
     removeEventListener: (type: string, fn: Fn) => type === 'selectionchange' && selChange === fn && (selChange = null),
   }
@@ -27,7 +28,7 @@ afterEach(() => {
 })
 
 // a root with no selection in it: reading the selection gives null, which the host is still told about
-const root = () => ({ addEventListener() {}, removeEventListener() {}, contains: () => false, getRootNode: () => ({}), ownerDocument: { getSelection: () => null } }) as unknown as HTMLElement
+const root = () => ({ addEventListener() {}, removeEventListener() {}, contains: () => false, getRootNode: () => ({}), ownerDocument: g.document }) as unknown as HTMLElement
 
 test('a selection change after a re-attach is still followed (a cancelled frame does not block the next one)', () => {
   const seen: unknown[] = []

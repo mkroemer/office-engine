@@ -15,7 +15,7 @@ export interface KeyPress {
   altKey: boolean
 }
 
-export type Gathered = { text: string } | { paste: string } | { key: KeyPress }
+export type Gathered = { text: string } | { paste: string; html?: string } | { key: KeyPress }
 
 /** what became of the row: there; none (`Tab` goes on as in any cell); or refused or lost on the way */
 export type RowOutcome = { added: number } | 'plain' | 'refused'

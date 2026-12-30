@@ -80,7 +80,7 @@ async function pages(v: Viewer, until: (n: number) => boolean = () => true): Pro
   let last = ''
   for (let i = 0; i < 200; i++) {
     const s = await status(v)
-    const m = /^Page \d+ of (\d+) · [\d,]+ words$/.exec(s)
+    const m = /^Page \d+ of (\d+) · ([\d,]+ of )?[\d,]+ words$/.exec(s)
     if (m && s === last && until(Number(m[1]))) return Number(m[1])
     last = s
     await v.page.waitForTimeout(150)

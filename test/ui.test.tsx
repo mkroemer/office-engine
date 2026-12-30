@@ -146,7 +146,10 @@ describe('UI components', () => {
   test('the default form submits once without also invoking the submit action callback', () => {
     let submissions = 0
     let clicks = 0
-    const tree = DefaultDialog({ title: 'Rename', children: null, onClose: noop, onSubmit: () => submissions++, actions: [{ label: 'OK', submit: true, onClick: () => clicks++ }] })
+    let tree!: ReturnType<typeof DefaultDialog>
+    // (it asks for the interface's language, which only a component being rendered can)
+    const Shown = () => (tree = DefaultDialog({ title: 'Rename', children: null, onClose: noop, onSubmit: () => submissions++, actions: [{ label: 'OK', submit: true, onClick: () => clicks++ }] }))
+    renderToStaticMarkup(<Shown />)
     const form = tree.props.children as ReactElement<{ onSubmit: (e: { preventDefault: () => void }) => void; children: ReactElement<{ children: ReactElement[] }> }>
     const actions = form.props.children.props.children[2] as ReactElement<{ children: ReactElement<{ onClick?: () => void; type: string }>[] }>
     const button = actions.props.children[0]

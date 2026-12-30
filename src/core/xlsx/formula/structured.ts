@@ -24,6 +24,9 @@ const ITEMS: Record<string, StructuredRef['items'][number] | 'this'> = {
 /** `'` escapes the next character of a column name */
 const unescape = (s: string) => s.replace(/'([\s\S])/g, '$1')
 
+/** whether the text holds a bracket of its own: `Price '[USD']` is one name, its brackets escaped */
+export const bracketed = (s: string) => s.replace(/'[\s\S]/g, '').includes('[')
+
 /** the parts of `[a],[b]:[c]`: each bracketed text, and whether a `:` came before it */
 function parts(inner: string): { text: string; range: boolean }[] | null {
   const out: { text: string; range: boolean }[] = []
@@ -64,7 +67,7 @@ export function parseStructured(text: string): StructuredRef | null {
   }
   if (inner === '') return ref
   // one item or column without brackets of its own: Table[Price], Table[#All], Table[@Price]
-  const list = inner.includes('[') ? parts(inner) : [{ text: inner, range: false }]
+  const list = bracketed(inner) ? parts(inner) : [{ text: inner, range: false }]
   if (!list) return null
   for (const p of list) {
     const key = p.text.trim().toLowerCase()

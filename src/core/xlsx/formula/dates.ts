@@ -13,6 +13,23 @@ export function setDate1904(v: boolean): void {
   date1904 = v
 }
 
+/**
+ * The order `5/12/2026` is read in by the formula being evaluated: month first, or (true) day first; see `writtenOrder`.
+ * Or what tells it, asked when the first such date is read: most formulas read none.
+ */
+export type DayFirst = boolean | (() => boolean)
+let dayFirst: DayFirst = false
+export function getDayFirst(): boolean {
+  if (typeof dayFirst === 'function') dayFirst = dayFirst()
+  return dayFirst
+}
+/** gives back what was set before, to be put back */
+export function setDayFirst(v: DayFirst): DayFirst {
+  const before = dayFirst
+  dayFirst = v
+  return before
+}
+
 function utc(y: number, m: number, d: number): number {
   const t = new Date(0)
   t.setUTCFullYear(y, m - 1, d)
@@ -37,9 +54,10 @@ export interface DateParts {
   dow: number
 }
 
-export function serialToYmd(serial: number): DateParts {
+/** `in1904`: the date system, where no evaluation is in progress (a filter, say) */
+export function serialToYmd(serial: number, in1904 = date1904): DateParts {
   const n = Math.floor(serial)
-  if (date1904) {
+  if (in1904) {
     const dt = new Date(EPOCH_1904 + n * MS_DAY)
     return { y: dt.getUTCFullYear(), m: dt.getUTCMonth() + 1, d: dt.getUTCDate(), dow: (((n + 5) % 7) + 7) % 7 }
   }
@@ -70,7 +88,8 @@ export function dateToSerial(dt: Date): number {
 
 const TIME_RE = /^(\d{1,4}):(\d{1,2})(?::(\d{1,2}(?:\.\d+)?))?\s*([ap]m?)?$/i
 const ISO_RE = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s]+(.+))?$/i
-const US_RE = /^(\d{1,2})[-/](\d{1,2})[-/](\d{4}|\d{2})(?:\s+(.+))?$/
+/** two numbers and a year: month first, or day first (`getDayFirst`) */
+const MD_RE = /^(\d{1,2})[-/](\d{1,2})[-/](\d{4}|\d{2})(?:\s+(.+))?$/
 // 15-Jan-2024, 15 January 2024, 15/Jan/24
 const DMY_NAME_RE = /^(\d{1,2})[-\s/]+([A-Za-z]{3,9})\.?[-\s/,]+(\d{4}|\d{2})(?:\s+(.+))?$/
 // Jan 15, 2024, January 15th 2024, Jan-15-2024
@@ -112,7 +131,30 @@ function dateSerial(y: number, m: number, d: number): number | null {
   return s < 0 ? null : s
 }
 
-/** Parse date/time text: `yyyy-mm-dd [time]`, `m/d/yyyy [time]`, `15-Jan-2024`, `Jan 15, 2024`, `Jan 2024`, `hh:mm[:ss] [AM/PM]`. */
+/** a condition without its operator */
+const dateIn = (text: string) => text.replace(/^\s*(?:<=|>=|<>|<|>|=)?\s*/, '').trimEnd()
+
+/**
+ * The order a text written in a formula (a condition with its operator too: `<=31/12/2026`) shows by being a full date in
+ * that one only: `25/12/2026` the day first, `12/25/2026` the month. Undefined for one that is a date in both, or in none.
+ */
+export function writtenOrder(text: string): 'day' | 'month' | undefined {
+  const m = MD_RE.exec(dateIn(text))
+  if (!m || m[3].length !== 4 || (m[4] !== undefined && parseTime(m[4]) === null)) return undefined
+  const [y, a, b] = [Number(m[3]), Number(m[1]), Number(m[2])]
+  const day = dateSerial(y, b, a) !== null
+  return day === (dateSerial(y, a, b) !== null) ? undefined : day ? 'day' : 'month'
+}
+
+/** whether the order of day and month matters to a text written in a formula: a date that is another day, or none, in the other order */
+export function hasOrder(text: string): boolean {
+  const m = MD_RE.exec(dateIn(text))
+  if (!m || (m[4] !== undefined && parseTime(m[4]) === null)) return false
+  const [y, a, b] = [year2(m[3]), Number(m[1]), Number(m[2])]
+  return dateSerial(y, a, b) !== dateSerial(y, b, a)
+}
+
+/** Parse date/time text: `yyyy-mm-dd [time]`, `m/d/yyyy [time]` (or `d/m/yyyy`, see `writtenOrder`), `15-Jan-2024`, `Jan 15, 2024`, `Jan 2024`, `hh:mm[:ss] [AM/PM]`. */
 export function parseDateText(s: string): number | null {
   let m = ISO_RE.exec(s)
   let day: number | null = null
@@ -120,10 +162,11 @@ export function parseDateText(s: string): number | null {
   if (m) {
     day = dateSerial(Number(m[1]), Number(m[2]), Number(m[3]))
     rest = m[4]
-  } else if ((m = US_RE.exec(s))) {
+  } else if ((m = MD_RE.exec(s))) {
     let y = Number(m[3])
     if (m[3].length === 2) y += y < 30 ? 2000 : 1900
-    day = dateSerial(y, Number(m[1]), Number(m[2]))
+    const [mo, d] = getDayFirst() ? [m[2], m[1]] : [m[1], m[2]]
+    day = dateSerial(y, Number(mo), Number(d))
     rest = m[4]
   } else if ((m = DMY_NAME_RE.exec(s))) {
     const mo = monthOf(m[2])
@@ -147,9 +190,11 @@ export function parseDateText(s: string): number | null {
 export function isoToSerial(iso: string, date1904: boolean): number | null {
   const prev = getDate1904()
   setDate1904(date1904)
+  const order = setDayFirst(false)
   try {
     return parseDateText(iso.trim().replace(/(?:Z|[+-]\d{2}:?\d{2})$/i, ''))
   } finally {
     setDate1904(prev)
+    setDayFirst(order)
   }
 }

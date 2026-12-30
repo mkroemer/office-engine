@@ -285,12 +285,12 @@ export function shape(s: ShapeSpec): Shape {
 }
 
 /** an OfficeArtSpgrContainer: a group at `at` whose children are placed in `coords` (x, y, width, height) */
-export function group(at: [number, number, number, number], coords: [number, number, number, number], kids: Uint8Array[], child = false): Uint8Array {
+export function group(at: [number, number, number, number], coords: [number, number, number, number], kids: Uint8Array[], child = false, look: { props?: [number, number][]; flags?: number } = {}): Uint8Array {
   const [x, y, w, h] = at
   const [cx, cy, cw, ch] = coords
   const spid = nextSpid++
   const anchor = child ? rec(0xf00f, cat(u32(x), u32(y), u32(x + w), u32(y + h))) : rec(0xf010, cat(u16(y), u16(x), u16(x + w), u16(y + h)))
-  const self = box(0xf004, [rec(0xf009, cat(u32(cx), u32(cy), u32(cx + cw), u32(cy + ch)), 0, 1), rec(0xf00a, cat(u32(spid), u32(0x201 | (child ? 2 : 0))), 0, 2), anchor])
+  const self = box(0xf004, [rec(0xf009, cat(u32(cx), u32(cy), u32(cx + cw), u32(cy + ch)), 0, 1), rec(0xf00a, cat(u32(spid), u32(0x201 | (child ? 2 : 0) | (look.flags ?? 0))), 0, 2), ...(look.props ? [fopt(look.props)] : []), anchor])
   return box(0xf003, [self, ...kids])
 }
 

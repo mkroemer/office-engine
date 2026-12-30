@@ -27,7 +27,7 @@ import { OdtRecord } from './odt-record'
 import type { OdtStyles, RunCtx } from './odt-styles'
 import { type Block, type BlockHost, type Cont, type ListAt, type Num, ofFile, patched, writeFlow } from './odt-write-blocks'
 import { around, type Atom, atomKey, atomsOf, CannotSave, drawingId, drawingOf, imageXml, type InlineHost, type Link, redrawn, uncase, writeInline } from './odt-write-inline'
-import { attrsOf, markOf, type Patch, paraPatch, type Props, propsKey, propsOf, pts, sameProp, StyleWriter, textPatch } from './odt-write-styles'
+import { attrsOf, bidiOf, markOf, type Patch, paraPatch, type Props, propsKey, propsOf, pts, sameProp, StyleWriter, textPatch } from './odt-write-styles'
 import { gridOf, isMade, lookKey, type TableWriteHost, writeTable } from './odt-write-table'
 
 export { CannotSave } from './odt-write-inline'
@@ -890,7 +890,9 @@ class OdtWriter implements InlineHost, BlockHost, TableWriteHost {
     const named = typeof parent === 'string' ? parent : parent === null ? undefined : srcStyle
     const rest = (p: Props): Props => new Map([...p].filter(([l]) => l !== 'ind'))
     const indents = this.indents(src, base, now, at, named)
-    const pp = { ...paraPatch(rest(was), rest(now.props), { listLeft: 0 }, this.lost), ...indents.pp }
+    const dirOf = (p: Props, style: string | undefined) => bidiOf(p) ?? this.styles.rtl(this.sty.chain('paragraph', style).find((s) => this.sty.common.has(s))?.attrs['style:name'] ?? style)
+    const dir = { listLeft: 0, rtl: { was: dirOf(was, srcStyle), now: dirOf(now.props, named) }, sides: this.styles.rtlPages }
+    const pp = { ...paraPatch(rest(was), rest(now.props), dir, this.lost), ...indents.pp }
     const own: Patch = {}
     const autos = this.sty.chain('paragraph', srcStyle)
     const auto = (a: string) => autos.some((s) => !this.sty.common.has(s) && s.attrs[a] !== undefined)
@@ -947,6 +949,7 @@ class OdtWriter implements InlineHost, BlockHost, TableWriteHost {
     let rc = this.runsOf(src)
     // (the style it has now may have another size)
     if (rc.rp.sz === undefined) rc = { ...rc, sz: this.styles.sizeUnder(named), x: undefined }
+    if (restyled) rc = { ...rc, on: this.styles.toggles(named), x: undefined }
     // (it may show words in another case than the one it had)
     const cased = autos.filter((s) => !this.sty.common.has(s)).map((s) => child(s, 'style:text-properties')?.attrs['fo:text-transform'])
     const transform = cased.find(Boolean) ?? this.sty.props('paragraph', named, 'style:text-properties')['fo:text-transform']
@@ -1194,7 +1197,8 @@ class OdtWriter implements InlineHost, BlockHost, TableWriteHost {
     if (start && a && a.text === b.text && a.author.name === b.author.name) return `${tag}${inner}</office:annotation>`
     const old = start && children(start).find((k) => k.name === 'text:p')
     const open = old?.attrs['text:style-name'] ? `<text:p text:style-name="${escAttr(old.attrs['text:style-name'])}">` : '<text:p>'
-    const date = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d/.exec(b.time)?.[0]
+    // (the time its author's clock said, as OpenDocument has it: the w:date of the comment, not its moment)
+    const date = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d/.exec(this.now.comments.orig.get(b.id)?.date ?? '')?.[0]
     const text = (s: string) => escText(s).replace(/\t/g, '<text:tab/>').replace(/^ | $| (?= )/g, '<text:s/>')
     return (
       `${tag}<dc:creator>${escText(b.author.name)}</dc:creator>${date ? `<dc:date>${date}</dc:date>` : ''}` +

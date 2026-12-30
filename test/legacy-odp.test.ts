@@ -534,3 +534,15 @@ describe('OpenDocument presentation conversion', () => {
     expect((await ZipArchive.open(new BlobSource(zip))).has('content.xml')).toBe(true)
   })
 })
+
+test('a right-to-left paragraph with no alignment of its own begins at the right, as `start` says', async () => {
+  const auto =
+    '<style:style style:name="rtl" style:family="paragraph"><style:paragraph-properties style:writing-mode="rl-tb"/></style:style>' +
+    '<style:style style:name="centred" style:family="paragraph"><style:paragraph-properties style:writing-mode="rl-tb" fo:text-align="center"/></style:style>'
+  const body = page(
+    '<draw:frame svg:x="1cm" svg:y="1cm" svg:width="10cm" svg:height="5cm"><draw:text-box>' +
+      '<text:p text:style-name="rtl">שלום</text:p><text:p text:style-name="centred">אמצע</text:p><text:p>plain</text:p></draw:text-box></draw:frame>',
+  )
+  const { slides } = await open(fodp({ body, auto }))
+  expect(byText(slides[0], 'שלום').text!.paras.map((p) => [p.algn, !!p.rtl])).toEqual([['right', true], ['center', true], ['left', false]])
+})

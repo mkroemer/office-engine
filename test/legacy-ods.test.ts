@@ -480,3 +480,183 @@ describe('ods → xlsx: formulas and number formats', () => {
     expect(f('three')).toBe('#,##0;[Red]-#,##0.00;0')
   })
 })
+
+describe('protected sheets (.ods)', () => {
+  const auto =
+    '<style:style style:name="open" style:family="table-cell"><style:table-cell-properties style:cell-protect="none"/></style:style>' +
+    '<style:style style:name="hid" style:family="table-cell"><style:table-cell-properties style:cell-protect="protected formula-hidden"/></style:style>'
+  const sheet = (attrs: string, more = '') =>
+    `<table:table table:name="S" ${attrs}>${more}<table:table-column table:default-cell-style-name="Default"/><table:table-column table:default-cell-style-name="open"/>` +
+    `<table:table-row>${cellXml('office:value-type="float" office:value="1"', '1')}${cellXml('office:value-type="float" office:value="2"', '2')}</table:table-row>` +
+    `<table:table-row>${cellXml('table:style-name="open" office:value-type="float" office:value="3"', '3')}${cellXml('table:style-name="hid" office:value-type="float" office:value="4"', '4')}</table:table-row></table:table>`
+  const protection = (xml: string) => /<sheetProtection\b[^>]*>/.exec(xml)?.[0]
+
+  test('a protected table is a protected sheet, with its cells that are not', async () => {
+    const bytes = await ods(sheet('table:protected="true" table:protection-key="abc="'), { auto })
+    const part = await converted(bytes)
+    const xml = await part('xl/worksheets/sheet1.xml')
+    expect(protection(xml)).toBe('<sheetProtection sheet="1" objects="1" scenarios="1"/>')
+    expect(xml.indexOf('<sheetProtection')).toBeGreaterThan(xml.indexOf('</sheetData>'))
+    const styles = await part('xl/styles.xml')
+    expect(styles).toContain('<protection locked="0"/>')
+    expect(styles).toContain('<protection hidden="1"/>')
+    const book = await openBook(bytes)
+    await book.sheet(0)
+    const set = (r: number, c: number) => book.engine.call('xlsx.set', [0, [{ r, c, input: '9' }]])
+    await expect(set(0, 0)).rejects.toThrow('protected')
+    await expect(set(1, 1)).rejects.toThrow('protected')
+    // the cell and the column that say they are not
+    await set(1, 0)
+    await set(0, 1)
+    await set(5, 1)
+    const saved = await (await ZipArchive.open(new BlobSource((await book.engine.call('save', [])) as Blob))).text('xl/worksheets/sheet1.xml')
+    expect(protection(saved)).toBe('<sheetProtection sheet="1" objects="1" scenarios="1"/>')
+  })
+
+  test('what may be selected, inserted and deleted', async () => {
+    const more = '<loext:table-protection loext:select-protected-cells="false" loext:select-unprotected-cells="true" loext:insert-rows="true"/>'
+    const x = async (attrs: string, inner = '') => protection(await (await converted(await ods(sheet(attrs, inner), { auto })))('xl/worksheets/sheet1.xml'))
+    const loext = 'table:protected="true" xmlns:loext="urn:org:documentfoundation:names:experimental:office:xmlns:loext:1.0"'
+    expect(await x(loext, more)).toBe('<sheetProtection sheet="1" objects="1" scenarios="1" selectLockedCells="1" insertRows="0"/>')
+    expect(await x('table:protected="true" table:select-unprotected-cells="false"')).toBe('<sheetProtection sheet="1" objects="1" scenarios="1" selectUnlockedCells="1"/>')
+    expect(await x('table:protected="false"')).toBeUndefined()
+  })
+})
+
+describe('number styles (.ods)', () => {
+  const style = (kind: string, name: string, inner: string, more = '') => `<number:${kind} style:name="${name}" ${more}>${inner}</number:${kind}>`
+  const cellStyle = (name: string, data: string) => `<style:style style:name="${name}" style:family="table-cell" style:data-style-name="${data}"/>`
+  /** cells of one row each, `[data style, value type, value]`; their texts as the workbook shows them, saved and opened again */
+  async function shown(styles: string, cells: [string, string, string, string?][]) {
+    const auto = [...new Set(cells.map((c) => c[0]))].map((d) => cellStyle(`ce-${d}`, d)).join('')
+    const rows = cells.map(([data, type, value, more]) => `<table:table-row>${cellXml(`table:style-name="ce-${data}" office:value-type="${type}" office:${type === 'date' ? 'date-value' : 'value'}="${value}" ${more ?? ''}`, '?')}</table:table-row>`).join('')
+    const bytes = await ods(`<table:table table:name="S">${rows}</table:table>`, { auto, styles })
+    const book = await openBook(bytes)
+    const first = await book.sheet(0)
+    const texts = cells.map((_, i) => first.text(i, 0))
+    const again = await openBook(new Uint8Array(await ((await book.engine.call('save', [])) as Blob).arrayBuffer()), 'book.xlsx')
+    const second = await again.sheet(0)
+    expect(cells.map((_, i) => second.text(i, 0))).toEqual(texts)
+    return texts
+  }
+  const number = (attrs: string) => `<number:number number:min-integer-digits="1" ${attrs}/>`
+
+  test('decimals that show as needed leave no lone point', async () => {
+    const opt = 'number:decimal-places="3" number:min-decimal-places="0"'
+    const styles =
+      style('number-style', 'plain', number(opt)) +
+      style('number-style', 'grouped', number(`${opt} number:grouping="true"`)) +
+      style('percentage-style', 'pct', `${number('number:decimal-places="2" number:min-decimal-places="0"')}<number:text>%</number:text>`)
+    expect(
+      await shown(styles, [
+        ['plain', 'float', '5'], ['plain', 'float', '1.5'], ['plain', 'float', '1.23456'], ['plain', 'float', '2.0000001'],
+        ['grouped', 'float', '1500'], ['grouped', 'float', '1500.25'], ['grouped', 'float', '-2000'],
+        ['pct', 'percentage', '0.25'], ['pct', 'percentage', '0.12345'],
+        ['plain', 'float', '99999999999'], ['plain', 'float', '4006381333931'],
+      ]),
+    // General where a plain number is whole; else the code of the style, whose point stands before no decimals
+    // (as for a number General would write as a power of ten: an article number is to be read)
+    ).toEqual(['5', '1.5', '1.235', '2.', '1,500.', '1,500.25', '-2,000.', '25.%', '12.35%', '99999999999', '4006381333931.'])
+  })
+
+  test('a date in another language, a quarter, a week', async () => {
+    const day = '<number:day/><number:text>. </number:text><number:month number:style="long" number:textual="true"/><number:text> </number:text><number:year number:style="long"/>'
+    const q = '<number:quarter/><number:text> </number:text><number:year number:style="long"/>'
+    const styles =
+      style('date-style', 'de', day, 'number:language="de" number:country="DE"') +
+      style('date-style', 'fr', day, 'number:language="fr" number:country="FR"') +
+      style('date-style', 'en', day, 'number:language="en" number:country="US"') +
+      style('date-style', 'q', q) +
+      style('date-style', 'qq', '<number:quarter number:style="long"/>') +
+      style('date-style', 'w', '<number:week-of-year/>')
+    expect(
+      await shown(styles, [
+        ['de', 'date', '2026-01-15'], ['fr', 'date', '2026-03-02'], ['en', 'date', '2026-01-15'],
+        ['q', 'date', '2026-05-01'], ['q', 'date', '2025-12-31'], ['qq', 'date', '2026-05-01'],
+        ['w', 'date', '2026-01-15'], ['w', 'date', '2027-01-01'],
+      ]),
+    ).toEqual(['15. Januar 2026', '2. mars 2026', '15. January 2026', 'Q2 2026', 'Q4 2025', '2nd quarter', '3', '53'])
+  })
+
+  /** a book of one column of cells `[data style, value type, value, more]`; `typed` types into its first and reads it */
+  async function typing(styles: string, cells: [string, string, string, string?][], settings = '') {
+    const auto = [...new Set(cells.map((c) => c[0]))].map((d) => cellStyle(`ce-${d}`, d)).join('')
+    const rows = cells.map(([data, type, value, more]) => `<table:table-row>${cellXml(`table:style-name="ce-${data}" office:value-type="${type}" office:${type === 'date' ? 'date-value' : 'value'}="${value}" ${more ?? ''}`, '?')}</table:table-row>`).join('')
+    const book = await openBook(await ods(`${settings}<table:table table:name="S">${rows}</table:table>`, { auto, styles }))
+    await book.sheet(0)
+    const text = async (row: number) => (await book.sheet(0, 200)).text(row, 0)
+    const typed = async (row: number, input: string, read = row) => {
+      await book.engine.call('xlsx.set', [0, [{ r: row, c: 0, input }]])
+      return text(read)
+    }
+    return { text, typed }
+  }
+
+  test('a number typed later is not shown as another one', async () => {
+    const opt = 'number:decimal-places="2" number:min-decimal-places="0"'
+    const styles =
+      style('number-style', 'plain', number(opt)) +
+      style('number-style', 'grouped', number(`${opt} number:grouping="true"`)) +
+      style('number-style', 'unit', `${number(opt)}<number:text> kg</number:text>`)
+    const book = await typing(styles, [['plain', 'float', '5'], ['grouped', 'float', '1234'], ['unit', 'float', '3'], ['plain', 'float', '2.999']])
+    expect(await book.text(3)).toBe('3.')
+    expect(await book.typed(0, '9876.5')).toBe('9876.5')
+    expect(await book.typed(0, '0.333')).toBe('0.333')
+    expect(await book.typed(1, '9876.54')).toBe('9,876.54')
+    expect(await book.typed(2, '0.333')).toBe('0.33 kg')
+    // a formula whose cell is grouped, and what it reads changes
+    const formula = await typing(styles, [['grouped', 'float', '3', 'table:formula="of:=[.A2]"'], ['plain', 'float', '3']])
+    expect(await formula.typed(1, '0.333', 0)).toBe('0.33')
+  })
+
+  test('a quarter and a week are written for the dates they are true for', async () => {
+    const year = '<number:text> </number:text><number:year number:style="long"/>'
+    const styles =
+      style('date-style', 'q', `<number:quarter/>${year}`) +
+      style('date-style', 'w', `<number:text>W</number:text><number:week-of-year/>${year}`) +
+      style('date-style', 'us', `<number:week-of-year/>${year}`, 'number:language="en" number:country="US"')
+    for (const settings of ['', '<table:calculation-settings><table:null-date table:date-value="1904-01-01"/></table:calculation-settings>']) {
+      const book = await typing(styles, [['q', 'date', '2026-01-15'], ['w', 'date', '2026-01-15'], ['us', 'date', '2026-12-31']], settings)
+      expect([await book.text(0), await book.text(1), await book.text(2)]).toEqual(['Q1 2026', 'W3 2026', '53 2026'])
+      expect(await book.typed(0, '2026-03-31')).toBe('Q1 2026')
+      expect(await book.typed(0, '2026-01-01')).toBe('Q1 2026')
+      expect(await book.typed(0, '2026-04-01')).toBe('2026-04-01')
+      expect(await book.typed(0, '2025-12-31')).toBe('2025-12-31')
+      expect(await book.typed(1, '2026-01-18')).toBe('W3 2026')
+      expect(await book.typed(1, '2026-01-19')).toBe('2026-01-19')
+      expect(await book.typed(1, '2026-01-11')).toBe('2026-01-11')
+      // (the last week of a year in the US ends with the year)
+      expect(await book.typed(2, '2026-12-27')).toBe('53 2026')
+      expect(await book.typed(2, '2027-01-01')).toBe('2027-01-01')
+    }
+    // a formula's too: the text holds while its date does
+    const formula = await typing(styles, [['q', 'date', '2026-05-01', 'table:formula="of:=[.A2]"'], ['q', 'date', '2026-05-01']])
+    expect(await formula.text(0)).toBe('Q2 2026')
+    expect(await formula.typed(1, '2026-06-30', 0)).toBe('Q2 2026')
+    expect(await formula.typed(1, '2026-08-20', 0)).toBe('2026-08-20')
+  })
+
+  test('past a hundred quarters and weeks, dates show whole', async () => {
+    const styles = style('date-style', 'q', '<number:quarter/><number:text> </number:text><number:year number:style="long"/>')
+    const cells = Array.from({ length: 101 }, (_, i): [string, string, string] => ['q', 'date', `${1950 + Math.floor(i / 4)}-${String((i % 4) * 3 + 1).padStart(2, '0')}-01`])
+    const book = await typing(styles, cells)
+    expect([await book.text(99), await book.text(100)]).toEqual(['Q4 1974', '1975-01-01'])
+  })
+
+  test("the sign of the document's own currency", async () => {
+    const symbol = '<number:currency-symbol/>'
+    const num = '<number:number number:min-decimal-places="2" number:min-integer-digits="1" number:grouping="true"/>'
+    const styles =
+      style('currency-style', 'P0', symbol + num, 'style:volatile="true"') +
+      style('currency-style', 'N', `<style:text-properties fo:color="#ff0000"/><number:text>-</number:text>${symbol}${num}<style:map style:condition="value()&gt;=0" style:apply-style-name="P0"/>`) +
+      style('currency-style', 'whole', `${symbol}<number:number number:min-decimal-places="0" number:min-integer-digits="1" number:grouping="true"/>`) +
+      style('currency-style', 'gb', symbol + num, 'number:language="en" number:country="GB"')
+    const usd = 'office:currency="USD"'
+    expect(
+      await shown(styles, [
+        ['N', 'currency', '-1234.5', usd], ['N', 'currency', '1234.5', usd], ['whole', 'currency', '-1234.5', usd],
+        ['N', 'currency', '2', 'office:currency="EUR"'], ['gb', 'currency', '3'],
+      ]),
+    ).toEqual(['-$1,234.50', '$1,234.50', '-$1,235', '€2.00', '£3.00'])
+  })
+})

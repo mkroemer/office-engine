@@ -14,10 +14,10 @@ import { dict } from '../dict'
 import { INTERSECT } from './formula/parser'
 import { Area, originOf, within } from './cond-area'
 import { ICON_SETS } from './cond-icons'
-import { isoToSerial } from './formula/dates'
-import { compare } from './formula/values'
+import { getDate1904, hasOrder, isoToSerial, setDate1904, setDayFirst } from './formula/dates'
+import { compare, parseNumberText } from './formula/values'
 import { FormulaError, namesIn, parseFormula, parseStructured, references, translator, type Ast, type Value } from './formula'
-import { formatText, formatValue } from './numfmt'
+import { formatText, formatValue, type ShownSigns } from './numfmt'
 import { borderCss, fillCss } from './styles'
 import { parseSqref } from './validation'
 import { sheetTail, tailNow, type TailOf } from './follow'
@@ -481,7 +481,35 @@ function unwritten(d: SheetData, area: Area, at: number): boolean {
   return true
 }
 
-const countKey = (v: number | string | boolean) => (typeof v === 'string' ? `s${v.toLowerCase()}` : typeof v === 'number' ? `n${+v.toPrecision(15)}` : `b${v}`)
+/**
+ * The number a text reads as, as COUNTIF has it (`001`, `1.0`, `1,234`, `50%`, `2024-01-15`); null: none. Nor one with more digits
+ * than a number holds (two card numbers that differ in the last digit are not one), or a date that is another day where
+ * the day comes first.
+ */
+function numberIn(text: string, date1904: boolean): number | null {
+  if (!/\d/.test(text)) return null
+  if (text.length > 15 && text.split(/e[-+]?\d/i)[0].replace(/\D/g, '').replace(/^0+/, '').length > 15) return null
+  if (/^\d+$/.test(text)) return Number(text)
+  const system = getDate1904()
+  setDate1904(date1904)
+  const order = setDayFirst(false)
+  try {
+    const n = hasOrder(text.trim()) ? null : parseNumberText(text)
+    // (`0E12` and `0E99` are codes, not the same nought)
+    return n !== null && Number.isFinite(n) && (n || !/[1-9]/.test(text)) ? n : null
+  } finally {
+    setDate1904(system)
+    setDayFirst(order)
+  }
+}
+
+/** the same for the values that are duplicates of each other: texts without regard to case, a text that reads as a number is that number */
+function countKey(v: number | string | boolean, date1904: boolean): string {
+  if (typeof v === 'boolean') return `b${v}`
+  const n = typeof v === 'number' ? v : numberIn(v, date1904)
+  if (n === null) return `s${(v as string).toLowerCase()}`
+  return `n${Number.isInteger(n) && Math.abs(n) < 1e15 ? n : +n.toPrecision(15)}`
+}
 
 function percentile(sorted: Float64Array, p: number): number {
   const x = (sorted.length - 1) * (p / 100)
@@ -563,13 +591,15 @@ class Pass {
     private wb: XlsxWorkbook,
     private d: SheetData,
     private judge: Judge,
+    private signs?: ShownSigns,
   ) {}
 
-  /** what formula `f` of `rule` gives for the cell (r, c) */
-  private formula(rule: Rule, f: Formula, r: number, c: number): Value {
+  /** what formula `f` of `rule` gives for the cell (r, c); `empty`: whether that is an empty text, or a cell that holds nothing */
+  private formula(rule: Rule, f: Formula, r: number, c: number, empty = false): Value {
     const first = rule.area.origin
     const a = f.at(r - first.r0, c - first.c0)
-    return a ? this.judge(a, r, c) : new FormulaError('#REF!')
+    if (!a) return new FormulaError('#REF!')
+    return this.judge(empty ? { type: 'binary', op: '=', left: a, right: { type: 'str', value: '' } } : a, r, c)
   }
 
   private stats(rule: Rule): Stats {
@@ -601,7 +631,7 @@ class Pass {
     }
   }
 
-  /** the value of the cell at `k` of a row; null: blank */
+  /** the value of the cell at `k` of a row, as a formula reads it; null: it holds nothing (an empty text, as `=""` gives, is a text) */
   value(row: unknown[], k: number): Value {
     const t = row[k + 1]
     const v = row[k + 2]
@@ -609,9 +639,9 @@ class Pass {
       case T_NUM:
         return v as number
       case T_SST:
-        return this.wb.sst[v as number] || null
+        return this.wb.sst[v as number] ?? ''
       case T_STR:
-        return (v as string) || null
+        return v as string
       case T_BOOL:
         return !!v
       case T_ERR:
@@ -690,16 +720,20 @@ class Pass {
         const counts = (s.counts = new Map<string, number>())
         this.each(rule, (x) => {
           if (x === null || x instanceof FormulaError) return
-          const key = countKey(x as number)
+          const key = countKey(x as number, this.wb.date1904)
           counts.set(key, (counts.get(key) ?? 0) + 1)
         })
       }
-      const times = s.counts.get(countKey(v as number)) ?? 0
+      const times = s.counts.get(countKey(v as number, this.wb.date1904)) ?? 0
       return rule.type === 'duplicateValues' ? times > 1 : times === 1
     }
-    const given = (f: Formula) => this.formula(rule, f, r, c)
     if (rule.type === 'cellIs') {
       if (v instanceof FormulaError) return false
+      // (a cell that holds nothing is 0 as the value of a formula, and an empty text beside one: `A1=B1` holds for "")
+      const given = (f: Formula) => {
+        const x = this.formula(rule, f, r, c)
+        return v === '' && x === 0 && this.formula(rule, f, r, c, true) === true ? '' : x
+      }
       const a = given(rule.formulas[0])
       if (a instanceof FormulaError) return false
       const x = compare(v, a)
@@ -723,7 +757,7 @@ class Pass {
       const inside = compare(v, lo) >= 0 && compare(v, hi) <= 0
       return rule.operator === 'between' ? inside : !inside
     }
-    const out = given(rule.formulas[0])
+    const out = this.formula(rule, rule.formulas[0], r, c)
     return out === true || (typeof out === 'number' && out !== 0)
   }
 
@@ -804,7 +838,7 @@ class Pass {
       const { look, numFmt } = got
       if (numFmt !== undefined) {
         if (typeof v === 'number') {
-          const f = formatValue(v, numFmt, this.wb.date1904)
+          const f = formatValue(v, numFmt, this.wb.date1904, false, this.signs)
           look.text = f.text
           if (f.color) look.color = f.color
           if (f.fill) look.fill = f.fill
@@ -874,7 +908,7 @@ export function mayHaveRules(wb: XlsxWorkbook, sheet: number, d: SheetData): boo
 }
 
 /** what follows the rows of the sheet: from the editor, which keeps it, or read from the file while there is none */
-async function tailOfSheet(wb: XlsxWorkbook, s: { path: string; name: string }): Promise<TailOf> {
+export async function tailOfSheet(wb: XlsxWorkbook, s: { path: string; name: string }): Promise<TailOf> {
   if (wb.tailSource) return wb.tailSource(s)
   let all = plain.get(wb)
   if (!all) plain.set(wb, (all = new Map()))
@@ -916,7 +950,7 @@ function sheetsOfRule(wb: XlsxWorkbook, own: number, rule: Rule): number[] {
  * A rule may read sheets that are not read yet, or values that are still being computed. With `wait` they are waited
  * for. Without, the rule is left out for now and the sheet is said to be `restyled` once they are in (`restyleLater`).
  */
-export async function addLooks(wb: XlsxWorkbook, sheet: number, d: SheetData, r0: number, r1: number, rows: RowOut[], wait = false): Promise<boolean> {
+export async function addLooks(wb: XlsxWorkbook, sheet: number, d: SheetData, r0: number, r1: number, rows: RowOut[], wait = false, signs?: ShownSigns): Promise<boolean> {
   const all = await rulesOf(wb, sheet, d)
   let rules = all.filter((x) => x.area.touches(r0, r1))
   if (!rules.length) return all.length > 0
@@ -949,7 +983,7 @@ export async function addLooks(wb: XlsxWorkbook, sheet: number, d: SheetData, r0
   const edge = Math.min(MAX_COL - 1, Math.max(0, d.maxCol) + EMPTY_COLS)
   let added = false
   wb.calc.judging(sheet, (judge) => {
-    const pass = new Pass(wb, d, judge)
+    const pass = new Pass(wb, d, judge, signs)
     for (let r = r0; r < end; r++) {
       const on = kept.filter((x) => x.area.row(r).length)
       if (!on.length) continue

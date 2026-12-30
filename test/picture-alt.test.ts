@@ -73,8 +73,8 @@ describe('a mail message', () => {
   })
 })
 
-test('an HTML file is read as before: no words for its pictures, and no paragraph ends at a center', async () => {
-  expect(read(await blocksOf('<p>Hello</p><p>Bye <img src="l.png" alt="Acme"></p>a<center>b</center><ul>c<li>d</li></ul>', 'a.html'))).toEqual(['Hello', 'Bye', 'abc', 'd'])
+test('an HTML file gets no words for its pictures, and its center is a block of its own', async () => {
+  expect(read(await blocksOf('<p>Hello</p><p>Bye <img src="l.png" alt="Acme"></p>a<center>b</center><ul>c<li>d</li></ul>', 'a.html'))).toEqual(['Hello', 'Bye', 'a', 'b', 'c', 'd'])
 })
 
 test('an element that ends a paragraph makes none in an item or a heading that has no text yet', () => {

@@ -210,6 +210,45 @@ describe('collab docx: a change and one of the look at the same moment', () => {
         })
   })
 
+  test('a bold item centred by one while Enter at its end, or all of it deleted, gives its mark a look (#343): both stand', async () => {
+    const doc = `<w:p><w:r><w:rPr><w:b/><w:sz w:val="40"/></w:rPr><w:t>Alpha</w:t></w:r></w:p>` + para('End')
+    const centre: Step = (c) => c.ed.setPara({ align: 'center' }, { align: 'center' }, at(0, 0, 0, 1))
+    for (const first of [[0, 1], [1, 0]])
+      for (const [step, want] of [[enter(0, 5), ['Alpha', '', 'End']], [all(enter(0, 5), type(1, 0, 'X')), ['Alpha', 'X', 'End']], [del(0, 0, 0, 5), ['', 'End']], [enter(0, 0), ['', 'Alpha', 'End']]] as const)
+        for (const other of [centre, type(0, 2, 'Y')])
+          await room(doc, 2, async (cs, hub, src) => {
+            await race(cs, [0], [list(0), () => {}])
+            await race(cs, first, [other, step])
+            const typed = other !== centre
+            await same(cs, want.map((t, i) => (!typed ? t : want.length === 2 && !i ? 'Y' : t.replace('Al', 'AlY'))), hub, src)
+            for (const c of cs) {
+              const p = c.st.blocks[0] as Paragraph
+              if (!typed) expect([p.ps.align, p.pd?.align]).toEqual(['center', 'center'])
+              for (const [i, t] of want.entries()) if (t !== 'End' && !(typed && want.length === 2)) opInsert(c.ed, at(i, 0), 'n')
+              for (const [i, t] of want.entries()) if (t !== 'End' && !(typed && want.length === 2)) expect((c.st.blocks[i] as Paragraph).runs[0]).toMatchObject({ s: { b: true, sz: 20 } })
+            }
+          })
+  })
+
+  test('plain text beside a mark the file gives a look: the mark stays, what anyone types in the empty line is plain (#343)', async () => {
+    const doc = `<w:p><w:pPr><w:rPr><w:b/></w:rPr></w:pPr><w:r><w:t>Alpha</w:t></w:r></w:p>` + para('End')
+    for (const by of [0, 1])
+      await room(doc, 2, async (cs, hub, src) => {
+        await race(cs, [0, 1], [enter(0, 5), () => {}])
+        await same(cs, ['Alpha', '', 'End'], hub, src)
+        await race(cs, [0, 1], [0, 1].map((i) => (i === by ? type(1, 0, 'X') : () => {})))
+        await same(cs, ['Alpha', 'X', 'End'], hub, src)
+        for (const c of cs) {
+          expect((c.st.blocks[1] as Paragraph).runs).toMatchObject([{ text: 'X' }])
+          expect((c.st.blocks[1] as Paragraph).runs[0]).not.toMatchObject({ s: { b: true } })
+          const re = await load(await c.client.call('save'))
+          expect(re.st.blocks.slice(0, 2).map((b) => (b as Paragraph).runs.map((r) => (r.t === 'text' ? [r.text, !!r.s.b] : [])))).toEqual([[['Alpha', false]], [['X', false]]])
+          re.client.destroy()
+          expect((await xmlOf(await c.client.call('save'))).match(/<w:pPr><w:rPr><w:b\/><\/w:rPr><\/w:pPr>/g)?.length).toBe(2)
+        }
+      })
+  })
+
   test('text typed over is there still when the other typed over, deleted or joined the text next to it', async () => {
     const over = (a: number, b: number, t: string): Step => (c) => opInsert(c.ed, at(0, a, 0, b), t)
     const cases: [src: string, a: Step[], b: Step[], typed: string[]][] = [
@@ -762,7 +801,7 @@ describe('collab docx: ops of other editors', () => {
           // (sent by B, whose editor does not know of it)
           const { transport } = cs[1].collab.session as unknown as { transport: MemoryTransport }
           const send = transport.send.bind(transport)
-          transport.send = (m) => send(m.t === 'ops' ? { ...m, ops: [op, ...m.ops] } : m)
+          transport.send = (m) => send(m.t === 'ops' ? { ...m, ops: [op, ...(m.ops as unknown[])] } : m)
           type(1, 0, 'Z')(cs[1])
           await settle(cs)
           transport.send = send

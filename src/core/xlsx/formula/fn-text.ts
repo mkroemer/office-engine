@@ -1,11 +1,10 @@
 /** Text functions. */
 import { A, INF, lift, opt, S, visit, type Ev, type FnDef } from './fn'
 import { fixedDecimal, formatText, roundHalf } from './format'
+import { MAX_CELL_TEXT } from '../limits'
 import { regexTooCostly } from './regex-guard'
 import { ERR, FormulaError, type Value } from './types'
 import { ArrayV, bool, num, parseNumberText, RangeV, str, wildcard, type Val } from './values'
-
-const MAX_TEXT = 32767
 
 /** what the Windows-1252 code page has at 128-159 (Excel's CHAR / CODE); the five it leaves empty are the control codes */
 const CP1252 = [...'€\u0081‚ƒ„…†‡ˆ‰Š‹Œ\u008DŽ\u008F\u0090‘’“”•–—˜™š›œ\u009DžŸ']
@@ -46,7 +45,7 @@ export const TEXT: Record<string, FnDef> = {
     let s = ''
     const add = (v: Value) => (s += str(v))
     for (const x of a) visit(x, ev, add, add)
-    if (s.length > MAX_TEXT) throw ERR.VALUE
+    if (s.length > MAX_CELL_TEXT) throw ERR.VALUE
     return s
   }),
   TEXTJOIN: A(3, INF, (a, ev) => {
@@ -62,7 +61,7 @@ export const TEXT: Record<string, FnDef> = {
     }
     for (const x of a.slice(2)) visit(x, ev, add, add)
     const s = delims.length < 2 ? parts.join(delims[0] ?? '') : parts.map((p, i) => (i ? delims[(i - 1) % delims.length] : '') + p).join('')
-    if (s.length > MAX_TEXT) throw ERR.VALUE
+    if (s.length > MAX_CELL_TEXT) throw ERR.VALUE
     return s
   }),
   LEFT: S(1, 2, (a) => str(a[0]).slice(0, len(opt(a, 1, 1)))),
@@ -110,7 +109,7 @@ export const TEXT: Record<string, FnDef> = {
   REPT: S(2, 2, ([t, n]) => {
     const s = str(t)
     const k = len(num(n))
-    if (s.length * k > MAX_TEXT) throw ERR.VALUE
+    if (s.length * k > MAX_CELL_TEXT) throw ERR.VALUE
     return s.repeat(k)
   }),
   FIND: S(2, 3, (a) => find(str(a[0]), str(a[1]), Math.trunc(opt(a, 2, 1)), false)),
@@ -171,7 +170,7 @@ export const TEXT: Record<string, FnDef> = {
     const quoted = strict(a.length > 1 ? num(ev.scalar(a[1])) : 0)
     const d = ev.toArray(a[0])
     const s = quoted ? `{${d.map((row) => row.map((v) => valueText(v, true)).join(',')).join(';')}}` : d.map((row) => row.map((v) => valueText(v, false)).join(', ')).join(', ')
-    if (s.length > MAX_TEXT) throw ERR.VALUE
+    if (s.length > MAX_CELL_TEXT) throw ERR.VALUE
     return s
   }),
   BAHTTEXT: S(1, 1, ([x]) => bahtText(num(x))),
@@ -274,7 +273,7 @@ export const TEXT: Record<string, FnDef> = {
     const add = (v: Value) => parts.push(str(v))
     for (const x of a.slice(1)) visit(x, ev, add, add)
     const s = parts.join(delim)
-    if (s.length > MAX_TEXT) throw ERR.VALUE
+    if (s.length > MAX_CELL_TEXT) throw ERR.VALUE
     return s
   }),
   ENCODEURL: S(1, 1, ([x]) => encodeURIComponent(str(x)).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)),

@@ -52,7 +52,8 @@ describe('a line break at the end of a block of HTML', () => {
       const read = await blocks(html)
       for (const as of ['page', 'clipboard', 'file'] as const) {
         const again = await blocks(docxBodyHtml(read, undefined, as))
-        const texts = (b: Block[]): string[] => b.flatMap((x) => (x.t === 'p' ? [textOf(x)] : x.t === 'tbl' ? x.rows.flatMap((r) => r.cells.flatMap((c) => texts(c.blocks))) : []))
+        // (a cell's paragraphs may be written as lines of the cell, which the browser shows the same: by its lines)
+        const texts = (b: Block[], cell = false): string[] => b.flatMap((x) => (x.t === 'p' ? (cell ? textOf(x).split('\n') : [textOf(x)]) : x.t === 'tbl' ? x.rows.flatMap((r) => r.cells.flatMap((c) => texts(c.blocks, true))) : []))
         expect([as, html, texts(again)]).toEqual([as, html, texts(read)])
       }
     }

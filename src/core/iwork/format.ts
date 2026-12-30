@@ -26,7 +26,30 @@ export const FMT = {
 
 /** iWork dates count seconds from 2001-01-01 UTC; Excel serials days from 1899-12-30 */
 const EPOCH_DAYS = 36892
-export const toSerial = (seconds: number) => EPOCH_DAYS + seconds / 86400
+const dayOf = (seconds: number) => EPOCH_DAYS + seconds / 86400
+
+/**
+ * The serial Excel has for a date: from March 1900 the days since 1899-12-30, in January and February 1900 one less
+ * (Excel counts a 29 February 1900 that never was). Undefined before 1900: there is none.
+ */
+export function toSerial(seconds: number): number | undefined {
+  const day = dayOf(seconds)
+  if (day >= 61) return day
+  return day >= 2 ? day - 1 : undefined
+}
+
+/**
+ * A date as `code` shows it, also one that has no serial. Before March 1900 the weekday is the calendar's (Excel's, by
+ * its serial, is a day off there).
+ */
+export function dateText(seconds: number, code: string): string {
+  if (dayOf(seconds) >= 61) return formatValue(dayOf(seconds), code).text
+  // the calendar, weekdays and all, repeats every 400 years: that date is formatted, with this one's year
+  const cycles = Math.ceil((61 - dayOf(seconds)) / 146097)
+  const later = dayOf(seconds) + cycles * 146097
+  const year = String(new Date(Date.UTC(1899, 11, 30) + Math.floor(later) * 86400000).getUTCFullYear() - cycles * 400)
+  return formatValue(later, code.replace(/"[^"]*"|y+/g, (m) => (m[0] === '"' ? m : `"${m.length > 2 ? year : year.slice(-2)}"`))).text
+}
 
 const CURRENCY: Record<string, string> = dict({
   USD: '$', EUR: '€', GBP: '£', JPY: '¥', CNY: '¥', VND: '₫', KRW: '₩', INR: '₹', RUB: '₽', BRL: 'R$', CHF: 'CHF ', CAD: 'CA$', AUD: 'A$', HKD: 'HK$', SGD: 'S$', THB: '฿', ILS: '₪', TRY: '₺', PHP: '₱', NGN: '₦', UAH: '₴', PLN: 'zł',
@@ -116,7 +139,7 @@ const codes = new WeakMap<Msg, (string | undefined | null)[]>()
 
 /** a format's Excel code; undefined: General (or no Excel equivalent). Cached per format object. */
 export function excelFormat(f: Msg | undefined, kind: CellKind, lower = false, value?: number): string | undefined {
-  if (!f) return kind === 'date' ? 'yyyy-mm-dd' : undefined
+  if (!f) return kind === 'date' ? 'yyyy-mm-dd' : longWhole(kind, value)
   // the code depends on the value only for "auto" decimal places (whole or not)
   const t = f.u(1)
   const whole = value === undefined || Number.isInteger(t === FMT.PERCENT ? Math.round(value * 1e10) / 1e8 : value)
@@ -124,28 +147,32 @@ export function excelFormat(f: Msg | undefined, kind: CellKind, lower = false, v
   let cached = codes.get(f)
   if (!cached) codes.set(f, (cached = []))
   const hit = cached[slot]
-  if (hit !== undefined) return hit ?? undefined
+  if (hit !== undefined) return hit ?? longWhole(kind, value)
   const code = formatCode(f, kind, lower, whole)
   cached[slot] = code ?? null
-  return code
+  return code ?? longWhole(kind, value)
 }
+
+/** General shows a number of twelve digits or more as 1.23457E+11: a whole one is given its digits */
+const longWhole = (kind: CellKind, value: number | undefined) => (kind === 'number' && value !== undefined && Number.isInteger(value) && Math.abs(value) >= 1e11 ? '0' : undefined)
 
 function formatCode(f: Msg, kind: CellKind, lower: boolean, whole: boolean): string | undefined {
   if (f.has(41) || f.has(42)) return kind === 'date' ? 'yyyy-mm-dd' : undefined
   const type = f.u(1)
   const decimals = f.u(2)
   const dec = (d = decimals) => (d !== undefined && d !== AUTO && d > 0 ? '.' + '0'.repeat(Math.min(d, 15)) : '')
-  // negative numbers: minus, red, (parentheses), red (parentheses); a currency symbol stays outside
+  // negative numbers: minus, red, (parentheses), red (parentheses); the sign is before a currency symbol: -$5, ($5)
   const negative = (base: string, symbol = '') => {
+    const n = symbol + base
     switch (f.u(4) ?? 0) {
       case 1:
-        return `${symbol}${base};[Red]${symbol}${base}`
+        return `${n};[Red]${n}`
       case 2:
-        return `${symbol}${base};${symbol}(${base})`
+        return `${n};(${n})`
       case 3:
-        return `${symbol}${base};[Red]${symbol}(${base})`
+        return `${n};[Red](${n})`
       default:
-        return symbol ? `${symbol}${base};${symbol}-${base}` : base
+        return symbol ? `${n};-${n}` : n
     }
   }
   // "auto" decimal places (`whole`): as many as the value has, no trailing point on whole numbers
@@ -309,7 +336,7 @@ export function shownText(kind: CellKind, value: number, f: Msg | undefined, low
     return value ? (f?.str(44) ?? 'TRUE') : (f?.str(45) ?? 'FALSE')
   }
   if (type === FMT.RATING) return '★'.repeat(Math.max(0, Math.min(5, Math.round(value))))
-  if (kind === 'date') return formatValue(toSerial(value), excelFormat(f, kind, lower)).text
+  if (kind === 'date') return dateText(value, excelFormat(f, kind, lower)!)
   const code = excelFormat(f, kind, lower, value)
   return code ? formatValue(value, code).text : formatGeneral(value)
 }

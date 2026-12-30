@@ -27,9 +27,9 @@ export function cssColor(v: unknown): string | undefined {
 
 const G_NUM = '-?\\d+(?:\\.\\d+)?(?:e[-+]?\\d+)?'
 const G_COLOR = '(?:#[0-9a-f]{3,8}|rgba?\\([-.,\\s0-9]{1,60}\\))'
-const GRADIENT = new RegExp(`^(?:linear-gradient\\(${G_NUM}deg|radial-gradient\\(circle)(?:,\\s*${G_COLOR}(?:\\s+${G_NUM}%)?){1,400}\\)$`, 'i')
+const GRADIENT = new RegExp(`^(?:linear-gradient\\(${G_NUM}deg|radial-gradient\\(circle(?: at ${G_NUM}% ${G_NUM}%)?)(?:,\\s*${G_COLOR}(?:\\s+${G_NUM}%)?){1,400}\\)$`, 'i')
 
-/** `v` when it is a color, or a gradient the way the engine writes one (an angle or `circle`, then color stops). */
+/** `v` when it is a color, or a gradient the way the engine writes one (an angle, or `circle` and where its centre is, then color stops). */
 export function cssPaint(v: unknown): string | undefined {
   const c = cssColor(v)
   if (c !== undefined || typeof v !== 'string' || v.length > 20000) return c
@@ -183,6 +183,9 @@ const CSS_NAMED: Record<string, string> = (() => {
   for (let i = 0; i + 1 < t.length; i += 2) out[t[i]] = '#' + t[i + 1]
   return out
 })()
+
+/** the color a name of CSS stands for (`yellow`), as '#rrggbb'; undefined when it is none */
+export const namedColor = (name: string): string | undefined => CSS_NAMED[name.trim().toLowerCase()]
 
 /**
  * A preset color (`a:prstClr`): a color of CSS by its name, with `dk`, `lt` and `med` for dark, light and medium

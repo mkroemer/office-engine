@@ -521,6 +521,8 @@ function lookupsOf<T>(table: LayoutTable<T>, script: string, tags: ReadonlySet<s
 /** the substitutions a browser makes in plain text without being asked */
 const GSUB_ON = new Set(['ccmp', 'locl', 'rlig', 'calt', 'clig', 'liga', 'rclt'])
 const GSUB_NO_LIGA = new Set(['ccmp', 'locl', 'rlig', 'calt', 'rclt'])
+/** what comes before the forms of joining letters */
+const COMPOSE = new Set(['ccmp', 'locl'])
 /** …and the adjustments */
 const GPOS_ON = new Set(['kern', 'mark', 'mkmk', 'curs', 'dist', 'abvm', 'blwm'])
 const GPOS_NO_KERN = new Set(['mark', 'mkmk', 'curs', 'dist', 'abvm', 'blwm'])
@@ -541,7 +543,7 @@ export const HIDDEN = 0x20000
  * index of the character it starts at (`clusters`). Returns false when the run has glyphs a lookup that is not applied could
  * change: the result is then not what a shaping engine gives.
  */
-export function substitute(table: Substitution, script: string, ids: number[], clusters: number[], ligatures: boolean): boolean {
+export function substitute(table: Substitution, script: string, ids: number[], clusters: number[], ligatures: boolean, forms?: ReadonlyMap<number, string>): boolean {
   let exact = true
   const marked = ids.some((g) => g > 0xffff)
   // the glyphs for the rules that are only looked for: the marked ones as any other, and without them
@@ -558,9 +560,19 @@ export function substitute(table: Substitution, script: string, ids: number[], c
     }
     return Math.max(of(views.all, i), ids[i] > 0xffff ? 0 : of(views.bare, views.at[i]))
   }
-  for (const l of lookupsOf(table, script, ligatures ? GSUB_ON : GSUB_NO_LIGA)) {
+  const on = ligatures ? GSUB_ON : GSUB_NO_LIGA
+  /** the lookups in the order they are applied; `form`: only at the glyphs of the letters of that form */
+  let steps: { l: number; form?: string }[] = lookupsOf(table, script, on).map((l) => ({ l }))
+  if (forms) {
+    // (as a shaping engine: what composes a letter, then its form, then the ligatures of the forms)
+    const first = new Set(lookupsOf(table, script, COMPOSE))
+    const byForm = ['isol', 'fina', 'medi', 'init'].flatMap((form) => lookupsOf(table, script, new Set([form])).map((l) => ({ l, form })))
+    steps = [...steps.filter((s) => first.has(s.l)), ...byForm, ...steps.filter((s) => !first.has(s.l))]
+  }
+  for (const { l, form } of steps) {
     const lookup = table.lookups[l]
     for (let i = 0; i < ids.length; i++) {
+      if (form && forms!.get(clusters[i]) !== form) continue
       for (const s of lookup.subs) {
         if (s.kind === 'other' || lookup.flag & SKIPS) {
           const hit = s.kind === 'other' ? hits(s.hits, i) : s.cov(ids[i]) >= 0 ? 2 : 0

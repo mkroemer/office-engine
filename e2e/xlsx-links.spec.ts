@@ -108,8 +108,11 @@ describe('xlsx: links of cells', () => {
     const c = await cardOf(v, 'A2')
     expect(await c.locator('a').getAttribute('href')).toBe('https://search.test/?q=1')
     expect(await c.locator('.de-linkcard-hint').textContent()).toBe('Find it')
-    // (the file's link is not the cell's text: it is not edited with it)
-    expect(await c.locator('button[title="Edit link"]').count()).toBe(0)
+    // (the file's link is not the cell's text: its address is asked for, the text is not edited)
+    await c.locator('button[title="Edit link"]').click()
+    expect(await v.page.locator('.de-dialog input').inputValue()).toBe('https://search.test/?q=1')
+    await v.page.keyboard.press('Escape')
+    await v.page.locator('.de-dialog').waitFor({ state: 'detached' })
     await c.locator('button[title="Copy link"]').click()
     await v.page.getByText('Link copied').waitFor()
     expect(await v.page.evaluate(() => navigator.clipboard.readText())).toBe('https://search.test/?q=1')
@@ -157,4 +160,30 @@ describe('xlsx: links of cells', () => {
     expect(await (await cardOf(v, 'A2')).innerText()).toContain('logout')
     expect(v.errors).toEqual([])
   })
+})
+
+test('in a web page of the sheet the links are kept, also those wider than their cell (#400)', async () => {
+  const blob = await book({
+    sheets: [
+      {
+        name: 'S',
+        rows: rows([['a site with a long name', 'x'], ['Alpha Beta Gamma https://site.test/page', 'x']]),
+        tail: '<hyperlinks><hyperlink ref="A1" r:id="rId1"/></hyperlinks>',
+      },
+    ],
+    parts: {
+      'xl/worksheets/_rels/sheet1.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${REL}/hyperlink" Target="https://search.test/" TargetMode="External"/></Relationships>`,
+    },
+  })
+  const v = await viewer({ src: `data:application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;base64,${Buffer.from(await blob.arrayBuffer()).toString('base64')}`, name: 'long.xlsx' })
+  const { text } = await v.downloadAs('Web page (current sheet)')
+  await v.page.setContent(text)
+  const cells = await v.page.evaluate(() =>
+    [...document.querySelectorAll('td:first-child')].map((td) => ({ text: td.textContent, href: td.querySelector('a')?.getAttribute('href'), cut: td.scrollWidth > td.clientWidth && getComputedStyle(td).overflow === 'hidden' })),
+  )
+  expect(cells).toEqual([
+    { text: 'a site with a long name', href: 'https://search.test/', cut: true },
+    { text: 'Alpha Beta Gamma https://site.test/page', href: 'https://site.test/page', cut: true },
+  ])
+  expect(v.errors).toEqual([])
 })

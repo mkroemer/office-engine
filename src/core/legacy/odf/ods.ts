@@ -14,7 +14,10 @@ import { packXlsx, Part, SML_CT as SML, SML_NS, SML_NS_R as NS, smlSharedStrings
 import { escAttr, escText } from '../../raw'
 import { parseFormula } from '../../xlsx/formula'
 import { colName } from '../../xlsx/workbook'
-import { child, children, descendants, textContent, toHex, toPt, type OdfPackage, type ONode } from './common'
+import { child, children, descendants, textContent, toHex, toPt, odfProps, type OdfPackage, type ONode } from './common'
+import { addLimits, autoFilterXml } from '../autofilter'
+import { addDocProps } from '../props'
+import { filterOf } from './ods-filter'
 import { fallbackFormat } from './ods-format'
 import { excelFormula, excelRef, quoteSheet, rangeList, rangeOnSheet } from './ods-formula'
 import { pageSetup, viewSettings } from './ods-page'
@@ -62,6 +65,47 @@ interface ColRun {
   style?: string
   level: number
   pageBreak: boolean
+}
+
+/** the numbers in rows `r0` to `r1` of the columns `ids`, counted from column `c0` */
+function columnNumbers(recs: RowRec[], ids: Set<number>, c0: number, r0: number, r1: number): Map<number, number[]> {
+  const out = new Map<number, number[]>([...ids].map((id) => [id, []]))
+  // (rows and columns that repeat can stand for any number of cells)
+  let room = MAX_CELLS
+  for (const rec of recs) {
+    const rows = Math.min(rec.start + rec.count - 1, r1) - Math.max(rec.start, r0) + 1
+    if (rows <= 0) continue
+    for (const run of rec.runs) {
+      const a = run.node.attrs
+      const v = /^(float|percentage|currency)$/.test(a['office:value-type'] ?? '') ? Number(a['office:value']) : NaN
+      if (!Number.isFinite(v)) continue
+      for (let c = run.start; c < run.start + run.count && c < MAX_COLS; c++) {
+        const list = out.get(c - c0)
+        if (list) for (let k = 0; k < rows && room > 0; k++, room--) list.push(v)
+      }
+    }
+  }
+  return out
+}
+
+/**
+ * `<sheetProtection>` of a protected table, without its password: the hash of OpenDocument is not one a workbook
+ * takes. What may be selected, inserted and deleted stands on the table or in its `table-protection`.
+ */
+function protection(table: ONode): string {
+  if (table.attrs['table:protected'] !== 'true') return ''
+  const more = child(table, 'loext:table-protection') ?? child(table, 'table:table-protection')
+  const says = (name: string) => {
+    for (const a of [more?.attrs, table.attrs]) for (const prefix of ['table', 'loext']) if (a?.[`${prefix}:${name}`] !== undefined) return a[`${prefix}:${name}`]
+    return undefined
+  }
+  let x = ' sheet="1" objects="1" scenarios="1"'
+  // (in a workbook these two forbid; the others forbid unless they say "0")
+  if (says('select-protected-cells') === 'false') x += ' selectLockedCells="1"'
+  if (says('select-unprotected-cells') === 'false') x += ' selectUnlockedCells="1"'
+  for (const [name, flag] of [['insert-columns', 'insertColumns'], ['insert-rows', 'insertRows'], ['delete-columns', 'deleteColumns'], ['delete-rows', 'deleteRows']])
+    if (says(name) === 'true') x += ` ${flag}="0"`
+  return `<sheetProtection${x}/>`
 }
 
 interface Note {
@@ -362,6 +406,19 @@ class OdsConverter {
 
   // ------------------------------------------------------------------ sheets
 
+  /** the `<autoFilter>` of a database range over `ref`, with what its filter asks of the columns */
+  private autoFilter(db: ONode, ref: string, recs: RowRec[]): string {
+    const m = /^([A-Z]+)(\d+)(?::([A-Z]+)(\d+))?$/.exec(ref)
+    if (!m) return `<autoFilter ref="${ref}"/>`
+    const col = (s: string) => [...s].reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0) - 1
+    const [c0, r0, c1, r1] = [col(m[1]), Number(m[2]) - 1, col(m[3] ?? m[1]), Number(m[4] ?? m[2]) - 1]
+    const found = filterOf(db, c1 - c0 + 1)
+    if (!found) return autoFilterXml(ref, new Map())
+    if (found.lost) console.warn('[office-engine] a filter criterion that a workbook cannot say: its rows stay hidden')
+    addLimits(found.columns, (ids) => columnNumbers(recs, ids, c0, r0 + 1, r1))
+    return autoFilterXml(ref, found.columns)
+  }
+
   private sheet(table: ONode, name: string, index: number, active: boolean, hidden: boolean): SheetOut {
     const odfName = table.attrs['table:name'] ?? ''
     const tableStyle = this.pkg.styles.get('table', table.attrs['table:style-name'])
@@ -453,7 +510,8 @@ class OdsConverter {
           const span = val.span && !(run.count > 1 && val.span[0] > 1) && !(rec.count > 1 && val.span[1] > 1) ? val.span : undefined
           for (let c = run.start; c < run.start + run.count; c++) {
             const st = styleAt(run, c)
-            const s = fmts.xf(st, val.fallback && !fmts.hasFormat(st) ? val.fallback : undefined, val.lines)
+            const n = val.t === undefined && val.v !== undefined ? Number(val.v) : NaN
+            const s = fmts.xf(st, val.fallback, val.lines, Number.isFinite(n) ? { n, date1904: this.date1904, currency: run.node.attrs['office:currency'] } : undefined)
             if (val.v !== undefined || val.f || span || val.note || val.link || s !== colXf(c)) cells.push({ c, s, val, merge: span })
           }
           return
@@ -583,7 +641,8 @@ class OdsConverter {
       if (db.attrs['table:display-filter-buttons'] !== 'true') continue
       const r = rangeOnSheet(db.attrs['table:target-range-address'] ?? '')
       if (!r || this.sheetOf(r.sheet ?? '') !== name || filter) continue
-      filter = `<autoFilter ref="${r.range.replace(/\$/g, '')}"/>`
+      const ref = r.range.replace(/\$/g, '')
+      filter = this.autoFilter(db, ref, recs)
       local('_xlnm._FilterDatabase', `${quoteSheet(name)}!${abs(r.range)}`, true)
     }
 
@@ -599,6 +658,7 @@ class OdsConverter {
       '<sheetData>'
     const tail =
       '</sheetData>' +
+      protection(table) +
       filter +
       (merges.length ? `<mergeCells count="${merges.length}">${merges.map((m) => `<mergeCell ref="${m}"/>`).join('')}</mergeCells>` : '') +
       '\u0001HYPERLINKS\u0001' +
@@ -693,7 +753,9 @@ class OdsConverter {
       return { name: s.name, data: () => xml.stream(), part, state: s.hidden ? 'hidden' : undefined }
     })
 
+    addDocProps(pack, odfProps(this.pkg.meta))
     return packXlsx({
+      converted: true,
       pack,
       sheets: packSheets,
       stylesXml: this.fmts.table.xml(),

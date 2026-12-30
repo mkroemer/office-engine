@@ -2,6 +2,7 @@
  * One file in, one file out, on this thread: the engine opens the file (any format the viewer opens), waits until the
  * document is read and writes the format asked for. No DOM, no worker: Bun and Node run it as it is.
  */
+import type { CoreProps } from '../../../src/core/coreprops'
 import type { Block } from '../../../src/core/docx/types'
 import type { SlideModel } from '../../../src/core/pptx/types'
 import type { SheetProgress } from '../../../src/core/xlsx/types'
@@ -289,8 +290,9 @@ export async function convert(input: Uint8Array | ArrayBuffer | Blob, opts: Conv
       const blocks: Block[] = []
       let failed: string | undefined
       let lang: string | undefined
+      let back: string | undefined
       listeners.add((event, data) => {
-        if (event === 'docx:meta') lang = (data as Events['docx:meta']).lang
+        if (event === 'docx:meta') ({ lang, back } = data as Events['docx:meta'])
         if (event === 'docx:blocks') blocks.push(...(data as Block[]))
         else if (event === 'docx:done') failed = (data as Events['docx:done']).error
       })
@@ -302,14 +304,15 @@ export async function convert(input: Uint8Array | ArrayBuffer | Blob, opts: Conv
         await pdfFonts()
         const pages = opts.pages ?? opts.slides
         if (pages?.some((i) => !Number.isInteger(i) || i < 0)) throw new ConvertError('Pages are counted from 0', 'unsupported')
-        out = (await call('pdf', { ...(pages ? { pages } : {}), ...(timeZone ? { timeZone } : {}), title: baseName(name) }).catch((e: unknown) => {
+        out = (await call('pdf', { ...(pages ? { pages } : {}), ...(timeZone ? { timeZone } : {}), fallbackTitle: baseName(name) }).catch((e: unknown) => {
           // (pages the document does not have: the request's, not the file's)
           throw e instanceof RangeError ? new ConvertError(e.message, 'unsupported') : e
         })) as Blob
       } else if (to === 'txt') out = docxToText(blocks)
       else {
         const images = await pictureData(blocks, (t) => call('part', t) as Promise<Blob>)
-        out = to === 'md' ? docxToMarkdown(blocks, images) : docxToHtml(blocks, { title: baseName(name), images, lang: info.imported || info.from ? undefined : lang })
+        const props = (await call('props')) as CoreProps
+        out = to === 'md' ? docxToMarkdown(blocks, images) : docxToHtml(blocks, { title: props.title ?? baseName(name), images, lang: (info.imported || info.from ? undefined : lang) ?? props.lang, back })
       }
     } else if (info.kind === 'xlsx') {
       if (to === 'xlsx') out = (await call('save')) as Blob
@@ -321,7 +324,7 @@ export async function convert(input: Uint8Array | ArrayBuffer | Blob, opts: Conv
         if (Array.isArray(sheets) && info.xlsx!.sheets[sheets[0]].hidden && !opts.hidden) throw new ConvertError('The sheet asked for is hidden: ask for it with `hidden: true`', 'unsupported')
         if (sheets === 'all' && !info.xlsx!.sheets.length) throw new ConvertError('The workbook has no worksheets to print: its chart sheets are not printed', 'unsupported')
         if (sheets === 'all' && !opts.hidden && info.xlsx!.sheets.every((s) => s.hidden)) throw new ConvertError('Every sheet is hidden: ask for them with `hidden: true`', 'unsupported')
-        out = (await call('pdf', { sheets, ...(pages ? { pages } : {}), ...(opts.hidden ? { hidden: true } : {}), ...(timeZone ? { timeZone } : {}), title: baseName(name) }).catch((e: Error) => {
+        out = (await call('pdf', { sheets, ...(pages ? { pages } : {}), ...(opts.hidden ? { hidden: true } : {}), ...(timeZone ? { timeZone } : {}), fallbackTitle: baseName(name) }).catch((e: Error) => {
           // pages asked for that the sheets do not have: the request's mistake
           throw /^No page \d+/.test(e.message) ? new ConvertError(e.message, 'unsupported') : e
         })) as Blob
@@ -329,7 +332,7 @@ export async function convert(input: Uint8Array | ArrayBuffer | Blob, opts: Conv
         const sheet = sheetIndex(info, opts.sheet)
         await loaded(engine, listeners, sheet, opts.signal)
         // (refused while it is written, or before when the cells in use cannot fit: one at XFD1048576)
-        out = (await call('xlsx.text', sheet, to === 'tsv' ? '\t' : ',', maxOutput).catch((e: Error) => {
+        out = (await call('xlsx.text', sheet, to, maxOutput).catch((e: Error) => {
           throw e instanceof RangeError ? tooLarge(maxOutput) : e
         })) as Blob
       }
@@ -346,7 +349,7 @@ export async function convert(input: Uint8Array | ArrayBuffer | Blob, opts: Conv
           const what = opts.slides?.length ? 'Every slide asked for is hidden: ask for them with `hidden: true`' : opts.slides ? 'No slides were asked for' : 'Every slide is hidden: ask for them with `hidden: true`'
           throw new ConvertError(what, 'unsupported')
         }
-        out = (await call('pdf', { ...(opts.slides ? { slides: opts.slides } : {}), ...(opts.hidden ? { hidden: true } : {}), ...(opts.notes ? { notes: opts.notes } : {}), ...(timeZone ? { timeZone } : {}), title: baseName(name) })) as Blob
+        out = (await call('pdf', { ...(opts.slides ? { slides: opts.slides } : {}), ...(opts.hidden ? { hidden: true } : {}), ...(opts.notes ? { notes: opts.notes } : {}), ...(timeZone ? { timeZone } : {}), fallbackTitle: baseName(name) })) as Blob
       } else {
         const slides: SlideModel[] = []
         for (const s of info.pptx!.slides) {

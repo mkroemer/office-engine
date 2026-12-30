@@ -9,6 +9,7 @@ import { BlobSource } from '../src/core/source'
 import { Engine } from '../src/core/worker/engine'
 import { ZipArchive } from '../src/core/zip'
 import { writeZip } from '../src/core/zipwrite'
+import { odtFile } from './odt-builder'
 
 const fixture = (name: string) => new Uint8Array(readFileSync(new URL(`./fixtures/legacy/${name}`, import.meta.url)))
 
@@ -250,6 +251,16 @@ describe('OpenDocument text fixtures', () => {
 // ---------------------------------------------------------------- features
 
 describe('OpenDocument text → DOCX', () => {
+  test('the spaces of two paragraphs are added up unless the document says otherwise (#665)', async () => {
+    const add = async (value?: string) => {
+      const item = value === undefined ? '' : `<office:settings><config:config-item-set config:name="ooo:configuration-settings"><config:config-item config:name="AddParaTableSpacing" config:type="boolean">${value}</config:config-item></config:config-item-set></office:settings>`
+      const files = { 'settings.xml': `<office:document-settings xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:config="urn:oasis:names:tc:opendocument:xmlns:config:1.0">${item}</office:document-settings>` }
+      const file = await odtFile({ body: '<text:p>text</text:p>', files })
+      return (await (await docxParts(new Uint8Array(await file.arrayBuffer())))('word/settings.xml')).includes('<w:doNotUseHTMLParagraphAutoSpacing/>')
+    }
+    expect([await add(), await add('true'), await add('false')]).toEqual([true, true, false])
+  })
+
   test('white space collapses; text:s, text:tab and text:line-break keep theirs', async () => {
     const { paras } = await open(
       await odt({
@@ -748,5 +759,150 @@ describe('OpenDocument text → DOCX', () => {
     expect(textOf(paras[0]).length).toBeLessThan(2000)
     expect(paras.some((p) => textOf(p) === 'inside unknown')).toBe(true)
     expect(tables[0].cols.length).toBeLessThanOrEqual(63)
+  })
+})
+
+describe('links to places in the document', () => {
+  const link = (to: string, text = to) => `<text:a xlink:type="simple" xlink:href="#${to}">${text}</text:a>`
+  const h = (level: number, text: string, more = '') => `<text:h text:outline-level="${level}" ${more}>${text}</text:h>`
+  const cell = (text: string) => `<table:table-cell><text:p>${text}</text:p></table:table-cell>`
+  /** the anchor each link has, and the paragraph each bookmark stands in */
+  async function resolved(body: string, styles = '') {
+    const xml = await (await docxParts(await odt({ body, styles })))('word/document.xml')
+    const anchors = new Map([...xml.matchAll(/<w:hyperlink w:anchor="([^"]*)"[^>]*>.*?<w:t[^>]*>([^<]*)</g)].map((m) => [m[2], m[1]]))
+    const places = new Map<string, string>()
+    for (const p of xml.match(/<w:p>.*?<\/w:p>/g) ?? [])
+      for (const m of p.matchAll(/<w:bookmarkStart w:id="\d+" w:name="([^"]*)"/g)) places.set(m[1], [...p.matchAll(/<w:t[^>]*>([^<]*)</g)].map((t) => t[1]).join(''))
+    return { at: (text: string) => places.get(anchors.get(text)!), anchors, xml }
+  }
+
+  test('headings, tables, frames and sections by name, on screen and in the saved file', async () => {
+    const r = await resolved(
+      `<text:p>${link('Target heading|outline', 'a')} ${link('Prices|table', 'b')} ${link('Box|frame', 'c')} ${link('Part two|region', 'd')} ${link('Target%20heading|outline', 'e')} ${link('nothing|outline', 'f')}</text:p>` +
+        h(1, 'Target<text:s/>heading<text:note text:note-class="footnote"><text:note-citation>1</text:note-citation><text:note-body><text:p>n</text:p></text:note-body></text:note>') +
+        `<table:table table:name="Prices"><table:table-column/><table:table-row>${cell('in the table')}</table:table-row></table:table>` +
+        '<text:p><draw:frame draw:name="Box" text:anchor-type="as-char" svg:width="3cm" svg:height="1cm"><draw:text-box><text:p>in the box</text:p></draw:text-box></draw:frame>beside</text:p>' +
+        '<text:section text:name="Part two"><text:p>in the section</text:p></text:section>',
+    )
+    expect(r.at('a')).toStartWith('Target heading')
+    expect(r.at('e')).toStartWith('Target heading')
+    expect(r.at('b')).toBe('in the table')
+    // (before the frame: what follows it first here is its text)
+    expect(r.at('c')).toBe('in the box')
+    expect(r.at('d')).toBe('in the section')
+    // (a place that is not there stays a link to where it says)
+    expect(r.anchors.get('f')).toBe('nothing_outline')
+  })
+
+  test('headings of one text are told apart by their numbers', async () => {
+    const level = (n: number) => `<text:outline-level-style text:level="${n}" style:num-format="1" text:display-levels="${n}"/>`
+    const r = await resolved(
+      `<text:p>${link('Results|outline', 'first')} ${link('1.1.Results|outline', 'one')} ${link('2.1.Results|outline', 'two')} ${link('2.1 Results|outline', 'spaced')} ${link('2. Beta|outline', 'beta')}</text:p>` +
+        h(1, 'Alpha') + h(2, 'Results') + '<text:p>of alpha</text:p>' + h(1, 'Beta') + h(2, 'Results'),
+      `<text:outline-style style:name="Outline">${level(1)}${level(2)}</text:outline-style>`,
+    )
+    const marks = [...r.xml.matchAll(/w:name="(_odf_target_\d+)"/g)].length
+    expect(marks).toBe(3)
+    expect(r.anchors.get('first')).toBe(r.anchors.get('one')!)
+    expect(r.anchors.get('two')).toBe(r.anchors.get('spaced')!)
+    expect(r.anchors.get('two')).not.toBe(r.anchors.get('one'))
+    expect(r.at('beta')).toBe('Beta')
+  })
+
+  test('many links to many headings of one text take time in step with them', async () => {
+    const time = async (n: number) => {
+      const body = Array.from({ length: n }, (_, i) => `<text:h text:outline-level="1">Results</text:h><text:p><text:a xlink:href="#${i + 1}.Results|outline">go</text:a></text:p>`).join('')
+      const bytes = await odt({ body })
+      const from = performance.now()
+      await docxParts(bytes)
+      return performance.now() - from
+    }
+    await time(500)
+    const small = await time(2000)
+    // eight times as many: a search of every heading for every link would be some sixty times as long
+    expect((await time(16000)) / small).toBeLessThan(28)
+  })
+
+  test('a bookmark of just that name is what the link means', async () => {
+    const r = await resolved(`<text:p>${link('x|outline', 'a')}</text:p>` + h(1, 'x') + '<text:p><text:bookmark text:name="x|outline"/>marked</text:p>')
+    expect(r.at('a')).toBe('marked')
+  })
+})
+
+describe('formulas (MathML objects)', () => {
+  const MATH = 'xmlns="http://www.w3.org/1998/Math/MathML"'
+  const bytes = (s: string) => new TextEncoder().encode(s)
+  const object = (name: string) => `<draw:frame text:anchor-type="as-char" svg:width="2cm" svg:height="1cm"><draw:object xlink:href="./${name}"/><draw:image xlink:href="./ObjectReplacements/${name}"/></draw:frame>`
+  const convert = async (formulas: string[], body = formulas.map((_, i) => `<text:p>n${i} ${object(`F${i}`)}</text:p>`).join('')) => {
+    const files = Object.fromEntries(formulas.map((m, i) => [`F${i}/content.xml`, bytes(m)]))
+    const doc = await odt({ body, files })
+    return { doc, xml: await (await docxParts(doc))('word/document.xml') }
+  }
+  const math = (inner: string, more = '') => `<?xml version="1.0"?><math ${MATH} ${more}>${inner}</math>`
+  const plain = (xml: string) => xml.replace(/<w:rPr>.*?<\/w:rPr>| xml:space="preserve"| xmlns:m="[^"]*"/g, '')
+  const r = (t: string) => `<m:r><m:t>${t}</m:t></m:r>`
+
+  test('each is an equation where its frame is, shown and saved', async () => {
+    const { doc, xml } = await convert([
+      math('<semantics><mrow><msup><mi>a</mi><mn>2</mn></msup><mo>=</mo><msqrt><mi>b</mi><mo>+</mo><mn>1</mn></msqrt></mrow><annotation encoding="StarMath 5.0">a^2 = sqrt{b+1}</annotation></semantics>'),
+      math('<mrow><mo fence="true" form="prefix" stretchy="false">(</mo><mfrac><mn>1</mn><mn>2</mn></mfrac><mo fence="true" form="postfix" stretchy="false">)</mo></mrow>'),
+      math('<mfenced open="[" close="]"><mi>x</mi><mi>y</mi></mfenced><mi mathvariant="double-struck">R</mi>'),
+      math('<mtable><mtr><mtd><mi>a</mi><mo>+</mo><mi>b</mi></mtd><mtd><mn>0</mn></mtd></mtr></mtable>'),
+    ])
+    const eq = [...plain(xml).matchAll(/<m:oMath>(.*?)<\/m:oMath>/g)].map((m) => m[1])
+    expect(eq).toEqual([
+      `<m:sSup><m:e>${r('a')}</m:e><m:sup>${r('2')}</m:sup></m:sSup>${r('=')}<m:rad><m:radPr><m:degHide m:val="1"/></m:radPr><m:deg/><m:e>${r('b')}${r('+')}${r('1')}</m:e></m:rad>`,
+      `<m:d><m:dPr><m:begChr m:val="("/><m:endChr m:val=")"/></m:dPr><m:e><m:f><m:num>${r('1')}</m:num><m:den>${r('2')}</m:den></m:f></m:e></m:d>`,
+      `<m:d><m:dPr><m:begChr m:val="["/><m:endChr m:val="]"/></m:dPr><m:e>${r('x')}${r(',')}${r('y')}</m:e></m:d>${r('ℝ')}`,
+      expect.stringContaining(`<m:mr><m:e>${r('a')}${r('+')}${r('b')}</m:e><m:e>${r('0')}</m:e></m:mr>`),
+    ])
+    expect(xml).not.toContain('<w:drawing>')
+    const d = await open(doc)
+    expect(d.paras[0].runs.some((x) => x.t === 'ref' && x.text.includes('a'))).toBe(true)
+    const saved = await (await ZipArchive.open(new BlobSource((await d.engine.call('save', [])) as Blob))).text('word/document.xml')
+    expect(saved).toContain('<m:sSup>')
+  })
+
+  test('an accent said by the operator, or by its character, is an accent', async () => {
+    const over = (mark: string, attrs = '', base = '<mi>x</mi>') => math(`<mover>${base}<mo ${attrs}>${mark}</mo></mover>`)
+    const ab = '<mrow><mi>A</mi><mi>B</mi></mrow>'
+    const { xml } = await convert([
+      over('^', 'accent="true"'),
+      // (pandoc writes combining marks)
+      over('\u0302', 'accent="true"'),
+      over('~'),
+      over('\u203e', 'accent="true"'),
+      over('\u00af', 'accent="true"', ab),
+      over('\u00af', 'stretchy="false"'),
+      math(`<mover accent="false"><mi>x</mi><mo>^</mo></mover>`),
+      math(`<mrow><mo stretchy="true" form="prefix">{</mo><mi>a</mi></mrow>`),
+    ])
+    const shape = [...plain(xml).matchAll(/<m:oMath>(.*?)<\/m:oMath>/g)].map((m) => `${/^<m:(\w+)/.exec(m[1])![1]} ${/<m:(?:chr|begChr) m:val="([^"]*)"/.exec(m[1])?.[1] ?? ''}`)
+    expect(shape).toEqual(['acc \u0302', 'acc \u0302', 'acc \u0303', 'acc \u0305', 'bar ', 'acc \u0305', 'limUpp ', 'd {'])
+  })
+
+  test('one that is all its paragraph holds and is set as a block is a display equation', async () => {
+    const { xml } = await convert([math('<mi>x</mi>', 'display="block"')], `<text:p>${object('F0')}</text:p><text:p>and ${object('F0')}</text:p>`)
+    expect(xml.match(/<m:oMathPara/g)).toHaveLength(1)
+    expect(xml.match(/<m:oMath[ >]/g)).toHaveLength(2)
+  })
+
+  test('in flat XML the MathML stands in the object', async () => {
+    const flat = `<office:document ${NS} office:mimetype="application/vnd.oasis.opendocument.text"><office:body><office:text><text:p><draw:frame><draw:object><math:math xmlns:math="http://www.w3.org/1998/Math/MathML"><math:mi>q</math:mi></math:math></draw:object></draw:frame></text:p></office:text></office:body></office:document>`
+    const out = await (await ZipArchive.open(new BlobSource((await convertFlatOdf(bytes(flat))).file))).text('word/document.xml')
+    expect(plain(out)).toContain(`<m:oMath>${r('q')}</m:oMath>`)
+  })
+
+  test('one that is too large or deep for an equation shows as its text; a damaged one does not stop the file', async () => {
+    const deep = math(`<semantics>${'<mrow>'.repeat(60)}<mi>z</mi>${'</mrow>'.repeat(60)}<annotation encoding="StarMath 5.0">the source</annotation></semantics>`)
+    const long = math('<mo>∑</mo>'.repeat(3000))
+    const endless = math('<mrow>'.repeat(10000) + '<mi>z</mi>' + '</mrow>'.repeat(10000))
+    const { xml } = await convert([deep, long, endless, '<math><mrow>', math('<mrow>' + '<mi>y</mi>'.repeat(9000) + '</mrow>')])
+    expect(xml).toContain('the source')
+    expect(xml).toContain('n2')
+    // (all the signs are there, the first few with what follows as their operand)
+    expect(xml.match(/∑/g)).toHaveLength(3000)
+    expect(xml.match(/<m:nary>/g)).toHaveLength(16)
+    expect(xml).toContain('n4')
   })
 })

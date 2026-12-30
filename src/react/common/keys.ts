@@ -60,14 +60,27 @@ export function keyOf(e: Pick<KeyPress, 'key' | 'code'>): string {
   return e.key
 }
 
-const APPLE_NAMES: Record<string, string> = { mod: '⌘', ctrl: '⌃', shift: '⇧', alt: '⌥' }
-const NAMES: Record<string, string> = { mod: 'Ctrl', ctrl: 'Ctrl', shift: 'Shift', alt: 'Alt' }
+const US_SIGNS: Record<string, string> = { BracketLeft: '[', BracketRight: ']' }
 
-/** a shortcut as labels write it: `mod+shift+x` is `⌘⇧X` on Apple platforms, `Ctrl+Shift+X` elsewhere */
-export function shortcut(keys: string): string {
+/** `keyOf`, and for `[` and `]` too the key at their place where it types a letter of another script (`х`, `ъ`) */
+export const usSign = (e: Pick<KeyPress, 'key' | 'code'>): string => (NON_LATIN.test(e.key) && US_SIGNS[e.code]) || keyOf(e)
+
+/** F4 on its own: Repeat (with Alt or Ctrl it is the window's) */
+export const repeatKey = (e: KeyPress & { shiftKey: boolean }) => e.key === 'F4' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey
+
+const APPLE_NAMES: Record<string, string> = { mod: '⌘', ctrl: '⌃', shift: '⇧', alt: '⌥' }
+
+/**
+ * a shortcut as labels write it: `mod+shift+x` is `⌘⇧X` on Apple platforms, `Ctrl+Shift+X` elsewhere, with the names
+ * the keys have in the language of `t` (`Strg+Umschalt+X`); English without it
+ */
+export function shortcut(keys: string, t?: { keys: Record<string, string> }): string {
   const apple = isApple()
   return keys
     .split('+')
-    .map((k) => (apple ? APPLE_NAMES : NAMES)[k] ?? k[0].toUpperCase() + k.slice(1))
+    .map((k) => {
+      const name = k === 'mod' ? 'ctrl' : k
+      return (apple ? APPLE_NAMES[k] : undefined) ?? t?.keys[name] ?? name[0].toUpperCase() + name.slice(1)
+    })
     .join(apple ? '' : '+')
 }

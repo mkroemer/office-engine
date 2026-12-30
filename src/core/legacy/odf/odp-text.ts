@@ -369,8 +369,10 @@ const ALGN: Record<string, string> = dict({ start: 'l', left: 'l', center: 'ctr'
 function pPrParts(pp: Props, label: Label | undefined, labeled: boolean, sz: number, color: string): { attrs: string; kids: string } {
   const [marL, indent] = indents(pp, label, labeled)
   let attrs = ` marL="${emu(marL)}" indent="${emu(indent)}"`
-  attrs += ` algn="${ALGN[pp.p['fo:text-align'] ?? ''] ?? 'l'}"`
-  if (pp.p['style:writing-mode']?.startsWith('rl')) attrs += ' rtl="1"'
+  // (ODF's default is `start`: of a right-to-left paragraph that is the right)
+  const rtl = !!pp.p['style:writing-mode']?.startsWith('rl')
+  attrs += ` algn="${ALGN[pp.p['fo:text-align'] ?? ''] ?? (rtl ? 'r' : 'l')}"`
+  if (rtl) attrs += ' rtl="1"'
   let kids = ''
   const lh = pp.p['fo:line-height']
   if (lh?.endsWith('%')) {

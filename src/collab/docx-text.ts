@@ -1,10 +1,11 @@
 /** Two changes of the text of one DOCX paragraph made at the same time (`DocxCollab.transform`). */
 
 import type { Inline } from '../core/docx/types'
+import { bothRuns, isGiven } from '../react/docx/given'
 import { normalize, plen, sliceRuns, type RRun } from '../react/edit/rich'
 
 /**
- * `ins` in the place of `del` characters at `at`. `look`: the same text, only its look is another. `kept`: text in the
+ * `ins` in the place of `del` characters at `at`. `look`: the same text, only its look is another (`given`: the names of what it changed of it, see given.ts). `kept`: text in the
  * middle of it that another put there and it leaves as it is, in order: `n` characters at `from` of what it takes out,
  * which are those at `to` of `ins`
  */
@@ -13,6 +14,7 @@ export interface Splice {
   del: number
   ins: Inline[]
   look?: boolean
+  given?: string[]
   kept?: Kept[]
 }
 export type Kept = [from: number, to: number, n: number]
@@ -38,7 +40,7 @@ export function keeps(x: Splice): boolean {
 }
 
 /** `runs` cut at each of `at`, places in order (gone through once: `sliceRuns` for each took seconds where there are many) */
-function pieces(runs: Inline[], at: number[]): Inline[][] {
+export function pieces(runs: Inline[], at: number[]): Inline[][] {
   const out: Inline[][] = [[]]
   let pos = 0
   for (const r of runs as RRun[]) {
@@ -119,9 +121,18 @@ function all<S extends Splice>(ops: S[], priors: S[]): [ops: S[], priors: S[]] {
 function pair<S extends Splice>(op: S, prior: S): [op: S[], prior: S[]] {
   if (prior.at + prior.del <= op.at) return [[moved(op, size(prior) - prior.del)], [prior]]
   if (prior.at >= op.at + op.del) return [[op], [moved(prior, size(op) - op.del)]]
+  if (looks(prior) && looks(op) && isGiven(op.given)) return bothLooks(op, prior, op.given)
   if (looks(prior)) return [[op], around(prior, op)]
   if (looks(op)) return [around(op, prior), [prior]]
   return op.at <= prior.at ? [ahead(op, prior), [behind(prior, op)]] : [[behind(op, prior)], ahead(prior, op)]
+}
+
+/** two looks of the same text: what `op` changed stays over what `prior` did, on the text both are of */
+function bothLooks<S extends Splice>(op: S, prior: S, given: string[]): [op: S[], prior: S[]] {
+  const [from, to] = [Math.max(op.at, prior.at), Math.min(op.at + op.del, prior.at + prior.del)]
+  const both = bothRuns(part(prior, from - prior.at, to - prior.at), part(op, from - op.at, to - op.at), given)
+  const [a, b] = [op, prior].map((x) => ({ ...x, ins: normalize([...part(x, 0, from - x.at), ...both, ...part(x, to - x.at, x.del)] as RRun[]) as Inline[] }))
+  return [[a], [b]]
 }
 
 /** the look `x` gave, where `y` is by now: of the text on both sides of what `y` put */
@@ -135,6 +146,7 @@ function around<S extends Splice>(x: S, y: Splice): S[] {
 function text<S extends Splice>(x: S, at: number, del: number, ins = x.ins): S {
   const out = { ...x, at, del, ins }
   delete out.look
+  delete out.given
   return out
 }
 
@@ -179,7 +191,7 @@ export function asOne<S extends Splice>(x: S, some: Splice[], runs: Inline[]): S
     del += p.at - end + p.del
     end = p.at + size(p)
   }
-  const { look: _l, kept: _k, ...rest } = x
+  const { look: _l, kept: _k, given, ...rest } = x
   const ins = normalize(runs as RRun[]) as Inline[]
-  return { ...rest, at: first.at, del, ins, ...(some.every((p) => p.look) ? { look: true } : {}), ...(kept.length && kept.length <= MOST ? { kept } : {}) } as unknown as S
+  return { ...rest, at: first.at, del, ins, ...(some.every((p) => p.look) ? { look: true, ...(given ? { given } : {}) } : {}), ...(kept.length && kept.length <= MOST ? { kept } : {}) } as unknown as S
 }

@@ -15,6 +15,11 @@ import { parseTheme } from '../src/core/theme'
 import { Engine } from '../src/core/worker/engine'
 import { MAX_XML_DEPTH, parseXml, type XEl } from '../src/core/xml'
 import { ZIP_LIMITS, ZipArchive } from '../src/core/zip'
+import { decodeWhole, MAX_STRING, readable, TEXT_BYTES } from '../src/core/limits'
+import { iwaBytes, IworkPackage, readIwa } from '../src/core/iwork/iwa'
+import { bareDocx, para, table } from './docx-builder'
+import { encryptAgile } from './encrypt'
+import { announce } from './announce'
 import { evaluateFormula, FormulaError, FormulaSyntaxError, parseFormula, type CellProvider, type Value } from '../src/core/xlsx/formula'
 import { DiagramError, renderDiagrams, sniffDiagram, type DiagramLang } from '../src/core/diagram'
 import { parseMermaid } from '../src/core/diagram/mermaid'
@@ -27,6 +32,7 @@ import { CollabSession, type Adapter } from '../src/collab/session'
 import { MemoryTransport } from '../src/collab/transport'
 import { PEER_COLORS } from '../src/collab/protocol'
 import { CSS_FONT_NAME, INHERITED, inheritedDocx, inheritedPptx, inheritedVisio, inheritedXlsx, PROBE_HOST, probeDocx, probeFontsDocx, probePptx, probeVisio, probeXlsx } from './probes'
+import { encode, iwa, IworkBuilder, msg, snappyLiteral } from './iwork-builder'
 
 const S = (n: string) => `${import.meta.dir}/../playground/public/samples/${n}`
 const URL_COLOR = 'fff url(https://probe.invalid/x.png)'
@@ -348,6 +354,216 @@ describe('ZIP reader limits', () => {
   })
 })
 
+/**
+ * A few kilobytes unpack to gigabytes: such a file is refused with words, and nothing real is refused with it. (The
+ * limits are lowered here: what they are, and why, is in src/core/limits.ts.)
+ */
+describe('a part larger than the reader holds', () => {
+  const limits = { ...ZIP_LIMITS }
+  afterEach(() => void Object.assign(ZIP_LIMITS, limits))
+
+  const SPACES = ' '.repeat(60_000)
+  const TOO_LARGE = /^word\/document\.xml is too large to open \(over \d+ MB unpacked\)$/
+  /** opens a document: the error of `open`, or how its body ended and how many blocks it gave */
+  async function read(file: Blob, password?: string) {
+    const events: { event: string; data: any }[] = []
+    const engine = new Engine((event, data) => events.push({ event, data }))
+    try {
+      await engine.open(file, { password })
+    } catch (e) {
+      return { refused: (e as Error).message }
+    }
+    await engine.call('docx.start', [])
+    return { done: events.find((e) => e.event === 'docx:done')!.data.error as string | undefined, blocks: events.filter((e) => e.event === 'docx:blocks').flatMap((e) => e.data as Block[]).length }
+  }
+  /** the characters of a document's body part */
+  const length = async (file: Blob) => new TextDecoder().decode(await (await ZipArchive.open(new BlobSource(file))).bytes('word/document.xml')).length
+  const sheet = (rows: string) => rebuilt('xl/worksheets/sheet1.xml', `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${rows}</sheetData></worksheet>`)
+  async function rebuilt(part: string, xml: string) {
+    const src = await ZipArchive.open(new BlobSource(new Blob([await Bun.file(S('sample.xlsx')).arrayBuffer()])))
+    return rebuildZip(src, new Map([[part, xml]]), 'application/zip')
+  }
+  async function loaded(file: Blob) {
+    const { engine, events } = await open(file)
+    await engine.call('xlsx.load', [0])
+    for (let i = 0; i < 300 && !events.some((e) => e.event === 'xlsx:progress' && (e.data.done || e.data.error)); i++) await new Promise((r) => setTimeout(r, 10))
+    return events.find((e) => e.event === 'xlsx:progress' && (e.data.done || e.data.error))!.data
+  }
+
+  test('a body announced larger than the limit is refused as the file is opened, before a view is told of it', async () => {
+    // (the limit as it is)
+    const file = await announce(await bareDocx(para('a')), 'word/document.xml', 20 * 2 ** 30)
+    expect((await read(file)).refused).toMatch(TOO_LARGE)
+    ZIP_LIMITS.body = 50_000
+    expect((await read(await bareDocx(SPACES + para('a')))).refused).toMatch(TOO_LARGE)
+    // the same behind a password
+    const locked = new Blob([encryptAgile(new Uint8Array(await (await bareDocx(SPACES + para('a'))).arrayBuffer()), 'pw')])
+    expect((await read(locked, 'pw')).refused).toMatch(TOO_LARGE)
+  })
+
+  test('a body that unpacks to more than it announced stops at the limit', async () => {
+    const file = await announce(await bareDocx(SPACES + para('a')), 'word/document.xml', 700)
+    expect(await read(file)).toEqual({ done: undefined, blocks: 1 })
+    ZIP_LIMITS.body = 50_000
+    // (one this small is unpacked at once, so as it is opened; one of gigabytes while its body is read)
+    const { refused, done } = await read(file)
+    expect(refused ?? done).toMatch(TOO_LARGE)
+  })
+
+  test('a body that announces little and goes on for long stops at the limit while it is read', async () => {
+    // (text that does not pack: a megabyte of it is not unpacked by the time the file is opened)
+    let seed = 1
+    const word = () => ((seed = (seed * 48271) % 2147483647) >>> 0).toString(36)
+    const body = Array.from({ length: 30_000 }, () => para(Array.from({ length: 12 }, word).join(' '))).join('')
+    const file = await announce(await bareDocx(body), 'word/document.xml', 700)
+    ZIP_LIMITS.body = 1_000_000
+    const { refused, done, blocks } = await read(file)
+    expect(refused).toBeUndefined()
+    expect(done).toMatch(TOO_LARGE)
+    expect(blocks).toBeLessThan(30_000)
+  })
+
+  test('what is skipped, however long, is not counted', async () => {
+    ZIP_LIMITS.run = 50_000
+    const skipped = `<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:zz="urn:zz"><mc:Choice Requires="zz">${'<zz:a>text</zz:a>'.repeat(5000)}</mc:Choice><mc:Fallback>${para('b')}</mc:Fallback></mc:AlternateContent>`
+    expect((await read(await bareDocx(para('a') + skipped + para('c')))).done).toBeUndefined()
+    // (and the count is on again after it)
+    expect((await read(await bareDocx(para('a') + skipped + SPACES + para('c')))).done).toMatch(TOO_LARGE)
+  })
+
+  test('gigabytes of spaces, of one text or of one comment in a body are refused before they are gathered', async () => {
+    ZIP_LIMITS.run = 50_000
+    for (const body of [SPACES + para('a'), para('a') + SPACES + para('b'), para('a') + `<!--${SPACES}-->` + para('b'), para('a'.repeat(60_000))]) {
+      expect((await read(await bareDocx(body))).done).toMatch(TOO_LARGE)
+    }
+  })
+
+  test('a paragraph or a table longer than a string is refused', async () => {
+    ZIP_LIMITS.string = 50_000
+    const cells = Array.from({ length: 400 }, (_, r) => [`r${r}`, 'x'])
+    expect((await read(await bareDocx(para('a') + table(cells) + para('b')))).done).toMatch(TOO_LARGE)
+  })
+
+  test('a body longer than one string is refused: a save writes it as one', async () => {
+    ZIP_LIMITS.string = 50_000
+    const body = Array.from({ length: 2000 }, (_, i) => para(`paragraph ${i}`)).join('\n')
+    expect(body.length).toBeGreaterThan(ZIP_LIMITS.string)
+    const { done, blocks } = await read(await bareDocx(body))
+    expect(done).toMatch(TOO_LARGE)
+    expect(blocks).toBeLessThan(2000)
+  })
+
+  test('a body is measured by its characters, not its bytes: any language has the same room', async () => {
+    for (const letter of ['a', '\u0434', '\u1ec7', '\u4e2d']) {
+      const file = await bareDocx(Array.from({ length: 100 }, () => para(letter.repeat(1000))).join(''))
+      const chars = await length(file)
+      ZIP_LIMITS.string = chars
+      ZIP_LIMITS.body = 3 * chars
+      expect(await read(file)).toEqual({ done: undefined, blocks: 100 })
+      ZIP_LIMITS.string = chars - 1
+      expect((await read(file)).done).toMatch(TOO_LARGE)
+    }
+    // (and what is announced past every such text is refused before any of it is read)
+    expect(limits.body).toBe(TEXT_BYTES)
+  })
+
+  test('a body just under every limit opens', async () => {
+    const file = await bareDocx(SPACES + para('a') + SPACES + para('b'.repeat(59_000)))
+    ZIP_LIMITS.run = 60_100
+    ZIP_LIMITS.string = ZIP_LIMITS.body = await length(file)
+    expect(await read(file)).toEqual({ done: undefined, blocks: 2 })
+  })
+
+  test('a part read as one text is measured by its characters, not its bytes', async () => {
+    const part = async (text: string) => ZipArchive.open(new BlobSource(await writeZip(new Map([['a.xml', text]]))))
+    ZIP_LIMITS.string = 1000
+    await expect((await part('x'.repeat(1001))).text('a.xml')).rejects.toThrow(/^a\.xml is too large to open/)
+    expect(await (await part('字'.repeat(1000))).text('a.xml')).toBe('字'.repeat(1000))
+    await expect((await part('字'.repeat(1001))).text('a.xml')).rejects.toThrow(/too large to open/)
+    // as the parts of a document are read
+    expect((await read(await bareDocx(para('a'), { styles: ' '.repeat(5000) }))).refused).toMatch(/^word\/styles\.xml is too large/)
+  })
+
+  test('a text the runtime gives back empty, or does not decode, is an error and not an empty document', () => {
+    ZIP_LIMITS.string = 10
+    const bytes = new Uint8Array(20).fill(0x41)
+    const decoder = (decode: () => string) => ({ encoding: 'windows-1252', decode }) as unknown as TextDecoder
+    expect(() => decodeWhole(decoder(() => ''), bytes, 'The file', 'of text')).toThrow(/^The file is too large to open \(over \d+ MB of text\)$/)
+    expect(() => decodeWhole(decoder(() => { throw new Error('Cannot create a string longer than 0x1fffffe8 characters') }), bytes, 'The file')).toThrow(/^The file is too large/)
+    expect(decodeWhole(decoder(() => 'short'), bytes, 'The file')).toBe('short')
+  })
+
+  test('a text file longer than a string is refused, gzip-compressed or not', async () => {
+    ZIP_LIMITS.string = 5000
+    const text = new Blob(['a line of text\n'.repeat(1000)])
+    const gz = await new Response(text.stream().pipeThrough(new CompressionStream('gzip') as unknown as TransformStream<Uint8Array, Uint8Array>)).blob()
+    const engine = new Engine(() => {})
+    await expect(engine.open(text, { name: 'a.txt' })).rejects.toThrow(/^The file is too large to open \(over \d+ MB of text\)$/)
+    await expect(engine.open(gz, { name: 'a.txt.gz' })).rejects.toThrow(/^The file is too large to open/)
+    await expect(engine.open(gz, { name: 'a.txt.gz', maxUnpacked: 100 })).rejects.toThrow(/^The file is too large to open/)
+  })
+
+  test('one text of a sheet is limited, its rows and what stands between them are not', async () => {
+    ZIP_LIMITS.run = 50_000
+    const long = 'x'.repeat(60_000)
+    for (const cell of [`<c r="A1" t="str"><v>${long}</v></c>`, `<c r="A1" t="inlineStr"><is><t>${long}</t></is></c>`, `<c r="A1"><f>${long}</f></c>`]) {
+      expect((await loaded(await sheet(`<row r="1">${cell}</row>`))).error).toMatch(/^A text of the sheet is too large to open/)
+    }
+    const rows = Array.from({ length: 3000 }, (_, i) => `<row r="${i + 1}"><c r="A${i + 1}"><v>${i}</v></c></row>`).join('')
+    const read = await loaded(await sheet(`${SPACES}<!--${long}-->${rows}`))
+    expect(read.error).toBeUndefined()
+    expect(read.rows).toBe(3000)
+  })
+
+  test('an iWork archive is measured by what its own packing comes to', () => {
+    // a Snappy block: 64 characters, then copies of 64 written in 3 bytes each
+    const copies = 1000
+    const size = 64 * (copies + 1)
+    const block = new Uint8Array([(size & 127) | 128, ((size >> 7) & 127) | 128, size >> 14, 60 << 2, 63, ...new Array(64).fill(97), ...Array.from({ length: copies }, () => [(63 << 2) | 2, 64, 0]).flat()])
+    const chunk = [0, block.length & 255, block.length >> 8, 0, ...block]
+    const src = Uint8Array.from([...chunk, ...chunk, ...chunk])
+    expect(iwaBytes(src).length).toBe(3 * size)
+    ZIP_LIMITS.whole = 2 * size
+    expect(() => iwaBytes(src, 'Index/Document.iwa')).toThrow(/^Index\/Document\.iwa is too large to open/)
+  })
+
+  test('the archives of an iWork file are held together, and measured together', async () => {
+    const book = new IworkBuilder()
+    book.add(1, msg({}))
+    // (an archive that is not the document's: what cannot be read in it is passed over, what is too large is not)
+    const object = iwa([{ id: 900, type: 2001, body: new Uint8Array(40_000) }])
+    for (const n of ['A', 'B', 'C']) book.extra.set(`Index/${n}.iwa`, object)
+    const file = new Blob([await book.zip()])
+    const read = async () => IworkPackage.open(await ZipArchive.open(new BlobSource(file)))
+    expect((await read()).type(900)).toBe(2001)
+    ZIP_LIMITS.whole = 100_000
+    await expect(read()).rejects.toThrow(/^The file is too large to open \(over \d+ MB unpacked\)$/)
+  })
+
+  test('zeros in an iWork archive are no objects', () => {
+    // (a million of them in a chunk of 64 KB each; each was read as an object, 22 s for a file of 27 KB)
+    const zeros = snappyLiteral(new Uint8Array(65_536))
+    const chunk = [0, zeros.length & 255, (zeros.length >> 8) & 255, zeros.length >> 16, ...zeros]
+    const doc = iwa([{ id: 7, type: 2001, body: encode(msg({ 3: 'x' })) }])
+    const src = Uint8Array.from([...Array.from({ length: 16 }, () => chunk).flat(), ...doc])
+    expect([...readIwa(src).keys()]).toEqual([7])
+  })
+
+
+  test('what a runtime says when it has no room is put into words; other errors stay', () => {
+    expect(MAX_STRING).toBe(2 ** 31 - 1) // (Bun's; V8's is 2^29 − 24)
+    for (const raw of ['Invalid string length', 'Out of memory', 'Array buffer allocation failed', 'allocation size overflow', 'Cannot create a string longer than 0x1fffffe8 characters', 'Invalid array buffer length', 'Invalid typed array length: 4294967296']) {
+      expect(readable(new RangeError(raw)).message).toBe('The file is too large to open: it needs more memory than there is')
+      expect(readable(new RangeError(raw), 'save').message).toBe('The file is too large to save: it needs more memory than there is')
+    }
+    // (a name, an address or a host's own words in the message are not the runtime's)
+    for (const said of ['The file is damaged', 'HTTP 404 for https://example.com/out of memory report.docx', 'Storage backend: out of memory (507)', 'Invalid typed array length: 5 in chart.xml']) {
+      const other = new Error(said)
+      expect(readable(other)).toBe(other)
+    }
+  })
+})
+
 describe('XML nesting', () => {
   const nested = (depth: number) => '<a>'.repeat(depth) + 'x' + '</a>'.repeat(depth)
 
@@ -546,14 +762,21 @@ describe('diagrams: what a text asks for is refused, or read once', () => {
 
   test('Mermaid: keys of an ER attribute two spaces apart, directives that do not end, a line of a megabyte', () => {
     // (every split of the spaces between the keys was tried: twice the time with each key)
-    const er = soon(() => parseMermaid(`erDiagram\n A {\n  int id${' PK '.repeat(60)} x\n  int n PK, FK "note"\n }`))
-    expect(er.t).toBe('graph')
+    expect(soon(() => renderDiagrams('mermaid', `erDiagram\n A {\n  int id${' PK '.repeat(60)} x\n }`))[0].note).toStartWith('Not drawn: line 3')
+    expect(parseMermaid('erDiagram\n A {\n  int n PK, FK "note"\n }').t).toBe('graph')
     expect(soon(() => renderDiagrams('mermaid', `graph TD\n${'%%{\n'.repeat(100_000)}a-->b`)).length).toBe(1)
     expect(soon(() => refused('mermaid', `sequenceDiagram\nA->>B${' '.repeat(400_000)}!`))).toContain('too long to read')
     expect(soon(() => refused('mermaid', `graph TD\na["x\n${'y\n'.repeat(100_000)}`))).toContain('too long to read')
     expect(refused('mermaid', `graph TD\n${'a-->b\n'.repeat(100_000)}`)).toContain('too large to draw')
     // a line as long as lines are is read as before
     expect(renderDiagrams('mermaid', `sequenceDiagram\nA->>B: ${'word '.repeat(700)}`).length).toBe(1)
+  })
+
+  test('Mermaid: a state diagram of tens of thousands of lines', () => {
+    // (each line was looked up among all the statements: 30 000 lines took seconds)
+    const t = performance.now()
+    parseMermaid(`stateDiagram-v2\n${'state A\n'.repeat(45_000)}`)
+    expect(performance.now() - t).toBeLessThan(1500)
   })
 
   test('PlantUML: blocks that do not end, definitions that multiply, a line of a megabyte', () => {

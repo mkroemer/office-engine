@@ -1,21 +1,25 @@
-/** Pictures and shapes of a Word binary document → DrawingML (inline pictures, anchored pictures, text boxes, shapes). */
-import { escAttr, escText } from '../../raw'
-import { placeable, readPicf, type Blip, type Shape } from './art'
+/** Pictures and shapes of a Word binary document → DrawingML (inline and anchored pictures, text boxes, shapes, lines). */
+import { isLineType } from '../art/geometry'
+import { patternBmp, rotationOf, turned } from '../art/paint'
+import { P, Props } from '../art/props'
+import { colors, drawable, drawingXml, frameOf, groupGraphic, isHidden, isInline, isWordArt, placed, shapeGraphic, watermarkXml, type Anchor, type Content, type Graphic } from '../art/word'
+import { placeable, readPicf, type Blip, type Fspa, type Shape } from './art'
 import type { Chp } from './props'
 import { clean } from './wml'
 import type { StoryKind, Writer } from './writer'
 
 const EMU = 635
-
-/** OfficeArt shape types → DrawingML preset geometries */
-const GEOMETRY: Record<number, string> = {
-  1: 'rect', 2: 'roundRect', 3: 'ellipse', 4: 'diamond', 5: 'triangle', 6: 'rtTriangle', 7: 'parallelogram', 8: 'trapezoid', 9: 'hexagon',
-  10: 'octagon', 11: 'plus', 12: 'star5', 13: 'rightArrow', 15: 'homePlate', 16: 'cube', 21: 'plaque', 22: 'can', 23: 'donut',
-  55: 'chevron', 56: 'pentagon', 61: 'wedgeRectCallout', 62: 'wedgeRoundRectCallout', 63: 'wedgeEllipseCallout', 64: 'wave',
-  65: 'foldedCorner', 66: 'leftArrow', 67: 'downArrow', 68: 'upArrow', 69: 'leftRightArrow', 70: 'upDownArrow', 73: 'lightningBolt',
-  74: 'heart', 92: 'star24', 96: 'smileyFace', 109: 'flowChartProcess', 110: 'flowChartDecision', 111: 'flowChartInputOutput',
-  114: 'flowChartDocument', 116: 'flowChartTerminator', 120: 'flowChartConnector', 183: 'sun', 184: 'moon', 202: 'rect',
-}
+/*
+ * What a file may have written more often than it holds it: the text of a text box for every further box that shows it
+ * (linked boxes share one text), and a shape for every further anchor or character that names it. A few bytes of a file
+ * ask for each copy, so what the copies read and write together is bounded, far above what a document a person made
+ * needs (and by four times the size of what is copied from). A shape or text written once never counts.
+ */
+const TEXT_SPARE = 32 << 20
+const SHAPE_SPARE = 8 << 20
+const REL_H = ['margin', 'page', 'column']
+const REL_V = ['margin', 'page', 'paragraph']
+const SIDE = ['bothSides', 'left', 'right', 'largest']
 
 export interface MediaFile {
   name: string
@@ -27,6 +31,19 @@ export class Pictures {
   readonly media: MediaFile[] = []
   private mediaByData = new WeakMap<Uint8Array, string>()
   private docPr = 0
+  private patterns = new Map<string, Blip | undefined>()
+  private watermarks = 0
+  private typedParts = new Set<object>()
+  /** the shapes drawn: the shape, or where its records are in the Data stream */
+  private drawn = new Set<Shape | number>()
+  /** what was read and written for shapes that were drawn before */
+  private shapesAgain = 0
+  private weights = new WeakMap<Shape, number>()
+  private plains = new WeakMap<Shape, Shape>()
+  /** the text boxes' texts written, their length, and what was written for copies of them */
+  private written = new Set<string>()
+  private textLength = 0
+  private textAgain = 0
 
   constructor(private w: Writer) {}
 
@@ -40,38 +57,54 @@ export class Pictures {
     return name
   }
 
-  /** the a:graphic of a picture */
-  private picGraphic(blip: Blip, cx: number, cy: number, n: number, crop?: { l: number; t: number; r: number; b: number }): string {
-    const rid = this.w.part.rel('image', 'media/' + this.mediaName(blip))
-    const pct = (v: number) => Math.round(v * 100000)
-    const src = crop ? `<a:srcRect l="${pct(crop.l)}" t="${pct(crop.t)}" r="${pct(crop.r)}" b="${pct(crop.b)}"/>` : ''
-    return (
-      '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic>' +
-      `<pic:nvPicPr><pic:cNvPr id="${n < 0 ? '%ID%' : n}" name="Picture"/><pic:cNvPicPr/></pic:nvPicPr>` +
-      `<pic:blipFill><a:blip r:embed="${rid}"/>${src}<a:stretch><a:fillRect/></a:stretch></pic:blipFill>` +
-      `<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>` +
-      '</pic:pic></a:graphicData></a:graphic>'
-    )
-  }
-
-  private inline(graphic: string, cx: number, cy: number, n: number, name: string, rPr: string): string {
-    return (
-      `<w:r>${rPr}<w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${cx}" cy="${cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/>` +
-      `<wp:docPr id="${n}" name="${name} ${n}"/><wp:cNvGraphicFramePr/>${graphic}</wp:inline></w:drawing></w:r>`
-    )
-  }
-
-  /** an inline picture (0x01 with sprmCPicLocation): from the Data stream, or an OLE object's preview */
-  inlinePicture(chp: Chp, rPr: string): string {
+  /** an inline picture or shape (0x01 with sprmCPicLocation): from the Data stream, or an OLE object's preview */
+  inlinePicture(chp: Chp, rPr: string, cp: number, kind: StoryKind): string {
     let pic = undefined as ReturnType<typeof readPicf>
     if (chp.ole2) pic = this.olePicture(chp.pic)
     if (!pic && this.w.m.data) pic = readPicf(this.w.m.data, chp.pic)
-    if (pic && !pic.blip && pic.pib) pic.blip = this.w.m.drawings?.blip(pic.pib)
-    if (!pic?.blip || pic.w < 1 || pic.h < 1) return ''
-    const cx = Math.round(pic.w * EMU)
-    const cy = Math.round(pic.h * EMU)
-    const n = ++this.docPr
-    return this.inline(this.picGraphic(pic.blip, cx, cy, n, pic.crop), cx, cy, n, 'Picture', rPr)
+    if (!pic) return ''
+    if (!pic.blip && pic.pib) pic.blip = this.w.m.drawings?.blip(pic.pib)
+    const s: Shape = pic.shape ?? { spid: 0, spt: 75, props: new Props(new Map()), order: 0 }
+    // (a hidden picture is kept, as it always was)
+    if (isHidden(s.props) && !pic.blip) return ''
+    let { w, h } = pic
+    // a horizontal line (Borders > Horizontal Line): as wide as its share of the text
+    const rule = !pic.blip && s.props.flag(P.groupBooleans, 11, false)
+    if (rule) {
+      const text = this.textWidth(cp, kind)
+      const share = s.props.get(P.pctHR)
+      w = share !== undefined ? (text * Math.min(1000, share)) / 1000 : s.props.num(P.dxWidthHR, 0) || text
+      h = s.props.num(P.dxHeightHR, 0) || 30
+    } else if (!pic.blip && !isWordArt(s) && !drawable(s) && !s.props.has(P.lTxid)) return ''
+    if (!(w >= 1 && h >= 1)) return ''
+    // (any number of characters may name the same shape; a picture is written as often as it stands there)
+    const again = !pic.blip && this.drawn.has(chp.pic)
+    if (!pic.blip) this.drawn.add(chp.pic)
+    const shown = again && this.shapesSpent() ? this.plain(s) : s
+    const f = frameOf(s, 0, 0, w * EMU, h * EMU)
+    // (in the line a turned shape keeps the size it has before the turn)
+    const size = { ...f, x: 0, y: 0, cx: Math.round(w * EMU), cy: Math.round(h * EMU) }
+    let graphic: Graphic | undefined
+    if (pic.blip) {
+      const own = s.props.has(P.cropFromTop) || s.props.has(P.cropFromBottom) || s.props.has(P.cropFromLeft) || s.props.has(P.cropFromRight)
+      // (without the properties, the crop of the picture header)
+      const crop = !own && pic.crop ? cropXml(pic.crop) : undefined
+      graphic = shapeGraphic(s, size, { picture: this.rel(pic.blip), crop, pictureName: 'Picture' })
+    } else graphic = this.graphic(rule ? { ...shown, spt: 1 } : shown, size, kind, false, rule)
+    if (!graphic) {
+      if (again) this.shapesAgain += this.weight(shown)
+      return ''
+    }
+    const run = `<w:r>${rPr}${drawingXml({ id: ++this.docPr, cx: size.cx, cy: size.cy, rot: size.rot, graphic, descr: description(shown) })}</w:r>`
+    if (again) this.shapesAgain += run.length + this.weight(shown)
+    return run
+  }
+
+  /** the width of the text of the section at `cp`, in twips */
+  private textWidth(cp: number, kind: StoryKind): number {
+    const sections = this.w.m.sections
+    const sep = ((kind === 'main' && sections.find((s) => cp < s.cp1)) || sections[0])?.sep
+    return sep ? Math.max(1, sep.w - sep.left - sep.right - sep.gutter) : 8640
   }
 
   /** the picture an embedded object shows: its size (\x03PIC) and metafile (\x03META) in the ObjectPool */
@@ -92,16 +125,23 @@ export class Pictures {
     return { w, h, blip: { ext: 'wmf', data: placeable(meta, w, h) } }
   }
 
-  /** a floating shape (0x08): pictures, text boxes and filled shapes (each shape of a group), anchored where the original is */
+  /** a floating shape (0x08): anchored where the original is (each shape of a group), or in the line */
   floating(cp: number, kind: StoryKind, rPr: string): string {
     const m = this.w.m
     const fspa = kind === 'main' ? m.spa.get(cp) : kind === 'hdr' ? m.spaHdr.get(cp) : undefined
     const dr = m.drawings
     if (!fspa || !dr) return ''
-    const shape = dr.shape0(fspa.spid)
-    if (!shape || shape.hidden) return ''
-    // a WordArt watermark behind the page's text
-    if (shape.text !== undefined && kind === 'hdr' && fspa.below) return ''
+    const found = dr.shape0(fspa.spid)
+    if (!found || isHidden(found.props)) return ''
+    const again = this.drawn.has(found)
+    this.drawn.add(found)
+    const out = this.anchored(again && this.shapesSpent() ? this.plain(found) : found, fspa, kind, rPr)
+    // (what a repeat reads counts too: a shape that cannot be seen writes nothing)
+    if (again) this.shapesAgain += out.length + this.weight(found)
+    return out
+  }
+
+  private anchored(shape: Shape, fspa: Fspa, kind: StoryKind, rPr: string): string {
     // the shapes of a group, placed in the group's area
     const leaves: { s: Shape; l: number; t: number; r: number; b: number }[] = []
     const collect = (s: Shape, l: number, t: number, r: number, b: number, depth: number) => {
@@ -113,72 +153,142 @@ export class Pictures {
       const sx = (r - l) / (g.r - g.l || 1)
       const sy = (b - t) / (g.b - g.t || 1)
       for (const k of s.kids) {
-        if (k.hidden) continue
+        if (isHidden(k.props)) continue
         const c = k.child ?? g
         collect(k, l + (c.l - g.l) * sx, t + (c.t - g.t) * sy, l + (c.r - g.l) * sx, t + (c.b - g.t) * sy, depth + 1)
       }
     }
-    collect(shape, fspa.l, fspa.t, fspa.r, fspa.b, 0)
-    const relH = ['margin', 'page', 'column'][fspa.bx] ?? 'column'
-    const relV = ['margin', 'page', 'paragraph'][fspa.by] ?? 'paragraph'
-    const side = ['bothSides', 'left', 'right', 'largest'][fspa.wrk] ?? 'bothSides'
-    const wrap = fspa.wr === 1 ? '<wp:wrapTopAndBottom/>' : fspa.wr === 3 ? '<wp:wrapNone/>' : `<wp:wrapSquare wrapText="${side}"/>`
+    // a group in the line that is turned by about 90 degrees: the anchor has the turned box, its shapes stand in the
+    // box it has before the turn
+    let { l, t, r, b } = fspa
+    if (shape.kids?.length && isInline(shape.props) && turned(rotationOf(shape.props))) {
+      const [x, y, w, h] = [(l + r) / 2, (t + b) / 2, r - l, b - t]
+      ;[l, t, r, b] = [x - h / 2, y - w / 2, x + h / 2, y + w / 2]
+    }
+    collect(shape, l, t, r, b, 0)
+    const behind = fspa.wr === 3 && (fspa.below || shape.props.flag(P.groupBooleans, 5, false))
+    const anchor: Anchor = placed(shape.props, {
+      relH: REL_H[fspa.bx] ?? 'column',
+      relV: REL_V[fspa.by] ?? 'paragraph',
+      x: 0,
+      y: 0,
+      wrap: fspa.wr === 1 ? 'topAndBottom' : fspa.wr === 3 ? 'none' : 'square',
+      side: SIDE[fspa.wrk],
+      behind,
+      z: 0,
+    })
+    // (an alignment is the whole group's: each of its shapes stands at its own offset)
+    if (shape.kids?.length && !isInline(shape.props)) anchor.alignH = anchor.alignV = undefined
+    const frame = (s: Shape, l: number, t: number, r: number, b: number) => frameOf(s, l * EMU, t * EMU, Math.max(1, (r - l) * EMU), Math.max(1, (b - t) * EMU))
+    // a WordArt watermark behind the page's text: written the way Word writes one
+    if (kind === 'hdr' && (fspa.below || behind) && isWordArt(shape) && !shape.kids?.length) {
+      const type = !this.typedParts.has(this.w.part)
+      this.typedParts.add(this.w.part)
+      return `<w:r>${rPr}${watermarkXml(shape, frame(shape, fspa.l, fspa.t, fspa.r, fspa.b), anchor, ++this.watermarks, type)}</w:r>`
+    }
+    const drawing = (s: Shape, l: number, t: number, r: number, b: number, graphic: Graphic, inline: boolean) => {
+      const f = frame(s, l, t, r, b)
+      return `<w:r>${rPr}${drawingXml({ id: ++this.docPr, cx: f.cx, cy: f.cy, rot: f.rot, graphic, descr: description(s), anchor: inline ? undefined : { ...anchor, x: f.x, y: f.y, z: s.order } })}</w:r>`
+    }
+    if (isInline(shape.props)) {
+      if (!shape.kids?.length) {
+        const graphic = this.graphic(shape, frame(shape, fspa.l, fspa.t, fspa.r, fspa.b), kind)
+        return graphic ? drawing(shape, fspa.l, fspa.t, fspa.r, fspa.b, graphic, true) : ''
+      }
+      // a group (a drawing canvas) in the line stays one drawing
+      const children: string[] = []
+      for (const leaf of leaves) {
+        const f = frame(leaf.s, leaf.l - l, leaf.t - t, leaf.r - l, leaf.b - t)
+        // (bare: the views show one box for the whole group, which is to hold what has text or a picture)
+        const g = this.graphic(leaf.s, f, kind, true, true)
+        if (g) children.push(g.xml(++this.docPr))
+      }
+      if (!children.length) return ''
+      const [cx, cy] = [Math.max(1, Math.round((r - l) * EMU)), Math.max(1, Math.round((b - t) * EMU))]
+      const turn = { rot: rotationOf(shape.props), flipH: shape.flipH, flipV: shape.flipV }
+      return `<w:r>${rPr}${drawingXml({ id: ++this.docPr, cx, cy, rot: turn.rot, graphic: groupGraphic(children, cx, cy, turn), descr: description(shape) })}</w:r>`
+    }
     let out = ''
     for (const leaf of leaves) {
-      // decoration behind the text (not pictures, not text)
-      if (fspa.below && !leaf.s.pib && leaf.s.txid === undefined) continue
-      const cx = Math.max(1, Math.round((leaf.r - leaf.l) * EMU))
-      const cy = Math.max(1, Math.round((leaf.b - leaf.t) * EMU))
-      const content = this.shapeGraphic(leaf.s, cx, cy, kind)
-      if (!content) continue
-      const n = ++this.docPr
-      out +=
-        `<w:r>${rPr}<w:drawing><wp:anchor distT="0" distB="0" distL="114300" distR="114300" simplePos="0" relativeHeight="${n}" behindDoc="${fspa.below && fspa.wr === 3 ? 1 : 0}" locked="0" layoutInCell="1" allowOverlap="1">` +
-        `<wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="${relH}"><wp:posOffset>${Math.round(leaf.l * EMU)}</wp:posOffset></wp:positionH>` +
-        `<wp:positionV relativeFrom="${relV}"><wp:posOffset>${Math.round(leaf.t * EMU)}</wp:posOffset></wp:positionV>` +
-        `<wp:extent cx="${cx}" cy="${cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/>${wrap}` +
-        `<wp:docPr id="${n}" name="${content.name} ${n}"/><wp:cNvGraphicFramePr/>${content.xml.replace('%ID%', String(n))}</wp:anchor></w:drawing></w:r>`
+      const graphic = this.graphic(leaf.s, frame(leaf.s, leaf.l, leaf.t, leaf.r, leaf.b), kind, false, behind)
+      if (graphic) out += drawing(leaf.s, leaf.l, leaf.t, leaf.r, leaf.b, graphic, false)
     }
     return out
   }
 
-  /** the graphic of a shape: a picture, WordArt text, or a box (with the text of its text box) */
-  private shapeGraphic(s: Shape, cx: number, cy: number, kind: StoryKind): { xml: string; name: string } | undefined {
-    if (s.pib) {
-      const blip = this.w.m.drawings!.blip(s.pib)
-      if (blip) return { xml: this.picGraphic(blip, cx, cy, -1), name: 'Picture' }
+  /** what drawing a shape reads: its properties and their data, and its shapes' */
+  private weight(s: Shape): number {
+    let n = this.weights.get(s)
+    if (n === undefined) {
+      n = 64
+      for (const p of s.props.own.values()) n += 8 + (p.complex?.length ?? 0)
+      for (const k of s.kids ?? []) n += this.weight(k)
+      this.weights.set(s, n)
     }
-    if (s.text !== undefined) {
-      // WordArt: its text in a box without fill or line
-      const font = s.font ? `<w:rFonts w:ascii="${escAttr(s.font)}" w:hAnsi="${escAttr(s.font)}"/>` : ''
-      const color = s.fill ? `<w:color w:val="${s.fill}"/>` : ''
-      const lines = clean(s.text).split(/\r\n|\r|\n/)
-      const body = lines.map((l) => `<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr>${font}${color}<w:sz w:val="36"/></w:rPr><w:t xml:space="preserve">${escText(l)}</w:t></w:r></w:p>`).join('')
-      return { name: 'WordArt', xml: this.boxGraphic(body, cx, cy, undefined, undefined, 0, 1) }
-    }
-    if (s.txid !== undefined || s.fill || s.line) {
-      if (s.type === 20 || s.type === 32) return undefined
-      const story = s.txid !== undefined ? this.txbxStory(s, kind) : undefined
-      const body = story ? this.w.story(story[0], story[1], 'txbx') : ''
-      if (!body && !s.fill && !s.line) return undefined
-      // a shape without text still gets an (empty) text box: views show its box
-      return { name: body ? 'Text Box' : 'Shape', xml: this.boxGraphic(body || '<w:p/>', cx, cy, s.fill, s.line, s.lineW ?? 9525, s.type) }
-    }
-    return undefined
+    return n
   }
 
-  /** a shape (wps:wsp) of a preset geometry, holding `body` as its text box */
-  private boxGraphic(body: string, cx: number, cy: number, fill: string | undefined, line: string | undefined, lineW: number, type: number): string {
-    const ln = line ? `<a:ln w="${lineW}"><a:solidFill><a:srgbClr val="${line}"/></a:solidFill></a:ln>` : '<a:ln><a:noFill/></a:ln>'
-    const fl = fill ? `<a:solidFill><a:srgbClr val="${fill}"/></a:solidFill>` : '<a:noFill/>'
-    const geom = GEOMETRY[type] ?? 'rect'
-    return (
-      `<a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr${body ? ' txBox="1"' : ''}/>` +
-      `<wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="${geom}"><a:avLst/></a:prstGeom>${fl}${ln}</wps:spPr>` +
-      (body ? `<wps:txbx><w:txbxContent>${body}</w:txbxContent></wps:txbx>` : '') +
-      '<wps:bodyPr rot="0" vert="horz" wrap="square" lIns="91440" tIns="45720" rIns="91440" bIns="45720" anchor="t"><a:noAutofit/></wps:bodyPr>' +
-      '</wps:wsp></a:graphicData></a:graphic>'
-    )
+  private plain(s: Shape): Shape {
+    let p = this.plains.get(s)
+    if (!p) this.plains.set(s, (p = plain(s)))
+    return p
+  }
+
+  private shapesSpent(): boolean {
+    return this.shapesAgain >= SHAPE_SPARE + 4 * (this.w.m.data?.length ?? 0)
+  }
+
+  /**
+   * The blocks of a text box's text, or undefined when it was written already and the room for copies is spent. (Texts
+   * that overlap, which no document has, count as copies once they are longer than the document's text box text.)
+   */
+  private textOf([cp0, cp1]: [number, number]): string | undefined {
+    const key = `${cp0} ${cp1}`
+    const length = Math.max(0, cp1 - cp0)
+    const { ccpTxbx, ccpHdrTxbx } = this.w.m.fib
+    const once = !this.written.has(key) && this.textLength + length <= ccpTxbx + ccpHdrTxbx
+    if (!once && this.textAgain >= TEXT_SPARE + 4 * (ccpTxbx + ccpHdrTxbx)) return undefined
+    const body = this.w.story(cp0, cp1, 'txbx')
+    if (once) {
+      this.written.add(key)
+      this.textLength += length
+    } else this.textAgain += Math.max(body.length, length)
+    return body
+  }
+
+  private rel(blip: Blip): string {
+    return this.w.part.rel('image', 'media/' + this.mediaName(blip))
+  }
+
+  /** the graphic of a shape: its picture, its fill's picture and the text of its text box */
+  private graphic(s: Shape, f: ReturnType<typeof frameOf>, kind: StoryKind, grouped = false, bare = false): Graphic | undefined {
+    const content: Content = { bare, pictureName: 'Picture' }
+    const dr = this.w.m.drawings
+    const pib = s.props.get(P.pib)
+    const own = pib ? dr?.blip(pib) : undefined
+    if (own) content.picture = this.rel(own)
+    else {
+      const type = s.props.num(P.fillType, 0)
+      let fill = type >= 1 && type <= 3 ? dr?.blip(s.props.num(P.fillBlip, 0)) : undefined
+      if (fill && type === 1) fill = this.pattern(s, fill)
+      if (fill) content.fill = () => this.rel(fill)
+      // (Word puts no text box into the text of a text box; one that names one there is not followed, which would
+      // write a text into itself)
+      const story = kind !== 'txbx' && s.props.has(P.lTxid) ? this.txbxStory(s, kind) : undefined
+      if (story) content.body = this.textOf(story)
+    }
+    return shapeGraphic(s, f, content, grouped)
+  }
+
+  /** a pattern's bitmap in the fill's two colors */
+  private pattern(s: Shape, blip: Blip): Blip {
+    const { fill, fillBack } = colors(s.props)
+    const key = `${s.props.get(P.fillBlip)} ${fill} ${fillBack}`
+    if (!this.patterns.has(key)) {
+      const data = patternBmp(blip, fill!, fillBack!)
+      this.patterns.set(key, data && { ext: 'bmp', data })
+    }
+    return this.patterns.get(key) ?? blip
   }
 
   private txbxStory(s: Shape, kind: StoryKind): [number, number] | undefined {
@@ -187,7 +297,27 @@ export class Pictures {
     const list = kind === 'hdr' ? m.hdrTxbxList : m.txbxList
     const hit = byId.get(s.spid)
     if (hit) return hit
-    if (s.txid === undefined) return undefined
-    return list[(s.txid >>> 16) - 1]
+    return list[(s.props.num(P.lTxid, 0) >>> 16) - 1]
   }
+}
+
+/**
+ * A shape without the data of its own that makes a copy large (vertices, gradient stops, WordArt and alternative text,
+ * a group's shapes): a box or line in its place, which keeps its text box.
+ */
+const plain = (s: Shape): Shape => ({
+  spid: s.spid,
+  spt: isLineType(s.spt) ? s.spt : 1,
+  flipH: s.flipH,
+  flipV: s.flipV,
+  order: s.order,
+  props: new Props(new Map([...s.props.own].filter(([, p]) => !p.complex))),
+})
+
+/** the alternative text of a shape */
+const description = (s: Shape) => clean(s.props.str(P.description) ?? '') || undefined
+
+const cropXml = (c: { l: number; t: number; r: number; b: number }) => {
+  const pct = (v: number) => Math.round(v * 100000)
+  return `<a:srcRect l="${pct(c.l)}" t="${pct(c.t)}" r="${pct(c.r)}" b="${pct(c.b)}"/>`
 }

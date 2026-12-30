@@ -1,6 +1,6 @@
 import { VISIO_EXT } from '../../core/visio'
 import { MAIL_EXT } from '../../core/mail/types'
-import { describeBinary, isPdf, namedPdf } from '../../core/filetype'
+import { describeBinary, isPdf, isZip, namedPdf } from '../../core/filetype'
 import { extOf, PLAIN_EXT, plainFormat } from '../../core/plain'
 import { MORE_CODE_EXT } from '../../core/syntax'
 import { LEGACY_EXT, legacyFormatOf } from '../../core/legacy'
@@ -19,6 +19,10 @@ export interface Imported {
   converted: boolean
   /** a preview of the source being edited (the shown document stays until it is ready) */
   live?: boolean
+  /** of a preview: the name of the file it shows (`name` says what it is opened as, which may have an extension more) */
+  label?: string
+  /** of a preview: the file it shows was opened from the File menu, not the host's */
+  picked?: boolean
   /** the password it was opened with, asked for before it is shown (kept in memory only) */
   password?: string
 }
@@ -41,6 +45,6 @@ export async function importFile(file: File, unsupported: (name: string, what?: 
   // converted by the engine, like any src: the document keeps the file's name, format and source
   if (format) return { src: file, name: file.name, converted: true }
   // no / unknown extension: an Office package is a ZIP
-  if (head[0] === 0x50 && head[1] === 0x4b) return { src: file, name: file.name, converted: false }
+  if (isZip(head)) return { src: file, name: file.name, converted: false }
   throw new Error(unsupported(file.name, describeBinary(head) ?? undefined))
 }

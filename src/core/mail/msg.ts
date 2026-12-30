@@ -4,10 +4,11 @@
  * attached items are storages of their own.
  */
 import { Cfb } from '../legacy/cfb'
+import { cfbSize, writeCfb, type CfbStorage } from '../legacy/cfb-write'
 import { decode } from '../legacy/rtf/codepage'
-import { fileName, parseAddresses, parseDate, parseEntity, binary, PKCS7, readEml, signedContent } from './mime'
+import { fileName, metaCharset, parseAddresses, parseDate, parseEntity, PKCS7, readEml, signedContent } from './mime'
 import { decompressRtf, unwrapRtf } from './rtf'
-import type { MailAddress, MailAttachment, MailBody, MailMessage } from './types'
+import type { EventTime, MailAddress, MailAttachment, MailBody, MailEvent, MailMessage } from './types'
 
 const PT_SHORT = 0x0002
 const PT_LONG = 0x0003
@@ -58,6 +59,17 @@ const ATTACH_CONTENT_LOCATION = 0x3713
 const ATTACHMENT_HIDDEN = 0x7ffe
 
 const ATTACH_EMBEDDED_MSG = 5
+
+// named properties of meetings and appointments (MS-OXOCAL), in the set PSETID_Appointment
+const APPOINTMENT_SET = '0220060000000000c000000000000046'
+const LOCATION = 0x8208
+const START_WHOLE = 0x820d
+const END_WHOLE = 0x820e
+const ALL_DAY = 0x8215
+const RECURRING = 0x8223
+const HOUR = 3600000
+/** the class of an Outlook message file's root storage */
+const MSG_CLSID = '0b0d020000000000c000000000000046'
 
 /** attached items inside one another, at most */
 const MAX_DEPTH = 16
@@ -181,8 +193,102 @@ const displayNames = (s: string): MailAddress[] =>
     .filter(Boolean)
     .map((name) => ({ name, addr: '' }))
 
+/**
+ * An attached item's storage as a .msg file of its own (MS-OXMSG): all it holds as it is, so nothing of it is lost;
+ * its property stream with the longer header of a file's item (8 reserved bytes more), and the file's map of named
+ * properties, which the attached items share. Its size is known without a byte being copied.
+ *
+ * None for an item whose streams add up to more than the file holds: entries of a damaged or crafted file that share
+ * their sectors, which written out would be many times the file.
+ */
+function itemFile(cfb: Cfb, dir: string): MailAttachment['file'] {
+  const root: CfbStorage = { clsid: MSG_CLSID, kids: new Map() }
+  const properties = dir + '/__properties_version1.0'
+  const streams: { into: CfbStorage; name: string; path: string }[] = []
+  const copy: [string, CfbStorage][] = [[dir, root]]
+  let entries = 1
+  if (cfb.has('__nameid_version1.0')) {
+    const names: CfbStorage = { kids: new Map() }
+    root.kids.set('__nameid_version1.0', names)
+    copy.push(['__nameid_version1.0', names])
+    entries++
+  }
+  while (copy.length) {
+    const [path, into] = copy.pop()!
+    for (const e of cfb.children(path)) {
+      entries++
+      if (e.type === 'storage') {
+        const inner: CfbStorage = { clsid: e.clsid, kids: new Map() }
+        into.kids.set(e.name, inner)
+        copy.push([e.path, inner])
+      } else if (e.path.toLowerCase() !== properties.toLowerCase()) streams.push({ into, name: e.name, path: e.path })
+    }
+  }
+  const own = cfb.streamLength(properties)
+  // (the property stream is written whether or not the item has one)
+  if (own === undefined) entries++
+  const length = Math.max(32, (own ?? 24) + 8)
+  const lengths = streams.map((s) => cfb.streamLength(s.path)!)
+  if (lengths.reduce((n, l) => n + l, own ?? 0) > cfb.bytes.length) return undefined
+  lengths.push(length)
+  return {
+    size: cfbSize(entries, lengths),
+    write: () => {
+      for (const s of streams) s.into.kids.set(s.name, { data: cfb.stream(s.path)! })
+      const from = cfb.stream(properties) ?? new Uint8Array(24)
+      const props = new Uint8Array(length)
+      props.set(from.subarray(0, 24))
+      props.set(from.subarray(24), 32)
+      root.kids.set('__properties_version1.0', { data: props })
+      return writeCfb(root)
+    },
+  }
+}
+
 class MsgReader {
+  /** the property id each named property of the appointment set has in this file, by its number in the set */
+  private names?: Map<number, number>
+
   constructor(private cfb: Cfb) {}
+
+  /** MS-OXMSG 2.2.3: entries of 8 bytes, a number or name, then the property set and kind, then the property's index */
+  private named(lid: number): number {
+    if (!this.names) {
+      this.names = new Map()
+      const sets = this.cfb.stream('__nameid_version1.0/__substg1.0_00020102') ?? new Uint8Array(0)
+      const entries = this.cfb.stream('__nameid_version1.0/__substg1.0_00030102') ?? new Uint8Array(0)
+      const dv = new DataView(entries.buffer, entries.byteOffset, entries.byteLength)
+      for (let p = 0; p + 8 <= entries.length; p += 8) {
+        const of = dv.getUint16(p + 4, true)
+        // (a property known by a number, of a set of the file's list: the first two sets are not listed)
+        const at = ((of >> 1) - 3) * 16
+        if (of & 1 || at < 0) continue
+        const set = Array.from(sets.subarray(at, at + 16), (b) => b.toString(16).padStart(2, '0')).join('')
+        if (set === APPOINTMENT_SET) this.names.set(dv.getUint32(p, true), 0x8000 + dv.getUint16(p + 6, true))
+      }
+    }
+    return this.names.get(lid) ?? -1
+  }
+
+  /** the time and place of a meeting or appointment item (its times are instants) */
+  private event(p: Props): MailEvent | undefined {
+    const time = (lid: number) => {
+      const d = p.time(this.named(lid))
+      return d && { ms: d.getTime(), utc: true }
+    }
+    let [start, end]: (EventTime | undefined)[] = [time(START_WHOLE), time(END_WHOLE)]
+    if (p.bool(this.named(ALL_DAY))) {
+      // whole days: the item has the instants of midnight where it was made. The date of one is that of 13 hours
+      // later, right for the zones from UTC−10 to UTC+13
+      const date = (t: EventTime | undefined) => t && { ms: Math.floor((t.ms + 13 * HOUR) / (24 * HOUR)) * 24 * HOUR, day: true }
+      start = date(start)
+      end = date(end)
+    }
+    const id = this.named(LOCATION)
+    const location = id < 0 ? '' : p.str(id)
+    if (!start && !location) return undefined
+    return { ...(start ? { start } : {}), ...(end ? { end } : {}), ...(location ? { location } : {}), ...(p.bool(this.named(RECURRING)) ? { repeats: true } : {}) }
+  }
 
   /** the storages of recipients or attachments in `dir`, in their order (the hex number their names end with) */
   private storages(dir: string, prefix: RegExp) {
@@ -228,6 +334,7 @@ class MsgReader {
     const date = p.time(CLIENT_SUBMIT_TIME) ?? p.time(DELIVERY_TIME) ?? parseDate(mimeHeader('date')) ?? p.time(CREATION_TIME) ?? p.time(LAST_MODIFICATION_TIME)
     const importance = p.long(IMPORTANCE)
     const itemClass = p.str(MESSAGE_CLASS)
+    const event = /^IPM\.(?:Schedule\.Meeting|Appointment)/i.test(itemClass) ? this.event(p) : undefined
     const msg: MailMessage = {
       subject: p.str(SUBJECT),
       from,
@@ -239,6 +346,7 @@ class MsgReader {
       attachments: [],
       ...(importance === 2 ? { importance: 'high' as const } : importance === 0 ? { importance: 'low' as const } : {}),
       ...(itemClass && !/^IPM\.Note$/i.test(itemClass) ? { itemClass } : {}),
+      ...(event ? { event } : {}),
     }
     for (const e of this.storages(dir, /^__attach_version1\.0_#/i)) {
       const a = this.attachment(e.path + '/', p.cp, depth)
@@ -303,9 +411,12 @@ class MsgReader {
     const common = { ...(cid ? { cid } : {}), ...(location ? { location } : {}), ...(a.bool(ATTACHMENT_HIDDEN) ? { hidden: true } : {}) }
     const inner = `${dir}__substg1.0_${hex4(ATTACH_DATA)}000D`
     if (this.cfb.has(inner)) {
-      if (method === ATTACH_EMBEDDED_MSG && depth < MAX_DEPTH) {
-        const message = this.read(inner + '/', depth + 1)
-        return { name: name || fileName(`${message.subject || 'message'}.msg`), type: 'application/vnd.ms-outlook', message, ...common }
+      if (method === ATTACH_EMBEDDED_MSG) {
+        // (past the depth that is read, still a file to save)
+        const message = depth < MAX_DEPTH ? this.read(inner + '/', depth + 1) : undefined
+        const called = name || fileName(message?.subject || '') || 'message'
+        const saved = itemFile(this.cfb, inner)
+        return { name: /\.msg$/i.test(called) ? called : `${called}.msg`, type: 'application/vnd.ms-outlook', ...(saved ? { file: saved } : {}), ...(message ? { message } : {}), ...common }
       }
       // an OLE object (a document Outlook shows as an object): not read
       return null
@@ -318,7 +429,7 @@ class MsgReader {
 
 /** the text of an HTML body stored as bytes: in its <meta> charset, else the item's code page */
 function htmlText(b: Uint8Array, cp: number): string {
-  const meta = /<meta[^>]+charset\s*=\s*["']?([\w-]+)/i.exec(binary(b.subarray(0, 2048)))?.[1]
+  const meta = metaCharset(b)
   if (meta) {
     try {
       return new TextDecoder(meta).decode(b)

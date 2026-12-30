@@ -8,13 +8,15 @@
 export type Inline =
   /**
    * `\n` in it is a soft line break. `tag` (the viewer's reading only, see parseSource): the text is a raw `<strong>`,
-   * `<em>` or `<del>`, or the end of one, which stands alone
+   * `<em>`, `<del>`, `<sup>` or `<sub>`, or the end of one, which stands alone
    */
   | { t: 'text'; text: string; tag?: boolean; made?: Construct }
   | { t: 'br' }
   | { t: 'code'; text: string }
   | { t: 'math'; tex: string; display: boolean }
   | { t: 'em' | 'strong' | 'del'; children: Inline[] }
+  /** the mark of a footnote, `[^label]` */
+  | { t: 'note'; note: NoteText; made?: Construct }
   | {
       t: 'link'
       href: string
@@ -40,12 +42,26 @@ export interface Construct {
   shown: string
   /** the address of a link or a picture, the TeX of a formula */
   target?: string
+  /** the title of a link or a picture */
+  title?: string
   /** a picture that is not in the document: its alt text as the document has it */
   alt?: string
   /** an address written bare: the text is the link */
   bare?: boolean
   /** the mark the runs of the document that show it carry (see `unitsOfSource`) */
   id?: string
+}
+
+/** a footnote: a definition `[^label]: text` that the text has a mark of */
+export interface NoteText {
+  label: string
+  /** by the order of the first marks, from 1 */
+  number: number
+  /** how many marks it has */
+  uses: number
+  blocks: Block[]
+  /** its first and last line */
+  lines: [first: number, last: number]
 }
 
 export type Align = '' | 'left' | 'center' | 'right'

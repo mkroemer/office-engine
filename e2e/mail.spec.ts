@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
-import { useBrowser, viewer } from './harness'
+import { b64, png } from '../test/mail-builder'
+import { docxParas, useBrowser, viewer } from './harness'
 
 useBrowser()
 
@@ -47,6 +48,39 @@ describe('mail messages', () => {
     await v.chooseFile(() => v.menu('Open…'), `${import.meta.dir}/../playground/public/samples/sample.eml`)
     await page.waitForFunction(() => (document.querySelector('.de-badge') as HTMLElement | null)?.innerText === 'EML')
     expect(await v.title()).toBe('sample.eml')
+    expect(v.errors).toEqual([])
+  })
+
+  // (each use was a copy of the picture, in the text read and in the document made: "Invalid string length")
+  test('a logo of a megabyte that a long thread shows 450 times: it opens, and one use replaced in its Word file leaves the others, undone too', async () => {
+    const logo = new Uint8Array(1_000_000)
+    logo.set(png(12, 8))
+    const eml = ['Subject: Thread', 'Content-Type: multipart/related; boundary=r', '', '--r', 'Content-Type: text/html', '', '<p>Reply <img src="cid:logo" width=20 height=20></p>\r\n'.repeat(450), '--r', 'Content-Type: image/png; name=logo.png', 'Content-ID: <logo>', 'Content-Transfer-Encoding: base64', '', b64(logo), '--r--', ''].join('\r\n')
+    const v = await viewer({ src: 'samples/sample.eml', editable: true, onSave: true })
+    await v.chooseFile(() => v.menu('Open…'), { name: 'thread.eml', mimeType: 'message/rfc822', buffer: Buffer.from(eml) })
+    const pictures = v.page.locator('.de-page-inner img')
+    await v.page.getByText('Reply').first().waitFor()
+    await pictures.first().waitFor()
+    // (one address: the browser reads the picture once)
+    const shown = await pictures.evaluateAll((all) => all.map((img) => (img as HTMLImageElement).src))
+    expect([shown.length > 10, new Set(shown).size]).toEqual([true, 1])
+    const docx = await v.downloadAs('Word document')
+    expect(docx.bytes.length).toBeLessThan(1_200_000)
+
+    await v.chooseFile(() => v.menu('Open…'), { name: 'thread.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', buffer: docx.bytes })
+    await v.page.waitForFunction(() => document.querySelector('.de-bar .de-title')?.textContent === 'thread.docx')
+    await v.edit()
+    /** what the first five pictures show, as numbers in the order met */
+    const five = () => v.page.locator('.de-page-inner img').evaluateAll((all) => all.slice(0, 5).map((img) => (img as HTMLImageElement).src).map((src, _, list) => list.indexOf(src)))
+    await v.page.locator('.de-page-inner img').nth(4).waitFor()
+    await v.page.locator('.de-page-inner img').nth(1).click()
+    await v.chooseFile(() => v.btn('Replace image').click(), { name: 'new.png', mimeType: 'image/png', buffer: Buffer.from(png(5, 5)) })
+    await v.page.waitForFunction(() => new Set([...document.querySelectorAll<HTMLImageElement>('.de-page-inner img')].map((img) => img.src)).size === 2)
+    expect(await five()).toEqual([0, 1, 0, 0, 0])
+    const runs = (await docxParas((await v.save()).bytes)).flatMap((p) => p.runs).filter((r) => r.t === 'img')
+    expect([runs.length, new Set(runs.map((r) => r.target)).size]).toEqual([450, 2])
+    await v.page.keyboard.press('ControlOrMeta+z')
+    await v.page.waitForFunction(() => new Set([...document.querySelectorAll<HTMLImageElement>('.de-page-inner img')].map((img) => img.src)).size === 1)
     expect(v.errors).toEqual([])
   })
 

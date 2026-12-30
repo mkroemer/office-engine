@@ -2,18 +2,26 @@
  * Builds new Office files from plain formats (File → Open of CSV / text / Markdown / HTML).
  * DOM-free: HTML is turned into paragraphs on the React side (react/docx/html.ts).
  */
+import type { Fresh } from './blank'
 import { officeHex } from './color'
 import { dict } from './dict'
 import { codeStyleName, HIGHLIGHT } from './docx/styles'
 import type { RunSet, TexMath } from './docx/types'
+import { addDocProps, type DocProps } from './legacy/props'
 import { M_NS, MC_NS, mathOmml, OE_NS } from './math/omml'
-import { OoxmlPack, Part, PKG_REL_NS as PKG_REL, PML_CT, pmlLayoutXml, pmlMasterXml, pmlPresentationXml, pmlSlideXml, REL_NS as REL, SML_CT, SML_NS, SML_NS_R, THEME_CT, WML_CT, XML_HEAD as XML } from './ooxml'
+import { sheetName } from './names'
+import { OoxmlPack, Part, PKG_REL_NS as PKG_REL, PML_CT, pmlLayoutXml, pmlMasterXml, pmlPresentationXml, pmlSlideXml, REL_NS as REL, SML_CT, SML_NS, SML_NS_R, THEME_CT, WML_CT, XML_HEAD as XML, wmlNotesXml } from './ooxml'
 import { escAttr, escText } from './raw'
 import { safeHref } from './url'
 
-/** rows as delimited text: a field is quoted when it holds the separator, a quote, a line break or outer spaces */
+/** whether a field of delimited text has to be in quotes: it holds the separator, a quote, a line break or outer spaces */
+export const needsQuotes = (v: string, sep: string): boolean => v.includes(sep) || /["\r\n]/.test(v) || /^\s|\s$/.test(v)
+
+export const inQuotes = (v: string): string => `"${v.replace(/"/g, '""')}"`
+
+/** rows as delimited text: a field is quoted when it has to be */
 export function toCsv(rows: string[][], sep = ','): string {
-  const q = (v: string) => (v.includes(sep) || /["\r\n]/.test(v) || /^\s|\s$/.test(v) ? `"${v.replace(/"/g, '""')}"` : v)
+  const q = (v: string) => (needsQuotes(v, sep) ? inQuotes(v) : v)
   return rows.map((r) => r.map(q).join(sep)).join('\r\n') + '\r\n'
 }
 
@@ -22,9 +30,101 @@ const XLSX_MIME = `${SML_CT}.sheet`
 
 // ---------------------------------------------------------------- CSV → XLSX
 
-/** Separator of a delimited text file: tab, semicolon (European CSV) or comma. */
-export function detectSeparator(text: string): string {
-  // (what is between quotes is a field's text: "Doe, Jane";"x, y";z has two semicolons, not four commas)
+/**
+ * Excel's first line `sep=X`: the separator of the file, and no row of it. `next`: where the line after it starts.
+ * (In quotes it is the text of a cell. A letter or a digit is no separator.)
+ */
+export function sepDirective(text: string): { sep: string; next: number; eol: string } | null {
+  const start = text.charCodeAt(0) === 0xfeff ? 1 : 0
+  const m = /^sep=([\t !#-/:-@[-`{-~])(\r\n|\r|\n|$)/i.exec(text.slice(start, start + 8))
+  return m && { sep: m[1], next: start + m[0].length, eol: m[2] }
+}
+
+/** how much of a file says which separator it has: its first rows, within these many characters */
+const SEPARATOR_SAMPLE = 1 << 16
+export const SEPARATOR_ROWS = 40
+/** so many lines of one field, at most, stand above a table as its titles */
+const TITLE_ROWS = 10
+
+interface SampleRow {
+  /** as the file has it, without its line break */
+  raw: string
+  fields: string[]
+  /** an empty line stands before it */
+  gap: boolean
+}
+
+/**
+ * The first rows of `text` with `sep` between their fields, quotes read as `parseCsv` reads them; empty lines are left
+ * out. `cut`: the text goes on, so what it ends in the middle of is no row.
+ */
+function sampleRows(text: string, sep: string, cut: boolean): SampleRow[] {
+  const rows: SampleRow[] = []
+  let fields: string[] = []
+  let field = ''
+  let quoted = false
+  let gap = false
+  let from = text.charCodeAt(0) === 0xfeff ? 1 : 0
+  const end = (at: number) => {
+    fields.push(field)
+    if (at > from) {
+      rows.push({ raw: text.slice(from, at), fields, gap })
+      gap = false
+    } else gap = true
+    fields = []
+    field = ''
+  }
+  for (let i = from; i < text.length && rows.length < SEPARATOR_ROWS; i++) {
+    const ch = text[i]
+    if (quoted) {
+      if (ch !== '"') field += ch
+      else if (text[i + 1] === '"') field += text[++i]
+      else quoted = false
+    } else if (ch === '"' && field === '') quoted = true
+    else if (ch === sep) {
+      fields.push(field)
+      field = ''
+    } else if (ch === '\n' || ch === '\r') {
+      end(i)
+      if (ch === '\r' && text[i + 1] === '\n') i++
+      from = i + 1
+    } else field += ch
+  }
+  if (!cut && rows.length < SEPARATOR_ROWS && from < text.length) end(text.length)
+  return rows
+}
+
+/** tab, semicolon or comma, by which the first row has most of. A line break in a quoted field does not end that row. */
+function headSeparator(text: string): string {
+  const head = text.slice(0, SEPARATOR_SAMPLE).replace(/^\ufeff?[\r\n]*/, '')
+  let quoted = false
+  let i = 0
+  for (; i < head.length; i++) {
+    const ch = head[i]
+    if (quoted) {
+      if (ch === '"') {
+        if (head[i + 1] === '"') i++
+        else quoted = false
+      }
+    } else if (ch === '"' && (i === 0 || '\t;,|'.includes(head[i - 1]))) quoted = true
+    else if (ch === '\n' || ch === '\r') break
+  }
+  // (a quote never closed: the first line)
+  const line = (quoted ? head.split(/[\r\n]/, 1)[0] : head.slice(0, i)).replace(/"(?:[^"]|"")*"/g, '')
+  const count = (ch: string) => line.split(ch).length - 1
+  const tabs = count('\t')
+  const semis = count(';')
+  const commas = count(',')
+  if (tabs > 0 && tabs >= semis && tabs >= commas) return '\t'
+  return semis > commas ? ';' : ','
+}
+
+/**
+ * What told the separator before revision 107: the most of tab, semicolon and comma in the first line, quoted parts of
+ * that line taken out. It stays, to tell the files that open as another table now than the one the history of a room of
+ * theirs was made on (`readAnew`, `CSV_REV`). Not to be improved: it says what was.
+ */
+export function separatorBefore107(text: string): string {
   const line = text.slice(0, 4096).split(/\r?\n/, 1)[0].replace(/"(?:[^"]|"")*"/g, '')
   const count = (ch: string) => line.split(ch).length - 1
   const tabs = count('\t')
@@ -34,13 +134,126 @@ export function detectSeparator(text: string): string {
   return semis > commas ? ';' : ','
 }
 
-/** RFC 4180 parser (quoted fields, escaped quotes, CRLF / LF, newlines inside quotes). */
-export function parseCsv(text: string, sep = detectSeparator(text)): string[][] {
+/** a number or a date, as a column of figures has them */
+const FIGURE = /^\s*(?:[-+]?\s?[$€£¥]?\s?\d[\d.,\u00a0 ]*(?:[eE][-+]?\d+)?\s?[%$€£¥₫]?|\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}(?:[ T]\d{1,2}:\d\d(?::\d\d)?)?)\s*$/
+
+// (no figure is longer, and a long field would be tried from each of its spaces)
+const isFigure = (v: string) => v.length <= 40 && FIGURE.test(v)
+
+/** every `sep` in these rows is followed by a space or ends its row, as in a sentence */
+const inProse = (rows: SampleRow[], sep: string) => rows.every((r) => r.raw.split(sep).slice(1).every((s) => !s || s[0] === ' '))
+
+/** a row that can name the columns of a table: something in each field, and no figure */
+const named = (r: SampleRow) => r.fields.every((f) => f.trim() && !isFigure(f))
+
+/** a column with a name in the first row and figures in all the others that have something there */
+function namesFigures(rows: SampleRow[]): boolean {
+  return rows[0].fields.some((name, c) => {
+    if (!name.trim() || isFigure(name)) return false
+    const below = rows.slice(1).map((r) => r.fields[c] ?? '').filter((v) => v.trim())
+    return below.length > 0 && below.every((v) => isFigure(v))
+  })
+}
+
+/**
+ * The table `sep` makes of the first rows: titles (one field), then rows of the same number of fields, at least two.
+ * Null when it makes none. `share`: how many of the rows under the titles have that number.
+ */
+function tableOf(rows: SampleRow[], sep: string) {
+  let titles = 0
+  while (titles < rows.length && rows[titles].fields.length === 1) titles++
+  const body = rows.slice(titles)
+  if (titles > TITLE_ROWS || body.length < 2) return null
+  const fields = body[0].fields.length
+  const same = body.filter((r) => r.fields.length === fields).length
+  // (a report may end in a line of its own)
+  if (same < body.length && (body.length < 10 || same < body.length * 0.9)) return null
+  // `; ` and ` | ` are how text is written, not how a table is
+  if (sep === ';' || sep === '|') {
+    let all = 0
+    let spaced = 0
+    for (const { fields: f } of body) {
+      for (let c = 1; c < f.length; c++) {
+        all++
+        if (f[c][0] === ' ' && (sep === ';' || f[c - 1].endsWith(' '))) spaced++
+      }
+    }
+    if (spaced * 2 >= all) return null
+  }
+  return { titles, body, fields, share: same / body.length }
+}
+
+/**
+ * Separator of a delimited text file: that of its `sep=` line, else what the first row says (tab, semicolon or comma),
+ * unless the first rows show clearly that another one makes a table of them (which may be `|`). `cut`: `text` is the
+ * start of a longer file.
+ */
+export function detectSeparator(text: string, cut = false): string {
+  const directive = sepDirective(text)
+  if (directive) return directive.sep
+  const first = headSeparator(text)
+  const sample = text.slice(0, SEPARATOR_SAMPLE)
+  const partial = cut || text.length > SEPARATOR_SAMPLE
+  const top = sampleRows(sample, first, partial)[0]
+  if (!top) return first
+  const splits = top.fields.length > 1
+  /** the fields `first` makes of a row */
+  const width = (r: SampleRow) => sampleRows(r.raw, first, false)[0]?.fields.length ?? 1
+  let best: { sep: string; share: number; fields: number } | undefined
+  for (const sep of ['\t', ';', ',', '|']) {
+    if (sep === first) continue
+    const rows = sampleRows(sample, sep, partial)
+    const table = tableOf(rows, sep)
+    if (!table) continue
+    const { titles, body, fields, share } = table
+    /** what says that lines of one field stand above a table, and are not the start of a single column */
+    const underTitles = () =>
+      // (tabs that only stand before the text of a line indent it)
+      (sep === '\t' && body.some((r) => r.fields[0].trim() !== '')) ||
+      namesFigures(body) ||
+      // (a title is some words; a line of one word is more likely the name of a single column)
+      (body.length > 2 && rows.slice(0, titles).some((r) => /\S \S/.test(r.raw)) && (body[0].gap || (fields > 2 && named(body[0]))))
+    /** `first` makes a table of the rows too: the one under the titles has as many fields as most rows below it */
+    const ofFirst = () => {
+      const n = width(body[0])
+      return n > 1 && body.slice(1).filter((r) => width(r) === n).length * 2 > body.length - 1
+    }
+    let clear: boolean
+    if (!splits) {
+      // the first row is one field for `first`: a title, the name of a single column, or a row with `|`
+      // (with no title: names over figures, or names over enough rows that it is not two lines that look alike)
+      clear = !ofFirst() && (titles ? underTitles() : share === 1 && named(body[0]) && (body.length > 3 || namesFigures(body)))
+    } else if (titles) {
+      // a title with a comma or a semicolon in its words
+      clear = inProse(rows.slice(0, titles), first) && !ofFirst() && underTitles()
+    } else if (share < 1) {
+      clear = false
+    } else {
+      const below = body.slice(1)
+      const like = below.filter((r) => width(r) === top.fields.length).length
+      // `first` does not explain the rows, and `sep` explains them all
+      clear = like * 2 <= below.length && (inProse([top], first) || body.length > 3)
+      // `Name;Price, EUR` over `Pen;1,5`: commas of words above, decimal commas below
+      clear ||=
+        sep === ';' && first === ',' && inProse([top], ',') && below.some((r) => r.raw.includes(',')) && below.every((r) => !/(?<!\d),|,(?!\d)/.test(r.raw))
+    }
+    if (clear && (!best || share > best.share || (share === best.share && fields > best.fields))) best = { sep, share, fields }
+  }
+  return best?.sep ?? first
+}
+
+/**
+ * RFC 4180 parser (quoted fields, escaped quotes, CRLF / LF, newlines inside quotes). Excel's `sep=` line is no row,
+ * unless `sep` says another separator than it does.
+ */
+export function parseCsv(text: string, sep?: string): string[][] {
+  const directive = sepDirective(text)
+  const between = sep ?? detectSeparator(text)
   const rows: string[][] = []
   let row: string[] = []
   let field = ''
   let quoted = false
-  let i = text.charCodeAt(0) === 0xfeff ? 1 : 0
+  let i = directive && between === directive.sep ? directive.next : text.charCodeAt(0) === 0xfeff ? 1 : 0
   const n = text.length
   for (; i < n; i++) {
     const ch = text[i]
@@ -52,7 +265,7 @@ export function parseCsv(text: string, sep = detectSeparator(text)): string[][] 
         } else quoted = false
       } else field += ch
     } else if (ch === '"' && field === '') quoted = true
-    else if (ch === sep) {
+    else if (ch === between) {
       row.push(field)
       field = ''
     } else if (ch === '\n' || ch === '\r') {
@@ -76,11 +289,36 @@ function colName(c: number): string {
   return s
 }
 
-const NUMBER = /^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/
+// (the point before the digits after it: `\d+\.?\d*` splits a run of digits every way, quadratic on a long one)
+const NUMBER = /^[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?$/
+
+/** the digits of a number as written: those of its mantissa, without the zeros at either end */
+function significant(t: string): string {
+  const d = t.replace(/[eE].*$/, '').replace(/\D/g, '')
+  let a = 0
+  let b = d.length
+  while (a < b && d[a] === '0') a++
+  while (b > a && d[b - 1] === '0') b--
+  return d.slice(a, b)
+}
 
 /**
- * What a delimited text field holds: a number (not a code like "007", nor one of more than 15 digits), a boolean, or
- * text (null). `decimalComma`: "12,5" is a number. Cheap for the common case: text allocates nothing.
+ * Whether number `x` keeps what the field `t` (of more than 15 digits) says. A whole number written out is a code (a
+ * card number, an id). With a point or an exponent: up to 15 significant digits, or the digits the double itself is
+ * written with (the 16 or 17 that programs write for one).
+ */
+function held(t: string, x: number): boolean {
+  // (also written with `.00`: a card number a program took for an amount)
+  if (!/[.eE]/.test(t) || /^[-+]?\d{16,}\.0*$/.test(t)) return false
+  // (written as the double writes itself, as programs do: most of such a column)
+  if (String(x) === t) return true
+  const own = significant(t)
+  return own.length <= 15 || (own.length <= 17 && (own === significant(String(x)) || own === significant(x.toPrecision(own.length))))
+}
+
+/**
+ * What a delimited text field holds: a number (not a code like "007", nor one with more digits than a number keeps),
+ * a boolean, or text (null). `decimalComma`: "12,5" is a number. Cheap for the common case: text allocates nothing.
  */
 export function fieldValue(v: string, decimalComma = false): number | boolean | null {
   let t = v
@@ -90,7 +328,7 @@ export function fieldValue(v: string, decimalComma = false): number | boolean | 
   const c0 = t.charCodeAt(0)
   // a digit, a sign or a decimal point first: a number, or text that looks like one
   if ((c0 >= 48 && c0 <= 57) || c0 === 45 || c0 === 43 || c0 === 46 || (decimalComma && c0 === 44)) {
-    if (decimalComma && /^[-+]?\d*,\d+$/.test(t)) t = t.replace(',', '.')
+    if (decimalComma && /^[-+]?\d*,\d+(?:[eE][-+]?\d+)?$/.test(t)) t = t.replace(',', '.')
     if (!NUMBER.test(t) || /^[-+]?0\d/.test(t)) return null
     let digits = 0
     for (let i = 0; i < t.length; i++) {
@@ -98,9 +336,8 @@ export function fieldValue(v: string, decimalComma = false): number | boolean | 
       if (c >= 48 && c <= 57) digits++
     }
     // (1e999 is a number of no cell: "Infinity" written into the workbook, which Excel calls damaged)
-    if (digits > 15) return null
     const x = Number(t)
-    return Number.isFinite(x) ? x : null
+    return Number.isFinite(x) && (digits <= 15 || held(t, x)) ? x : null
   }
   if ((n === 4 || n === 5) && (c0 === 116 || c0 === 84 || c0 === 102 || c0 === 70)) {
     const l = t.toLowerCase()
@@ -110,11 +347,196 @@ export function fieldValue(v: string, decimalComma = false): number | boolean | 
   return null
 }
 
+const zeros = (n: number) => (n ? '.' + '0'.repeat(n) : '')
+
+/**
+ * The number formats a field of a text file can be given, so that its number is written as the file has it. A fixed
+ * list: a sheet read as it streams has no formats made for it one by one.
+ */
+export const FIELD_FORMATS: readonly string[] = [
+  // (trailing zeros: `1.10`, `100.00`)
+  ...Array.from({ length: 15 }, (_, i) => '0' + zeros(i + 1)),
+  ...Array.from({ length: 7 }, (_, i) => '#,##0' + zeros(i)),
+  ...Array.from({ length: 5 }, (_, i) => '0' + zeros(i) + '%'),
+  ...['$', '€', '£', '¥'].flatMap((s) => ['0', '0.00', '#,##0', '#,##0.00'].map((f) => `"${s}"${f}`)),
+  ...['€', '₫'].flatMap((s) => ['0', '0.00', '#,##0', '#,##0.00'].map((f) => `${f} "${s}"`)),
+  // (`+1.5`: a number with the sign it was written with)
+  ...Array.from({ length: 7 }, (_, i) => `+0${zeros(i)};-0${zeros(i)}`),
+]
+const FIELD_FORMAT = new Map(FIELD_FORMATS.map((f, i) => [f, i + 1]))
+
+/** how the numbers of a text file are written: the one decimal mark it has where its separator is `;` */
+export interface FieldSigns {
+  /** a comma is read as a decimal mark, and so is a point where it groups nothing */
+  decimalComma: boolean
+  /** the file's decimal mark is the comma, and a point between groups of three digits is its thousands separator; else a comma is */
+  pointGroups: boolean
+}
+
+/**
+ * The signs of a text file, for reading it and for writing it again (`FormReader`). `cut`: `sample` is the start of a
+ * longer text, and may end inside a field.
+ */
+export const fieldSigns = (sep: string, sample: string, cut = false): FieldSigns => {
+  // (a `;` file is one of a comma-decimal country, unless most of its numbers say the point is the decimal mark)
+  const comma = sep === ';'
+  return { decimalComma: comma, pointGroups: comma && !writesPoint(sample, cut) }
+}
+
+/** how much of a file says which decimal mark it has: the same part for everyone who reads it */
+export const SIGNS_SAMPLE = 1 << 16
+
+/** a number with a decimal comma */
+const DECIMAL_COMMA = /^-?(?:\d+,(?:\d{1,2}|\d{4,})|0,\d+|[1-9]\d{0,2}(?:\.\d{3})+,\d+)$/
+/** points that group thousands: they say the comma is the decimal mark too */
+const GROUPED_BY_POINTS = /^-?[1-9]\d{0,2}(?:\.\d{3})+$/
+/** an address of four numbers, also padded (`192.168.001.010`), which is no number grouped by points (`1.200.000.000` is one: no address is written with `000`) */
+const ADDRESS = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|0?[1-9]\d|(?:00)?[1-9]|0)(?:\.(?!$)|$)){4}$/
+/** and one that says it is the point (`2,000` says nothing: among decimal commas it is two) */
+const SAYS_POINT = /^-?(?:\d+\.(?:\d{1,2}|\d{4,})|0\.\d+|[1-9]\d{0,2}(?:,\d{3})+\.\d+|[1-9]\d{0,2}(?:,\d{3}){2,})$/
+
+function writesPoint(sample: string, cut: boolean): boolean {
+  const fields = sample.slice(0, SIGNS_SAMPLE).split(/[;\r\n]/)
+  // (`25.000` cut after `25.00` would say the opposite)
+  if (cut || sample.length > SIGNS_SAMPLE) fields.pop()
+  let points = 0
+  // (`0.125` can be nothing grouped: with it, and no decimal comma, the point is the mark, however many `3.140` follow)
+  let below = false
+  let comma = false
+  for (const raw of fields) {
+    // (by steps: a pattern for spaces at the end is tried from every one of them, over a run of them quadratic)
+    let f = raw.trim()
+    if (f[0] === '"') f = f.slice(1)
+    if (f.endsWith('"')) f = f.slice(0, -1)
+    if (f.endsWith('%')) f = f.slice(0, -1)
+    if (DECIMAL_COMMA.test(f)) {
+      comma = true
+      points--
+    } else if (GROUPED_BY_POINTS.test(f)) {
+      if (!ADDRESS.test(f)) points--
+    } else if (SAYS_POINT.test(f)) {
+      below ||= /^-?0\./.test(f)
+      points++
+    }
+  }
+  return points > 0 || (below && !comma)
+}
+
+/** the currency signs a number may begin with, and those it may end with after a space */
+const BEFORE = ['$', '€', '£', '¥']
+const AFTER = ['€', '₫']
+/**
+ * The formats of `FIELD_FORMATS` (from 1) by what a field shows: its sign (none, `%`, one before, one after), whether
+ * it is grouped, its decimals. Looked up so, a large file builds no format code for each of its numbers.
+ */
+const SHAPES: number[][][] = ['', '%', ...BEFORE.map((s) => `"${s}"`), ...AFTER.map((s) => ` "${s}"`)].map((sign, i) =>
+  ['0', '#,##0'].map((base) =>
+    Array.from({ length: 16 }, (_, d) => {
+      const n = base + zeros(d)
+      return FIELD_FORMAT.get(i === 1 ? n + '%' : i < 2 + BEFORE.length ? sign + n : n + sign) ?? 0
+    }),
+  ),
+)
+
+const digit = (t: string, i: number) => {
+  const d = t.charCodeAt(i) - 48
+  return d >= 0 && d <= 9 ? d : -1
+}
+
+/**
+ * A field of a text file as its cell holds it: its value (null: text) and the format of `FIELD_FORMATS` (from 1; 0:
+ * none) that writes that value as the field is. A number no format writes so stays text where its spelling is part of
+ * what it says (`+84…`, `1E5`). Amounts, percentages and grouped numbers are numbers with their format.
+ */
+export function fieldForm(v: string, signs: FieldSigns): { k: number | boolean | null; fmt: number } {
+  let k = fieldValue(v, signs.decimalComma)
+  const c0 = v.charCodeAt(0)
+  // (most of a large file: a number that ends in no zero, or has no mark at all, is written as it is, unless a mark
+  // before its last three digits groups them)
+  if (typeof k === 'number' && c0 !== 43 && (v.charCodeAt(v.length - 1) > 48 || (Number.isInteger(k) && !v.includes('.') && !v.includes(','))) && !(signs.decimalComma && v.charCodeAt(v.length - 4) === (signs.pointGroups ? 46 : 44)) && !/[eE]/.test(v)) return { k, fmt: 0 }
+  if (typeof k === 'boolean' || (k === null && !/^\s*[-$€£¥\d]/.test(v))) return { k, fmt: 0 }
+  const t = v.trim()
+  // (a `+` before seven digits or more is a telephone number)
+  if (typeof k === 'number' && ((t[0] === '+' && t.replace(/\D/g, '').length >= 7) || /^-?\d+[eE]\d+$/.test(t))) return { k: null, fmt: 0 }
+  if (typeof k === 'number' && t[0] === '+') {
+    const m = (signs.decimalComma ? /^(?:0|[1-9]\d*)(?:[.,](\d+))?$/ : /^(?:0|[1-9]\d*)(?:\.(\d+))?$/).exec(t.slice(1))
+    return { k, fmt: (m && FIELD_FORMAT.get(`+0${zeros(m[1]?.length ?? 0)};-0${zeros(m[1]?.length ?? 0)}`)) || 0 }
+  }
+  // one pass over the field, with no string of its own made (a file may hold millions of these)
+  let i = 0
+  let end = t.length
+  let minus = t[0] === '-'
+  if (minus) i++
+  let shape = BEFORE.indexOf(t[i]) + 2
+  if (shape > 1) {
+    i++
+    if (!minus && t[i] === '-') {
+      minus = true
+      i++
+    }
+  } else {
+    shape = 0
+    if (t[end - 1] === '%') {
+      shape = 1
+      end--
+    } else if (t[end - 2] === ' ' && AFTER.includes(t[end - 1])) {
+      shape = 2 + BEFORE.length + AFTER.indexOf(t[end - 1])
+      end -= 2
+    }
+  }
+  const group = signs.pointGroups ? '.' : ','
+  const first = i
+  let x = 0
+  /** digits from the first that is not 0 */
+  let significant = 0
+  const take = (d: number) => {
+    x = x * 10 + d
+    if (significant || d) significant++
+  }
+  for (let d; (d = digit(t, i)) >= 0; i++) take(d)
+  const whole = i - first
+  if (!whole) return { k, fmt: 0 }
+  let grouped = false
+  if (whole <= 3 && t[first] !== '0')
+    while (t[i] === group && digit(t, i + 1) >= 0 && digit(t, i + 2) >= 0 && digit(t, i + 3) >= 0 && digit(t, i + 4) < 0) {
+      for (let j = 1; j <= 3; j++) take(digit(t, i + j))
+      i += 4
+      grouped = true
+    }
+  // (`007` is a code)
+  if (!grouped && whole > 1 && t[first] === '0') return { k, fmt: 0 }
+  let decimals = 0
+  let zero = false
+  if (grouped ? t[i] === (signs.pointGroups ? ',' : '.') : t[i] === '.' || (signs.decimalComma && t[i] === ',')) {
+    i++
+    for (let d; (d = digit(t, i)) >= 0; i++, decimals++) {
+      take(d)
+      zero = d === 0
+    }
+    if (!decimals) return { k, fmt: 0 }
+  }
+  // (`100.00`, `12,50`: the zeros are written by the format; `.5` and the like are left as they were read. More digits
+  // than a number keeps: as it was read.)
+  if (grouped && signs.pointGroups && ADDRESS.test(t)) return { k, fmt: 0 }
+  if (i !== end || (!grouped && !shape && !zero) || significant > 15 || decimals > 15 || (!x && minus)) return { k, fmt: 0 }
+  const fmt = SHAPES[shape][grouped ? 1 : 0][decimals]
+  if (!fmt) return { k, fmt: 0 }
+  // (a whole number of up to 15 digits over a power of ten: rounded once, as reading the text rounds)
+  const value = x / 10 ** (decimals + (shape === 1 ? 2 : 0))
+  return { k: minus ? -value : value, fmt }
+}
+
 /** Value written for a CSV field: numbers (but not codes like "007") and booleans keep their type. */
-function cellXml(ref: string, v: string, decimalComma: boolean): string {
+function cellXml(ref: string, v: string, decimalComma: boolean, signs?: FieldSigns, styles?: Map<number, number>): string {
   if (v === '') return ''
-  const k = fieldValue(v, decimalComma)
-  if (typeof k === 'number') return `<c r="${ref}"><v>${k}</v></c>`
+  const form = signs ? fieldForm(v, signs) : undefined
+  const k = form ? form.k : fieldValue(v, decimalComma)
+  let style = 0
+  if (form?.fmt) {
+    style = styles!.get(form.fmt) ?? 0
+    if (!style) styles!.set(form.fmt, (style = styles!.size + 1))
+  }
+  if (typeof k === 'number') return `<c r="${ref}"${style ? ` s="${style}"` : ''}><v>${k}</v></c>`
   if (typeof k === 'boolean') return `<c r="${ref}" t="b"><v>${k ? 1 : 0}</v></c>`
   return `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${escText(v)}</t></is></c>`
 }
@@ -126,7 +548,7 @@ export interface ImportSheet {
 }
 
 function uniqueSheetName(raw: string, used: Set<string>, fallback: string): string {
-  const base = raw.replace(/[\\/?*[\]:]/g, ' ').slice(0, 31).trim() || fallback
+  const base = sheetName(raw) || fallback
   let name = base
   for (let k = 2; used.has(name.toLowerCase()); k++) {
     const suffix = ` (${k})`
@@ -140,12 +562,15 @@ function uniqueSheetName(raw: string, used: Set<string>, fallback: string): stri
  * Builds a workbook of one or more sheets from rows of text and optional merged ranges.
  * `decimalComma`: "12,5" is a number (semicolon-separated files from comma-decimal locales).
  */
-export function sheetsToXlsx(sheets: ImportSheet[], decimalComma = false): Promise<Blob> {
+export function sheetsToXlsx(sheets: ImportSheet[], decimalComma = false, props?: DocProps, signs?: FieldSigns): Promise<Blob> {
   const list = sheets.length ? sheets : [{ name: 'Sheet1', rows: [] }]
   const pack = new OoxmlPack('xl/workbook.xml', XLSX_MIME)
   const wb = new Part('xl/workbook.xml')
   const used = new Set<string>()
   let sheetTags = ''
+  // the formats of a text file's fields that cells take, by their place in `FIELD_FORMATS`, in the order they are
+  // first taken; all of them where there are no rows: a workbook the rows of the file are then read into
+  const taken = new Map<number, number>(signs && !list.some((s) => s.rows.length) ? FIELD_FORMATS.map((_, i) => [i + 1, i + 1]) : [])
   list.forEach((sheet, idx) => {
     const n = idx + 1
     const name = uniqueSheetName(sheet.name ?? '', used, `Sheet${n}`)
@@ -156,8 +581,8 @@ export function sheetsToXlsx(sheets: ImportSheet[], decimalComma = false): Promi
     sheet.rows.forEach((row, r) => {
       let cells = ''
       row.forEach((v, c) => {
-        cells += cellXml(colName(c) + (r + 1), v, decimalComma)
-        const len = Math.max(...v.split('\n').map((l) => l.length))
+        cells += cellXml(colName(c) + (r + 1), v, decimalComma, signs, taken)
+        const len = v.split('\n').reduce((n, l) => Math.max(n, l.length), 0)
         if (len > (widths[c] ?? 0)) widths[c] = len
       })
       if (cells) data += `<row r="${r + 1}">${cells}</row>`
@@ -176,17 +601,24 @@ export function sheetsToXlsx(sheets: ImportSheet[], decimalComma = false): Promi
     )
   })
   wb.rel('styles', 'styles.xml')
+  const formats = Array.from(taken.keys(), (f) => FIELD_FORMATS[f - 1])
   pack.addMain(wb, `${XML}<workbook ${SML_NS_R}><bookViews><workbookView/></bookViews><sheets>${sheetTags}</sheets></workbook>`)
   pack.add(
     'xl/styles.xml',
-    `${XML}<styleSheet ${SML_NS}><fonts count="1"><font><sz val="11"/><name val="Calibri"/><family val="2"/></font></fonts>` +
+    `${XML}<styleSheet ${SML_NS}>` +
+      (formats.length ? `<numFmts count="${formats.length}">${formats.map((f, i) => `<numFmt numFmtId="${164 + i}" formatCode="${escAttr(f)}"/>`).join('')}</numFmts>` : '') +
+      `<fonts count="1"><font><sz val="11"/><name val="Calibri"/><family val="2"/></font></fonts>` +
       '<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>' +
       '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>' +
       '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
-      '<cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>' +
+      // (of a text file: the formats of `FIELD_FORMATS` after the plain one, in their order)
+      `<cellXfs count="${1 + formats.length}"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>` +
+      formats.map((_, i) => `<xf numFmtId="${164 + i}" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>`).join('') +
+      '</cellXfs>' +
       '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>',
     `${SML_CT}.styles+xml`,
   )
+  addDocProps(pack, props)
   return pack.pack()
 }
 
@@ -194,8 +626,11 @@ export function sheetsToXlsx(sheets: ImportSheet[], decimalComma = false): Promi
  * Builds a one-sheet workbook from rows of text.
  * `decimalComma`: "12,5" is a number (semicolon-separated files from comma-decimal locales).
  */
-export function rowsToXlsx(rows: string[][], sheetName = 'Sheet1', decimalComma = false): Promise<Blob> {
-  return sheetsToXlsx([{ name: sheetName, rows }], decimalComma)
+export function rowsToXlsx(rows: string[][], name = 'Sheet1', decimalComma = false): Promise<Blob> {
+  let sample = ''
+  for (let r = 0; decimalComma && r < rows.length && sample.length < SIGNS_SAMPLE; r++) sample += rows[r].join(';') + '\n'
+  const signs = fieldSigns(decimalComma ? ';' : ',', sample)
+  return sheetsToXlsx([{ name, rows }], signs.decimalComma, undefined, signs)
 }
 
 // ---------------------------------------------------------------- text / Markdown → DOCX
@@ -210,12 +645,15 @@ export interface ImportRun {
   picture?: ImportPicture
   /** a run of a Markdown file: the mark of the constructs it shows (see `Run.mk` of markdown/held) */
   mk?: string
+  /** the mark of a footnote (`text` is not used): its number, the same for each mark of one, and its text */
+  note?: { id: number; paras: ImportPara[] }
   /** the text is what stands for a picture that is not in the document: see docx/away.ts */
   away?: { at: string; alt?: string; linked?: boolean }
 }
 
 /** a PNG / JPEG / GIF / BMP / WebP picture, in the line of text */
 export interface ImportPicture {
+  /** its bytes: pictures of one array (the same object: equal bytes are not looked for) share a part of the document */
   data: Uint8Array
   /** its file extension: 'png', 'jpeg', 'gif', 'bmp', 'webp' */
   ext: string
@@ -264,7 +702,7 @@ export interface ImportPara {
   start?: number
   /** the list the item is one of, when that is known: its items are numbered together, whatever stands between them */
   listId?: object
-  align?: 'left' | 'center' | 'right'
+  align?: 'left' | 'center' | 'right' | 'justify'
   /** block quotes around it: a bar at its left, which says how many */
   quote?: number
   /** how deep in list items a paragraph that is no item itself is (a second paragraph or a code block of one) */
@@ -286,6 +724,10 @@ export interface ImportPara {
 export interface DocxOptions {
   /** Letter landscape instead of portrait */
   landscape?: boolean
+  /** a new document, not one made of a file: its paper, its language, its settings and properties (see blank.ts) */
+  fresh?: Fresh
+  /** the room its tables and pictures are made for, px (else that of a Letter page): text to stand in another document */
+  area?: { w: number; h: number }
 }
 
 /** One paragraph per line. */
@@ -302,8 +744,11 @@ const HL_NAME: Record<string, string> = dict(Object.fromEntries(Object.entries(H
 function rPrXml(set: RunSet = {}, mk?: string, away?: ImportRun['away']): string {
   let x = ''
   if (set.font) x += `<w:rFonts w:ascii="${escAttr(set.font)}" w:hAnsi="${escAttr(set.font)}" w:eastAsia="${escAttr(set.font)}" w:cs="${escAttr(set.font)}"/>`
+  // (said to be off too: in a heading, whose style has them, a run of a web page may be neither)
   if (set.b) x += '<w:b/>'
+  else if (set.b === false) x += '<w:b w:val="0"/>'
   if (set.i) x += '<w:i/>'
+  else if (set.i === false) x += '<w:i w:val="0"/>'
   if (set.strike) x += '<w:strike/>'
   const color = officeHex(set.color)
   if (color) x += `<w:color w:val="${color}"/>`
@@ -313,7 +758,7 @@ function rPrXml(set: RunSet = {}, mk?: string, away?: ImportRun['away']): string
   if (set.u && set.u !== 'none') x += `<w:u w:val="${set.u}"/>`
   const fill = hl ? undefined : officeHex(set.hl)
   if (fill) x += `<w:shd w:val="clear" w:color="auto" w:fill="${fill}"/>`
-  if (set.va) x += `<w:vertAlign w:val="${set.va === 'sup' ? 'superscript' : 'subscript'}"/>`
+  if (set.va) x += `<w:vertAlign w:val="${set.va === 'sup' ? 'superscript' : set.va === 'sub' ? 'subscript' : 'baseline'}"/>`
   if (mk) x += `<oe:mdMark v="${escAttr(mk)}"/>`
   if (away) x += mdPicXml(away)
   return x ? `<w:rPr>${x}</w:rPr>` : ''
@@ -328,6 +773,7 @@ export const mdPicXml = (p: { at: string; alt?: string; linked?: boolean }): str
 
 function runXml(r: ImportRun): string {
   if (r.math) return mathOmml(r.math)
+  if (r.note) return `<w:r>${rPrXml(r.set).replace(/^(<w:rPr>)?/, '<w:rPr><w:rStyle w:val="FootnoteReference"/>').replace(/(<\/w:rPr>)?$/, '</w:rPr>')}<w:footnoteReference w:id="${r.note.id}"/></w:r>`
   let body = ''
   for (const piece of r.text.split(/(\t|\n)/)) {
     if (!piece) continue
@@ -341,20 +787,32 @@ function runXml(r: ImportRun): string {
 /** what the style of a heading of this level (1-6) gives all its text: what a run of it need not say */
 export const headingLook = (level: number) => ({ b: level >= 1 && level <= 4, i: level >= 5 })
 
+/** what a heading of level `n` looks like without anything said of its text */
+export const headingRun = (n: number) => ({ ...headingLook(n), sz: [20, 16, 14, 12, 11, 11][n - 1], color: n <= 2 ? '1F3864' : '2F5496' })
+
 function headingStyles(): string {
-  const sizes = [20, 16, 14, 12, 11, 11]
   let x = ''
-  sizes.forEach((sz, k) => {
+  ;[1, 2, 3, 4, 5, 6].map((n) => headingRun(n).sz).forEach((sz, k) => {
     const n = k + 1
     x +=
       `<w:style w:type="paragraph" w:styleId="Heading${n}"><w:name w:val="heading ${n}"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:uiPriority w:val="9"/><w:qFormat/>` +
       `<w:pPr><w:keepNext/><w:keepLines/><w:spacing w:before="${n <= 2 ? 360 : 240}" w:after="${n <= 2 ? 120 : 80}"/><w:outlineLvl w:val="${k}"/></w:pPr>` +
-      `<w:rPr>${headingLook(n).b ? '<w:b/>' : ''}${headingLook(n).i ? '<w:i/>' : ''}<w:color w:val="${n <= 2 ? '1F3864' : '2F5496'}"/><w:sz w:val="${sz * 2}"/><w:szCs w:val="${sz * 2}"/></w:rPr></w:style>`
+      `<w:rPr>${headingLook(n).b ? '<w:b/>' : ''}${headingLook(n).i ? '<w:i/>' : ''}<w:color w:val="${headingRun(n).color}"/><w:sz w:val="${sz * 2}"/><w:szCs w:val="${sz * 2}"/></w:rPr></w:style>`
   })
   return x
 }
 
-function numberingXml(nums: { kind: 'bullet' | 'number'; start?: number; level?: number }[]): string {
+/** a list of the text: the level of its first item and what that counts from; `more`: the other levels it has items at */
+interface ListNum {
+  kind: 'bullet' | 'number'
+  start?: number
+  level?: number
+  more?: number[]
+  /** it goes on after another list counted there: with a definition of its own, as the lists of one count together */
+  own?: boolean
+}
+
+function numberingXml(nums: ListNum[]): string {
   const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
   const BULLETS = ['•', '◦', '▪']
   const FORMATS = ['decimal', 'lowerLetter', 'lowerRoman']
@@ -368,10 +826,13 @@ function numberingXml(nums: { kind: 'bullet' | 'number'; start?: number; level?:
   let x = `${XML}<w:numbering xmlns:w="${W}">`
   x += `<w:abstractNum w:abstractNumId="0"><w:multiLevelType w:val="hybridMultilevel"/>${lvls('bullet')}</w:abstractNum>`
   x += `<w:abstractNum w:abstractNumId="1"><w:multiLevelType w:val="hybridMultilevel"/>${lvls('number')}</w:abstractNum>`
+  let own = 1
+  for (const n of nums) if (n.own) x += `<w:abstractNum w:abstractNumId="${++own}"><w:multiLevelType w:val="hybridMultilevel"/>${lvls('number')}</w:abstractNum>`
+  own = 1
   // one instance per list, numbered lists restart at 1
-  nums.forEach(({ kind, start, level }, k) => {
-    x += `<w:num w:numId="${k + 1}"><w:abstractNumId w:val="${kind === 'bullet' ? 0 : 1}"/>`
-    if (kind === 'number') x += `<w:lvlOverride w:ilvl="${level ?? 0}"><w:startOverride w:val="${start ?? 1}"/></w:lvlOverride>`
+  nums.forEach(({ kind, start, level = 0, more = [], own: apart }, k) => {
+    x += `<w:num w:numId="${k + 1}"><w:abstractNumId w:val="${kind === 'bullet' ? 0 : apart ? ++own : 1}"/>`
+    if (kind === 'number') for (const l of [level, ...more].sort()) x += `<w:lvlOverride w:ilvl="${l}"><w:startOverride w:val="${l === level ? (start ?? 1) : 1}"/></w:lvlOverride>`
     x += '</w:num>'
   })
   return x + '</w:numbering>'
@@ -423,11 +884,21 @@ class BodyWriter {
   readonly links: string[] = []
   /** pictures (diagrams as SVG text, pictures as bytes): their part names and data */
   readonly media: { name: string; data: string | Uint8Array }[] = []
-  readonly nums: { kind: 'bullet' | 'number'; start?: number; level?: number }[] = []
+  /** the pictures that have a part, and its number: one used many times is written once */
+  private readonly parts = new Map<Uint8Array, number>()
+  /** the drawings written: each has an id of its own, also two of one picture */
+  private drawings = 0
+  readonly nums: ListNum[] = []
+  /** the numbered list that counted last at each level, and when; when each list did */
+  private countedAt: { num: number; turn: number }[] = []
+  private turns = new Map<number, number>()
+  private turn = 0
   /** the number (w:numId) of each list that says which items are its own */
   private readonly listNums = new Map<object, number>()
   /** code paragraph styles by language: their ids */
   readonly codeIds = new Map<string, string>()
+  /** the footnotes its text has a mark of, by their number */
+  readonly notes = new Map<number, ImportPara[]>()
   /** an equation was written (the document declares Office Math) */
   math = false
 
@@ -447,6 +918,19 @@ class BodyWriter {
     return id
   }
 
+  /** told of each `<w:p>` written, in order: the paragraph it is of, null for one the layout of a table needs */
+  onPara?: (p: ImportPara | null) => void
+
+  /** an item of the numbered list `num` at `level` (see `ListNum`) */
+  private counts(num: number, level: number) {
+    const n = this.nums[num - 1]
+    const last = this.turns.get(num)
+    if (level !== (n.level ?? 0) && !n.more?.includes(level)) (n.more ??= []).push(level)
+    if (last !== undefined && this.countedAt.some((x, l) => l <= level && x.num !== num && x.turn > last)) n.own = true
+    this.turns.set(num, ++this.turn)
+    this.countedAt[level] = { num, turn: this.turn }
+  }
+
   /** paragraphs and tables; `width`: the px they are laid out in (a table cell's) */
   blocks(paras: ImportPara[], width = this.areaW): string {
     let prevList: 'bullet' | 'number' | undefined
@@ -457,13 +941,17 @@ class BodyWriter {
       if (p.table) {
         // (a table of no rows is none: Word refuses one; two tables in a row are kept apart, or Word makes them one)
         if (!p.table.rows.length) continue
-        if (table) body += '<w:p><w:pPr><w:spacing w:after="0" w:line="120" w:lineRule="exact"/></w:pPr></w:p>'
+        if (table) {
+          this.onPara?.(null)
+          body += '<w:p><w:pPr><w:spacing w:after="0" w:line="120" w:lineRule="exact"/></w:pPr></w:p>'
+        }
         body += this.table(p.table, width)
         prevList = undefined
         table = true
         continue
       }
       table = false
+      this.onPara?.(p)
       let pPr = ''
       const list = this.rels ? p.list : undefined
       if (p.code !== undefined) pPr += `<w:pStyle w:val="${this.codeId(p.code)}"/>`
@@ -479,6 +967,7 @@ class BodyWriter {
           if (own) this.listNums.set(own, num)
         }
         prevNum = num
+        if (list === 'number') this.counts(num, level)
         pPr += `<w:numPr><w:ilvl w:val="${level}"/><w:numId w:val="${num}"/></w:numPr>`
       }
       prevList = list
@@ -490,12 +979,12 @@ class BodyWriter {
       // (a quote's text stands a step to the right of what is around it; an item's own indent comes from its list)
       const step = list ? 0 : (p.indent ?? 0) * 720 + (p.quote ?? 0) * 360
       if (step) pPr += `<w:ind w:left="${step}"/>`
-      if (p.align) pPr += `<w:jc w:val="${p.align}"/>`
+      if (p.align) pPr += `<w:jc w:val="${p.align === 'justify' ? 'both' : p.align}"/>`
       if (p.mark) pPr += rPrXml(p.mark)
       let runs = ''
       if (p.image && this.rels) {
         this.media.push({ name: `diagram${this.media.length + 1}.svg`, data: p.image.svg })
-        runs += drawingXml(p.image, `rIdM${this.media.length}`, this.media.length, width, this.areaH)
+        runs += drawingXml(p.image, `rIdM${this.media.length}`, ++this.drawings, width, this.areaH)
       }
       for (let i = 0; i < p.runs.length; ) {
         const href = this.rels ? p.runs[i].href : undefined
@@ -522,13 +1011,19 @@ class BodyWriter {
       if (!this.rels) return runXml({ text: r.math.delim + r.math.tex + r.math.delim, set: r.set })
       this.math = true
     }
+    if (r.note) {
+      if (!this.rels) return ''
+      if (!this.notes.has(r.note.id)) this.notes.set(r.note.id, r.note.paras)
+    }
     const pic = r.picture
     if (!pic) return runXml(r)
     if (!this.rels || !PICTURE_TYPES[pic.ext] || !(pic.w > 0) || !(pic.h > 0)) return ''
-    const n = this.media.length + 1
-    const name = `image${n}.${pic.ext}`
-    this.media.push({ name, data: pic.data })
-    return drawingXml(pic, `rIdM${n}`, n, width, this.areaH, 'Picture', name)
+    let n = this.parts.get(pic.data)
+    if (n === undefined) {
+      n = this.media.push({ name: `image${this.media.length + 1}.${pic.ext}`, data: pic.data })
+      this.parts.set(pic.data, n)
+    }
+    return drawingXml(pic, `rIdM${n}`, ++this.drawings, width, this.areaH, 'Picture', this.media[n - 1].name)
   }
 
   /** a table filling `width` px: its cells laid out on a grid (spans merge grid cells) */
@@ -578,23 +1073,39 @@ class BodyWriter {
         const w = grid.slice(col, col + span).reduce((a, b) => a + b, 0)
         let tcPr = `<w:tcW w:w="${w}" w:type="dxa"/>${span > 1 ? `<w:gridSpan w:val="${span}"/>` : ''}`
         // a cell of a row above, spanning down: its continuation
-        if (!cell) x += `<w:tc><w:tcPr>${tcPr}<w:vMerge/></w:tcPr><w:p/></w:tc>`
-        else {
+        if (!cell) {
+          this.onPara?.(null)
+          x += `<w:tc><w:tcPr>${tcPr}<w:vMerge/></w:tcPr><w:p/></w:tc>`
+        } else {
           if ((cell.rowSpan ?? 1) > 1 && r + 1 < placed.length) tcPr += '<w:vMerge w:val="restart"/>'
           const fill = officeHex(cell.fill)
           if (fill) tcPr += `<w:shd w:val="clear" w:color="auto" w:fill="${fill}"/>`
           const inner = this.blocks(cell.paras, Math.max(16, w / TW_PX - 14))
           // a cell ends with a paragraph
+          if (!inner.endsWith('</w:p>')) this.onPara?.(null)
           x += `<w:tc><w:tcPr>${tcPr}</w:tcPr>${inner.endsWith('</w:p>') ? inner : inner + '<w:p/>'}</w:tc>`
         }
         end = col + span
       }
       // a short row: empty cells to the grid's end
+      for (let col = end; col < cols; col++) this.onPara?.(null)
       for (let col = end; col < cols; col++) x += `<w:tc><w:tcPr><w:tcW w:w="${grid[col]}" w:type="dxa"/></w:tcPr><w:p/></w:tc>`
       x += '</w:tr>'
     })
     return x + '</w:tbl>'
   }
+}
+
+/**
+ * The paragraphs of the document `parasToDocx` builds, in order (the order their ids count in): which of `paras` each
+ * is of, null for one of no paragraph of the source.
+ */
+export function paragraphOrder(paras: ImportPara[]): (ImportPara | null)[] {
+  const out: (ImportPara | null)[] = []
+  const writer = new BodyWriter(624, 840, false)
+  writer.onPara = (p) => out.push(p)
+  writer.blocks(paras)
+  return out
 }
 
 /**
@@ -609,32 +1120,74 @@ export function parasXml(paras: ImportPara[], opts: DocxOptions = {}): string {
 export function parasToDocx(paras: ImportPara[], opts: DocxOptions = {}): Promise<Blob> {
   const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
   // the text area in px: 6.5" × 9" (portrait), 9" × 6.5" (landscape)
-  const out = new BodyWriter(opts.landscape ? 864 : 624, opts.landscape ? 600 : 840)
+  const area = opts.area ?? (opts.landscape ? { w: 864, h: 600 } : { w: 624, h: 840 })
+  const out = new BodyWriter(area.w, area.h)
   const body = out.blocks(paras) || '<w:p/>'
+  // (their pictures, links and lists are counted with the body's; a footnote's text has no marks of footnotes)
+  const look = '<w:pStyle w:val="FootnoteText"/>'
+  const mark = '<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteRef/></w:r><w:r><w:t xml:space="preserve"> </w:t></w:r>'
+  const notes = [...out.notes].map(([id, paras]) => {
+    const text = out
+      .blocks(paras)
+      .replace(/<w:pStyle w:val="ListParagraph"\/>/g, look)
+      .replace(/<w:p>(?!<w:pPr><w:pStyle )(<w:pPr>)?/g, (_, pPr) => `<w:p><w:pPr>${look}${pPr ? '' : '</w:pPr>'}`)
+    // (what begins with a list item, a table, a code block has its number on a line above)
+    const p = paras[0]
+    const own = !!p && !p.table && !p.list && !p.heading && !p.rule && !p.image && p.code === undefined && !p.quote
+    return `<w:footnote w:id="${id}">${own ? text.replace('</w:pPr>', `</w:pPr>${mark}`) : `<w:p><w:pPr>${look}</w:pPr>${mark}</w:p>${text}${text && !text.endsWith('</w:p>') ? '<w:p/>' : ''}`}</w:footnote>`
+  }).join('')
   const { links, media, nums, codeIds } = out
   // equations (TeX math): Office Math, with the TeX in attributes Word is told it may ignore
   // (wherever one is: a table cell too)
-  const math = out.math || /<oe:md(Mark|Pic) /.test(body) ? ` xmlns:m="${M_NS}" xmlns:mc="${MC_NS}" xmlns:oe="${OE_NS}" mc:Ignorable="oe"` : ''
-  const sect = `<w:sectPr>${opts.landscape ? '<w:pgSz w:w="15840" w:h="12240" w:orient="landscape"/>' : '<w:pgSz w:w="12240" w:h="15840"/>'}<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>`
+  const spaces = (xml: string) => (/<(?:oe|m):/.test(xml) ? ` xmlns:m="${M_NS}" xmlns:mc="${MC_NS}" xmlns:oe="${OE_NS}" mc:Ignorable="oe"` : '')
+  const { fresh } = opts
+  const sect = `<w:sectPr>${fresh ? `<w:pgSz w:w="${fresh.page[0]}" w:h="${fresh.page[1]}"/>` : opts.landscape ? '<w:pgSz w:w="15840" w:h="12240" w:orient="landscape"/>' : '<w:pgSz w:w="12240" w:h="15840"/>'}<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>`
   const styles =
-    `${XML}<w:styles xmlns:w="${W}"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="Calibri" w:cs="Calibri"/><w:sz w:val="22"/><w:szCs w:val="22"/><w:lang w:val="en-US"/></w:rPr></w:rPrDefault>` +
+    `${XML}<w:styles xmlns:w="${W}"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="Calibri" w:cs="Calibri"/><w:sz w:val="22"/><w:szCs w:val="22"/><w:lang ${fresh?.lang ?? 'w:val="en-US"'}/></w:rPr></w:rPrDefault>` +
     '<w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="259" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults>' +
     '<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/></w:style>' +
     headingStyles() +
     '<w:style w:type="paragraph" w:styleId="ListParagraph"><w:name w:val="List Paragraph"/><w:basedOn w:val="Normal"/><w:uiPriority w:val="34"/><w:qFormat/><w:pPr><w:spacing w:after="40"/><w:ind w:left="720"/><w:contextualSpacing/></w:pPr></w:style>' +
     '<w:style w:type="character" w:default="1" w:styleId="DefaultParagraphFont"><w:name w:val="Default Paragraph Font"/><w:uiPriority w:val="1"/><w:semiHidden/></w:style>' +
     codeStylesXml(codeIds) +
+    (notes
+      ? '<w:style w:type="paragraph" w:styleId="FootnoteText"><w:name w:val="footnote text"/><w:basedOn w:val="Normal"/><w:uiPriority w:val="99"/><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:rPr><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr></w:style>' +
+        '<w:style w:type="character" w:styleId="FootnoteReference"><w:name w:val="footnote reference"/><w:uiPriority w:val="99"/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style>'
+      : '') +
     '</w:styles>'
-  const rels =
-    `${XML}<Relationships xmlns="${PKG_REL}"><Relationship Id="rId1" Type="${REL}/styles" Target="styles.xml"/><Relationship Id="rId2" Type="${REL}/numbering" Target="numbering.xml"/>` +
-    links.map((u, k) => `<Relationship Id="rIdL${k + 1}" Type="${REL}/hyperlink" Target="${escAttr(u)}" TargetMode="External"/>`).join('') +
-    media.map((m, k) => `<Relationship Id="rIdM${k + 1}" Type="${REL}/image" Target="media/${m.name}"/>`).join('') +
-    '</Relationships>'
+  /** the relationships of a part: the links and pictures it names, after `first` */
+  const relsXml = (part: string, first: string) => {
+    const named = new Set([...part.matchAll(/ r:(?:id|embed|link)="([^"]+)"/g)].map((m) => m[1]))
+    return (
+      `${XML}<Relationships xmlns="${PKG_REL}">${first}` +
+      links.map((u, k) => (named.has(`rIdL${k + 1}`) ? `<Relationship Id="rIdL${k + 1}" Type="${REL}/hyperlink" Target="${escAttr(u)}" TargetMode="External"/>` : '')).join('') +
+      media.map((m, k) => (named.has(`rIdM${k + 1}`) ? `<Relationship Id="rIdM${k + 1}" Type="${REL}/image" Target="media/${m.name}"/>` : '')).join('') +
+      '</Relationships>'
+    )
+  }
+  const rels = relsXml(
+    body,
+    `<Relationship Id="rId1" Type="${REL}/styles" Target="styles.xml"/><Relationship Id="rId2" Type="${REL}/numbering" Target="numbering.xml"/>` + (fresh ? `<Relationship Id="rId3" Type="${REL}/settings" Target="settings.xml"/>` : '') + (notes ? `<Relationship Id="rId4" Type="${REL}/footnotes" Target="footnotes.xml"/>` : ''),
+  )
   const pack = new OoxmlPack('word/document.xml', DOCX_MIME)
-  pack.add('word/document.xml', `${XML}<w:document xmlns:w="${W}" xmlns:r="${REL}"${math}><w:body>${body}${sect}</w:body></w:document>`)
+  pack.add('word/document.xml', `${XML}<w:document xmlns:w="${W}" xmlns:r="${REL}"${spaces(body)}><w:body>${body}${sect}</w:body></w:document>`)
   pack.add('word/_rels/document.xml.rels', rels)
   pack.add('word/styles.xml', styles, `${WML_CT}.styles+xml`)
   pack.add('word/numbering.xml', numberingXml(nums), `${WML_CT}.numbering+xml`)
+  if (notes) {
+    pack.add('word/footnotes.xml', wmlNotesXml('footnote', notes, `xmlns:w="${W}" xmlns:r="${REL}"${spaces(notes)}`), `${WML_CT}.footnotes+xml`)
+    pack.add('word/_rels/footnotes.xml.rels', relsXml(notes, ''))
+  }
+  if (fresh) {
+    // (what Word 2013 and later write in theirs: without it a document opens in compatibility mode)
+    const compat = [['compatibilityMode', 15], ['overrideTableStyleFontSizeAndJustification', 1], ['enableOpenTypeFeatures', 1], ['doNotFlipMirrorIndents', 1], ['differentiateMultirowTableHeaders', 1]]
+    pack.add(
+      'word/settings.xml',
+      `${XML}<w:settings xmlns:w="${W}"><w:characterSpacingControl w:val="doNotCompress"/><w:compat>${compat.map(([k, v]) => `<w:compatSetting w:name="${k}" w:uri="http://schemas.microsoft.com/office/word" w:val="${v}"/>`).join('')}</w:compat></w:settings>`,
+      `${WML_CT}.settings+xml`,
+    )
+    addDocProps(pack, fresh.props)
+  }
   for (const m of media) pack.addMedia(`word/media/${m.name}`, m.data)
   return pack.pack()
 }
@@ -673,8 +1226,9 @@ const lvl = (n: number, sz: number, bullet: boolean) =>
   (bullet ? '<a:buFont typeface="Arial"/><a:buChar char="•"/>' : '<a:buNone/>') +
   `<a:defRPr sz="${sz}" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mn-lt"/></a:defRPr></a:lvl${n}pPr>`
 
-/** One empty title slide, 16:9, Office theme; layouts: title, title and content, blank. */
-export function blankPptx(): Promise<Blob> {
+/** One empty title slide, 16:9, Office theme; layouts: title, title and content, blank. `fresh`: a new one (see blank.ts), its texts in the language `lang` */
+export function blankPptx(fresh?: { lang: string; props: DocProps }): Promise<Blob> {
+  const own = (xml: string) => (fresh ? xml.replaceAll('lang="en-US"', `lang="${escAttr(fresh.lang)}"`) : xml)
   const W = 12192000
   const H = 6858000
   const pack = new OoxmlPack('ppt/presentation.xml', `${PML_CT}.presentation`)
@@ -683,7 +1237,7 @@ export function blankPptx(): Promise<Blob> {
   master.rel('theme', '../theme/theme1.xml')
   pack.addPart(
     master,
-    pmlMasterXml({
+    own(pmlMasterXml({
       bg: '<p:bg><p:bgRef idx="1001"><a:schemeClr val="bg1"/></p:bgRef></p:bg>',
       shapes:
         ph(2, 'Title Placeholder 1', 'title', null, [838200, 365125, 10515600, 1325563], '<a:bodyPr anchor="ctr"/><a:lstStyle/><a:p><a:endParaRPr lang="en-US"/></a:p>') +
@@ -693,7 +1247,7 @@ export function blankPptx(): Promise<Blob> {
         '<p:txStyles><p:titleStyle><a:lvl1pPr algn="l"><a:buNone/><a:defRPr sz="4400" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill><a:latin typeface="+mj-lt"/></a:defRPr></a:lvl1pPr></p:titleStyle>' +
         `<p:bodyStyle>${lvl(1, 2800, true)}${lvl(2, 2400, true)}${lvl(3, 2000, true)}${lvl(4, 1800, true)}${lvl(5, 1800, true)}</p:bodyStyle>` +
         `<p:otherStyle>${lvl(1, 1800, false)}</p:otherStyle></p:txStyles>`,
-    }),
+    })),
     `${PML_CT}.slideMaster+xml`,
     true,
   )
@@ -706,16 +1260,17 @@ export function blankPptx(): Promise<Blob> {
   layouts.forEach(([type, name, shapes], i) => {
     const lp = new Part(`ppt/slideLayouts/slideLayout${i + 1}.xml`)
     lp.rel('slideMaster', '../slideMasters/slideMaster1.xml')
-    pack.addPart(lp, pmlLayoutXml(shapes, { type, name }), `${PML_CT}.slideLayout+xml`, true)
+    pack.addPart(lp, own(pmlLayoutXml(shapes, { type, name })), `${PML_CT}.slideLayout+xml`, true)
   })
   const slide = new Part('ppt/slides/slide1.xml')
   slide.rel('slideLayout', '../slideLayouts/slideLayout1.xml')
-  pack.addPart(slide, pmlSlideXml(ph(2, 'Title 1', 'ctrTitle', null) + ph(3, 'Subtitle 2', 'subTitle', 1)), `${PML_CT}.slide+xml`, true)
+  pack.addPart(slide, own(pmlSlideXml(ph(2, 'Title 1', 'ctrTitle', null) + ph(3, 'Subtitle 2', 'subTitle', 1))), `${PML_CT}.slide+xml`, true)
   pack.add('ppt/theme/theme1.xml', THEME, THEME_CT)
   const pres = new Part('ppt/presentation.xml')
   const mRid = pres.rel('slideMaster', 'slideMasters/slideMaster1.xml')
   const sRid = pres.rel('slide', 'slides/slide1.xml')
   pres.rel('theme', 'theme/theme1.xml')
   pack.addMain(pres, pmlPresentationXml({ masterIds: `<p:sldMasterId id="2147483648" r:id="${mRid}"/>`, sldIds: `<p:sldId id="256" r:id="${sRid}"/>`, cx: W, cy: H }))
+  addDocProps(pack, fresh?.props)
   return pack.pack()
 }

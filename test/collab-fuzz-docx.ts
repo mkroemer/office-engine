@@ -12,6 +12,7 @@
  * no other action touches; it must be there once, unless its author undid since or someone rejected changes.
  */
 import { DocumentClient } from '../src/core/worker/client'
+import { bareDocx } from './docx-builder'
 import { decode, encode } from '../src/collab/codec'
 import { compact } from '../src/collab/compact'
 import type { Snapshot } from '../src/collab/protocol'
@@ -60,7 +61,72 @@ function touchable(st: DocxHost['st'], join = false): [Paragraph, number][] {
 /** the paragraphs, those of tables' cells included */
 const flat = (blocks: Block[]): Paragraph[] => blocks.flatMap((b) => (b.t === 'p' ? [b] : b.t === 'tbl' ? b.rows.flatMap((r) => r.cells.flatMap((c) => flat(c.blocks))) : []))
 
+// ------------------------------------------------------------------------------------------------ `moves`: tracked moves
+// A variant of the driver's: two tracked moves, one of whole paragraphs and one within them, whose text is in capitals
+// that no action types. Whatever is reviewed, typed, split, joined and undone, each capital stands once in the document
+// as it would be with every change left accepted, and once as with every change rejected (at most once after a deletion).
+
+const MOVED = ['QXVKZJ', 'WGHMBF']
+const AT = 'w:author="Alice" w:date="2026-12-24T09:00:00Z"'
+
+/** `plain`: the same with ordinary tracked changes between bookmarks, and no move */
+function movesBase(plain = false): Promise<Blob> {
+  let id = 100
+  const run = (t: string) => `<w:r><w:t xml:space="preserve">${t}</w:t></w:r>`
+  const p = (x: string, pPr = '') => `<w:p>${pPr}${x}</w:p>`
+  const range = (dir: 'From' | 'To', name: string, x: string) => {
+    const [r, c] = [++id, ++id]
+    const gone = dir === 'From'
+    if (plain) return `<w:bookmarkStart w:id="${r}" w:name="b${r}"/><w:${gone ? 'del' : 'ins'} w:id="${c}" ${AT}>${gone ? run(x).replace(/w:t\b/g, 'w:delText') : run(x)}</w:${gone ? 'del' : 'ins'}><w:bookmarkEnd w:id="${r}"/>`
+    return `<w:move${dir}RangeStart w:id="${r}" ${AT} w:name="${name}"/><w:move${dir} w:id="${c}" ${AT}>${run(x)}</w:move${dir}><w:move${dir}RangeEnd w:id="${r}"/>`
+  }
+  // (as Word writes a paragraph moved whole: the range ends after it, so that its mark is in it)
+  const whole = (dir: 'From' | 'To') => p(range(dir, 'one', MOVED[0]), `<w:pPr><w:rPr><w:${plain ? (dir === 'From' ? 'del' : 'ins') : `move${dir}`} w:id="${++id}" ${AT}/></w:rPr></w:pPr>`).replace(/(<w:move(?:From|To)RangeEnd [^>]*\/>)<\/w:p>$/, '</w:p>$1')
+  const inline = (dir: 'From' | 'To', a: string, b: string) => p(run(a) + range(dir, 'two', MOVED[1]) + run(b))
+  return bareDocx(p(run('zero')) + whole('From') + p(run('one two')) + inline('From', 'left ', ' right') + whole('To') + p(run('mid')) + inline('To', 'here ', ' there') + p(run('tail')))
+}
+
+function movesGen(rng: Rng, g: GenState): Action {
+  const fams: [string, number][] = [
+    ['move', 12],
+    // (`review`: all that the editor reaches, at once; `all`: the command *Accept all* / *Reject all*)
+    ['review', 1],
+    ['all', 2],
+    ['type', 8],
+    ['enter', 6],
+    ['join', 6],
+    ['del', 2],
+    ['undo', 9],
+    ['redo', 5],
+  ]
+  // (deletions in one seed of three: in the others the moved text must be there, not just not doubled)
+  const fam = fams[rng.weighted(fams.map(([f, w]) => (f === 'del' && g.seed % 3 ? 0 : w)))][0]
+  const n = ++g.uid
+  const p = rng.int(1000)
+  const o = rng.int(1000)
+  // (who deleted undoes nothing: an undone deletion brings the text back, reviewed meanwhile or not)
+  if ((fam === 'undo' || fam === 'redo') && g.deleted?.includes(g.who)) return { fam: 'type', p, o, text: `t${n}` }
+  if (fam === 'type') return { fam, p, o, text: `t${n}` }
+  if (fam === 'del') return { fam, p, o, len: rng.range(1, 6) }
+  if (fam === 'move') return { fam, p, o, accept: rng.chance(0.5) }
+  if (fam === 'review' || fam === 'all') return { fam, accept: rng.chance(0.5) }
+  if (fam === 'undo' || fam === 'redo') return { fam }
+  return { fam, p, o }
+}
+
+/** how often each capital stands, with every change that is left accepted and with every one rejected */
+function movedText(st: DocxHost['st']): string[] {
+  return [true, false].map((accepted) => {
+    const text = flat(st.blocks)
+      .flatMap((p) => p.runs)
+      .map((r) => (r.t !== 'text' ? '' : accepted ? (r.tc?.k === 'del' ? '' : r.text) : r.tc?.k === 'ins' ? '' : r.text))
+      .join('')
+    return [...MOVED.join('')].map((c) => text.split(c).length - 1).join('')
+  })
+}
+
 function docxGen(rng: Rng, g: GenState): Action | null {
+  if (g.variant === 'moves' || g.variant === 'plain') return movesGen(rng, g)
   const fams: [string, number][] = [
     ['type', 16],
     ['del', 6],
@@ -251,6 +317,26 @@ async function docxRun(ctx: Ctx, rep: Replica, a: Action): Promise<string> {
     case 'track':
       ed.setTracking(!ed.tracking)
       return `tracking ${ed.tracking ? 'on' : 'off'}`
+    case 'move': {
+      // (in the `plain` file, which has no move, any tracked change)
+      const moved = (r: Paragraph['runs'][number]) => 'tc' in r && !!r.tc && (ctx.data.plain === true || !!(r.tc as { mv?: boolean }).mv)
+      const halves = st.blocks.flatMap((b, i) => (b.t === 'p' && b.runs.some(moved) ? [i] : []))
+      if (!halves.length) return 'move: none left'
+      const bi = halves[(a.p as number) % halves.length]
+      const runs = (st.blocks[bi] as Paragraph).runs as RRun[]
+      let at = 0
+      for (const r of runs) {
+        if (moved(r as Paragraph['runs'][number])) break
+        at += r.text?.length ?? 1
+      }
+      ed.input.lastSel = caret(String(bi), at + 1)
+      const n = ed.review(a.accept as boolean, false)
+      return `${a.accept ? 'accept' : 'reject'} the move at block ${bi} (${n})`
+    }
+    case 'all': {
+      const r = await ed.reviewAll(a.accept as boolean)
+      return `${a.accept ? 'accept' : 'reject'} all by the command (${r.done}, ${r.left} left)`
+    }
     case 'review': {
       const n = ed.review(a.accept as boolean, true)
       return `${a.accept ? 'accept' : 'reject'} all (${n})`
@@ -388,7 +474,7 @@ async function docxExtra(ctx: Ctx): Promise<string[]> {
  */
 async function snapshotCheck(ctx: Ctx, digest: string | null, view: string[]): Promise<string[]> {
   const log = ctx.hub.rooms.get('room')?.log ?? []
-  const base = await docxDriver.base()
+  const base = ctx.base
   const half = log[Math.floor(log.length / 2)]?.seq ?? 0
   const first = await DocumentClient.open(base, { worker: false })
   const next = await DocumentClient.open(base, { worker: false })
@@ -423,6 +509,11 @@ async function snapshotCheck(ctx: Ctx, digest: string | null, view: string[]): P
 }
 
 async function docxLoss(ctx: Ctx, rep: Replica, g: GenLog): Promise<string[]> {
+  if (g.variant === 'moves' || g.variant === 'plain') {
+    const want = g.deleted?.length ? /^[01]+$/ : /^1+$/
+    const got = movedText(host(rep).st)
+    return got.every((x) => want.test(x)) ? [] : [`the moved text ${MOVED.join(' ')} stands ${got.join(' (accepted) / ')} (rejected) times, letter by letter`]
+  }
   if (g.slideStructure) return []
   const texts = flat(host(rep).st.blocks).map((p) => runsText(p.runs as RRun[]))
   const out: string[] = []
@@ -435,9 +526,14 @@ async function docxLoss(ctx: Ctx, rep: Replica, g: GenLog): Promise<string[]> {
 }
 
 export const docxDriver: Driver = {
-  base: async () => Bun.file(`${import.meta.dir}/../playground/public/samples/sample.docx`) as unknown as Blob,
+  base: async (variant) => (variant === 'moves' || variant === 'plain' ? movesBase(variant === 'plain') : (Bun.file(`${import.meta.dir}/../playground/public/samples/sample.docx`) as unknown as Blob)),
   async prepare(client: DocumentClient) {
-    await docxHost(client)
+    let meta: Parameters<DocxHost['editor']['movesRead']>[0] | undefined
+    const off = client.on('docx:meta', (m) => (meta = m))
+    const { editor } = await docxHost(client)
+    off()
+    // (as the view gives the editor the document's moves)
+    if (meta) editor.movesRead(meta)
   },
   gen: docxGen,
   run: docxRun,

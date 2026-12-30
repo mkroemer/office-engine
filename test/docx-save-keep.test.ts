@@ -405,8 +405,11 @@ describe('what an edited paragraph is written as is what the format allows', () 
     const client = await DocumentClient.open(typeof body === 'string' ? await bareDocx(body, parts) : body, { worker: false })
     const st: DocState = { blocks: [], heights: new WeakMap(), dirty: new Set(), frontier: 0 }
     client.on('docx:blocks', (b) => st.blocks.push(...b))
+    let meta: any
+    client.on('docx:meta', (m) => (meta = m))
     await client.call('docx.start')
     const ed = new DocxEditor(client, st, () => {})
+    ed.movesRead(meta)
     let at: Sel | null = null
     ed.input.sel = () => at
     ed.input.readSel = () => null

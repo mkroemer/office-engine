@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import type { FilterValues } from '../../core/xlsx/types'
 import { useDismiss } from '../edit/Toolbar'
-import { useStrings } from '../strings'
+import { langOf, useStrings } from '../strings'
 
 /** the width of the list of a filter column */
 export const FILTER_CARD_W = 260
@@ -37,7 +37,8 @@ export function FilterCard(props: {
     setOff(new Set(shown ? data.values.filter((v) => !shown.has(v.toLowerCase())) : []))
     search.current?.focus()
   }, [data])
-  const label = (v: string) => v || t.xlsx.filterBlanks
+  const names = useMemo(() => new Map(data?.labels?.map((x, i) => [data.values[i], x])), [data])
+  const label = (v: string) => (names.get(v) ?? v) || t.xlsx.filterBlanks
   const found = useMemo(() => {
     const all = data?.values ?? []
     const needle = q.trim().toLowerCase()
@@ -106,26 +107,26 @@ export function FilterCard(props: {
         }
       }}
     >
-      <input ref={search} className="de-filtercard-search" type="search" value={q} placeholder={t.xlsx.filterSearch} aria-label={t.xlsx.filterSearch} onChange={(e) => setQ(e.target.value)} />
+      <input ref={search} lang={langOf(t)} className="de-filtercard-search" type="search" value={q} placeholder={t.xlsx.filterSearch} aria-label={t.xlsx.filterSearch} onChange={(e) => setQ(e.target.value)} />
       <div className="de-filtercard-list" role="group" aria-busy={!data}>
         {data && found.length > 0 && (
           <label className="de-filtercard-item">
             <input ref={all} type="checkbox" checked={on.length === found.length} onChange={(e) => set(found, e.target.checked)} />
-            <span>{t.xlsx.filterSelectAll}</span>
+            <span lang={langOf(t)}>{t.xlsx.filterSelectAll}</span>
           </label>
         )}
         {found.slice(0, SHOWN_MAX).map((v) => (
-          <label key={v} className="de-filtercard-item" title={label(v)}>
+          <label key={v} className="de-filtercard-item" lang={(names.get(v) ?? v) ? undefined : langOf(t)} title={label(v)}>
             <input type="checkbox" checked={!off.has(v)} onChange={(e) => set([v], e.target.checked)} />
             <span>{label(v)}</span>
           </label>
         ))}
-        {data && !found.length && <div className="de-filtercard-note">{t.xlsx.filterNoMatch}</div>}
-        {found.length > SHOWN_MAX && <div className="de-filtercard-note">{t.xlsx.filterMore(found.length - SHOWN_MAX, t.locale)}</div>}
-        {data?.capped && <div className="de-filtercard-note">{t.xlsx.filterCapped(data.values.length, t.locale)}</div>}
+        {data && !found.length && <div className="de-filtercard-note" lang={langOf(t)}>{t.xlsx.filterNoMatch}</div>}
+        {found.length > SHOWN_MAX && <div className="de-filtercard-note" lang={langOf(t)}>{t.xlsx.filterMore(found.length - SHOWN_MAX, t.locale)}</div>}
+        {data?.capped && <div className="de-filtercard-note" lang={langOf(t)}>{t.xlsx.filterCapped(data.values.length, t.locale)}</div>}
       </div>
-      {data?.other && <div className="de-filtercard-note">{t.xlsx.filterOther}</div>}
-      <div className="de-filtercard-btns">
+      {data?.other && <div className="de-filtercard-note" lang={langOf(t)}>{t.xlsx.filterOther}</div>}
+      <div className="de-filtercard-btns" lang={langOf(t)}>
         <button type="button" className="de-btn" onClick={props.onClose}>
           {t.common.cancel}
         </button>

@@ -58,6 +58,8 @@ export interface Section {
   center?: boolean
   /** a rule between the columns (Graphviz record fields side by side) */
   grid?: boolean
+  /** the side each cell is put to, by row and column, where one is told (Graphviz `\l`, `\r`) */
+  align?: ('l' | 'c' | 'r' | undefined)[][]
 }
 
 export interface GNode {
@@ -67,6 +69,10 @@ export interface GNode {
   style?: NodeStyle
   sections?: Section[]
   cluster?: string
+  /** the side of each line of the label, when not all are centered (such a label is not wrapped) */
+  align?: ('l' | 'c' | 'r')[]
+  /** a text beside the node (Graphviz `xlabel`) */
+  xlabel?: string
 }
 
 export interface GEdge {
@@ -81,6 +87,10 @@ export interface GEdge {
   tailLabel?: string
   color?: string
   sw?: number
+  /** false: the edge does not rank its ends (Graphviz `constraint=false`) */
+  constraint?: boolean
+  /** 0: the edge does not pull its ends together (Graphviz `weight=0`) */
+  weight?: number
 }
 
 export interface GCluster {
@@ -103,6 +113,8 @@ export interface Rendered {
   svg: string
   w: number
   h: number
+  /** the lines of the source that are not in the picture, as it says itself */
+  note?: string
 }
 
 export const MAX_NODES = 3000
@@ -118,6 +130,10 @@ export class GraphBuilder {
   readonly g: Graph
   private byId = new Map<string, GNode>()
   private clusterIds = new Map<string, GCluster>()
+  /** of a composite state that `--` parts: how many regions it has */
+  private regions = new Map<string, number>()
+  /** how many nodes there were when each cluster began: its place among them, should it become one */
+  private began = new Map<string, number>()
 
   constructor(dir: Dir = 'TB', private defShape: Shape = 'rect') {
     this.g = { dir, nodes: [], edges: [], clusters: [] }
@@ -155,6 +171,7 @@ export class GraphBuilder {
       c = { id, label, parent }
       this.clusterIds.set(id, c)
       this.g.clusters.push(c)
+      this.began.set(id, this.g.nodes.length)
     } else if (label) c.label = label
     // a node of that name (mentioned before) is the cluster
     const n = this.byId.get(id)
@@ -163,6 +180,41 @@ export class GraphBuilder {
       this.g.nodes.splice(this.g.nodes.indexOf(n), 1)
     }
     return c
+  }
+
+  /** `--` in a composite state: what it holds so far is its first region, what follows the next, each a box of its own */
+  part(c: string) {
+    const box = (n: number) => {
+      const id = `${c}\u0000${n}`
+      this.cluster(id, '', c).style = { fill: 'none', dash: '6 4' }
+      return id
+    }
+    let n = this.regions.get(c)
+    if (!n) {
+      const first = box((n = 1))
+      for (const node of this.g.nodes) if (node.cluster === c) node.cluster = first
+      for (const k of this.g.clusters) if (k.parent === c && k.id !== first) k.parent = first
+    }
+    box(n + 1)
+    this.regions.set(c, n + 1)
+  }
+
+  /** what a new state of the composite state `c` is in: `c`, or the last region of it */
+  inside(c: string | undefined): string | undefined {
+    const n = c === undefined ? undefined : this.regions.get(c)
+    return n ? `${c}\u0000${n}` : c
+  }
+
+  /** a cluster nothing is in becomes a node of its name and label */
+  dissolve(id: string, shape: Shape) {
+    const c = this.clusterIds.get(id)
+    if (!c || this.g.nodes.some((n) => n.cluster === id) || this.g.clusters.some((k) => k.parent === id)) return
+    this.clusterIds.delete(id)
+    this.g.clusters.splice(this.g.clusters.indexOf(c), 1)
+    const n = this.node(id, { label: c.label, shape }, c.parent)
+    if (c.style) n.style = c.style
+    // (where it was declared, not after all the others: the later declared are dissolved first)
+    this.g.nodes.splice(Math.min(this.began.get(id)!, this.g.nodes.length - 1), 0, this.g.nodes.pop()!)
   }
 
   isCluster(id: string) {
@@ -195,7 +247,7 @@ function sectionSize(s: Section): { w: number; h: number; cols: number[] } {
 }
 
 function nodeBox(n: GNode, dir: Dir): Box {
-  const text = n.shape === 'none' || n.label === '' ? lines(n.label) : wrap(lines(n.label), 260, SIZE, n.style?.bold)
+  const text = n.shape === 'none' || n.label === '' || n.align ? lines(n.label) : wrap(lines(n.label), 260, SIZE, n.style?.bold)
   const t = n.label === '' ? { w: 0, h: 0 } : measure(text, SIZE, n.style?.bold)
   const across = dir === 'TB' || dir === 'BT'
   if (n.sections?.length) {
@@ -275,7 +327,17 @@ function drawNode(svg: Svg, n: GNode, b: Box, cx: number, cy: number) {
   const y = cy - h / 2
   const p = nodePaint(n)
   const color = n.style?.color ?? THEME.ink
-  const txt = (tx = cx, ty = cy) => svg.text(tx, ty, b.text, { anchor: 'middle', color, bold: n.style?.bold, italic: n.style?.italic })
+  const txt = (tx = cx, ty = cy) => {
+    const o = { color, bold: n.style?.bold, italic: n.style?.italic }
+    if (!n.align) return svg.text(tx, ty, b.text, { anchor: 'middle', ...o })
+    // lines put to a side of the block the longest of them makes
+    const half = measure(b.text, SIZE, n.style?.bold).w / 2
+    b.text.forEach((l, k) => {
+      const side = n.align![k]
+      svg.text(side === 'l' ? tx - half : side === 'r' ? tx + half : tx, ty + (k - (b.text.length - 1) / 2) * LH, l, { anchor: side === 'l' ? 'start' : side === 'r' ? 'end' : 'middle', ...o })
+    })
+    return svg
+  }
   const poly = (pts: [number, number][]) => svg.poly(pts, p)
   switch (n.shape) {
     case 'start':
@@ -469,14 +531,17 @@ function drawSections(svg: Svg, n: GNode, x: number, y: number, w: number) {
     const lh = lineHeight(SMALL)
     s.rows.forEach((row, r) => {
       const ty = top + 5 + r * lh + lh / 2
+      const look = { size: SMALL, bold: s.bold, italic: s.italic, color: n.style?.color }
       if (s.center || (row.length === 1 && k === 0)) {
-        svg.text(x + w / 2, ty, row.join(' '), { anchor: 'middle', size: SMALL, bold: s.bold, italic: s.italic, color: n.style?.color })
+        const side = s.align?.[r]?.[0]
+        svg.text(side === 'l' ? x + PX : side === 'r' ? x + w - PX : x + w / 2, ty, row.join(' '), { anchor: side === 'l' ? 'start' : side === 'r' ? 'end' : 'middle', ...look })
         return
       }
       let cx = x + PX
       row.forEach((c, j) => {
         if (s.grid && j && r === 0) svg.line(cx - 6, top, cx - 6, top + ss[k].h, { stroke: p.stroke, sw: 1 })
-        svg.text(cx, ty, c, { size: SMALL, bold: s.bold, italic: s.italic, color: n.style?.color })
+        if (s.align?.[r]?.[j] === 'r') svg.text(cx + ss[k].cols[j], ty, c, { ...look, anchor: 'end' })
+        else svg.text(cx, ty, c, look)
         cx += ss[k].cols[j] + 12
       })
     })
@@ -615,7 +680,10 @@ export function renderGraph(g: Graph): Rendered {
     const b = boxes[k]
     const c = n.cluster !== undefined ? clusterIdx.get(n.cluster) ?? -1 : -1
     const spread = !!n.sections?.length || SPREAD.has(n.shape)
-    return across ? { w: b.w, h: b.h, cluster: c, loop: loops.get(k), spread } : { w: b.h, h: b.w, cluster: c, loop: loops.get(k), spread }
+    // room after the node in its rank for its self loops and for the text beside it
+    const x = n.xlabel ? measure(lines(n.xlabel), SMALL) : undefined
+    const loop = x ? (loops.get(k) ?? 0) + (across ? x.w : x.h) + 6 : loops.get(k)
+    return across ? { w: b.w, h: b.h, cluster: c, loop, spread } : { w: b.h, h: b.w, cluster: c, loop, spread }
   })
   const ledges: LEdge[] = edges.map(({ e, v, w }) => {
     const l = lab(e.label)
@@ -624,7 +692,8 @@ export function renderGraph(g: Graph): Rendered {
       v,
       w,
       minlen: (e.minlen ?? 1) * (labelled ? 2 : 1),
-      weight: 1,
+      weight: e.weight ?? 1,
+      free: e.constraint === false,
       label: pad ? (across ? pad : { w: pad.h, h: pad.w }) : undefined,
     }
   })
@@ -655,7 +724,7 @@ export function renderGraph(g: Graph): Rendered {
     return { x: q.x + MARGIN, y: q.y + MARGIN + titleH }
   }
   let W = (across ? LW : LH2) + 2 * MARGIN
-  const H = (across ? LH2 : LW) + 2 * MARGIN + titleH
+  let H = (across ? LH2 : LW) + 2 * MARGIN + titleH
 
   // clusters, outermost first
   const depth = (k: number) => {
@@ -781,8 +850,29 @@ export function renderGraph(g: Graph): Rendered {
     drawNode(svg, n, boxes[k], c.x, c.y)
   })
 
+  // texts beside nodes, after the node along its rank (and after its self loops): above its middle where the ranks go
+  // down, under it where they go across
+  g.nodes.forEach((n, k) => {
+    if (!n.xlabel || n.style?.hidden) return
+    const c = tr(out.nodes[k])
+    const b = boxes[k]
+    const text = lines(n.xlabel)
+    const m = measure(text, SMALL)
+    const past = loops.get(k) ?? 0
+    const x = across ? c.x + b.w / 2 + 4 + past : c.x
+    const y = across ? c.y - b.h / 2 : c.y + b.h / 2 + 4 + past + m.h / 2
+    svg.text(x, y, text, { anchor: across ? 'start' : 'middle', size: SMALL, color: THEME.ink })
+    W = Math.max(W, (across ? x + m.w : x + m.w / 2) + MARGIN)
+    H = Math.max(H, y + m.h / 2 + MARGIN)
+  })
+
   for (const l of labels) {
     const m = measure(l.text, SMALL)
+    if (l.plain) {
+      // (a text at the end of a line stays within the picture, which widens for it)
+      l.p.x = Math.max(l.p.x, m.w / 2 + 2)
+      W = Math.max(W, l.p.x + m.w / 2 + 2)
+    }
     if (!l.plain) svg.rect(l.p.x - m.w / 2 - 3, l.p.y - m.h / 2 - 1, m.w + 6, m.h + 2, { fill: THEME.label, opacity: 0.92 }, 2)
     svg.text(l.p.x, l.p.y, l.text, { anchor: 'middle', size: SMALL, color: l.color ?? THEME.ink })
   }

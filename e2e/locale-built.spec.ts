@@ -226,10 +226,11 @@ describe('built package localization', () => {
     await v.clickCell('A1')
     await v.page.keyboard.press('ControlOrMeta+a')
     await v.page.evaluate(() => {
-      Object.defineProperty(navigator.clipboard, 'writeText', {
-        configurable: true,
-        value: async () => { throw new DOMException('Clipboard denied', 'NotAllowedError') },
-      })
+      for (const write of ['write', 'writeText'])
+        Object.defineProperty(navigator.clipboard, write, {
+          configurable: true,
+          value: async () => { throw new DOMException('Clipboard denied', 'NotAllowedError') },
+        })
       const data = new DataTransfer()
       document.activeElement!.dispatchEvent(new ClipboardEvent('copy', { clipboardData: data, bubbles: true, cancelable: true }))
     })

@@ -2,6 +2,10 @@
 import { escAttr } from '../../raw'
 import { pPrDiff, rPrDiff, rPrOwn, type Chp, type Pap, type Tables } from './props'
 import { dict } from '../../dict'
+import { overStyles, TOGGLES } from '../../docx/toggle'
+
+/** the toggle properties as they are called here */
+const TOGGLED = [...TOGGLES, 'scaps', 'outl', 'shad', 'embo', 'impr', 'v']
 
 export interface StyleDef {
   num: number
@@ -72,9 +76,16 @@ export class RtfStyles {
     this.runCache.clear()
   }
 
-  /** what text of paragraph style `para` and character style `cs` has where the file states nothing */
+  /**
+   * what text of paragraph style `para` and character style `cs` has where the file states nothing. LibreOffice puts the
+   * character style over the paragraph's: bold in both is bold, not the regular text a DOCX makes of it (`runBase`)
+   */
   unstated(para: number | undefined, cs: number | undefined): Chp {
-    return this.inherited ? this.runBase(para, cs) : this.defChp
+    if (!this.inherited) return this.defChp
+    const key = `${para ?? 0}:${cs ?? ''}:`
+    let r = this.runCache.get(key)
+    if (!r) this.runCache.set(key, (r = { ...this.paraBase(para).ch, ...this.charBase(cs), cs: undefined }))
+    return r
   }
 
   unstatedPap(para: number | undefined): Pap {
@@ -157,13 +168,19 @@ export class RtfStyles {
     return r
   }
 
-  /** what text in paragraph style `para` and character style `cs` gets from them (complete) */
+  /** what character style `cs` sets, with the styles it is based on */
+  private charBase(cs: number | undefined): Chp {
+    const own: Chp = {}
+    for (const d of this.chain(this.char, cs)) Object.assign(own, d.ch)
+    return own
+  }
+
+  /** what text in paragraph style `para` and character style `cs` gets from them in the DOCX (complete) */
   runBase(para: number | undefined, cs: number | undefined): Chp {
     const key = `${para ?? 0}:${cs ?? ''}`
     let r = this.runCache.get(key)
     if (r) return r
-    r = { ...this.paraBase(para).ch }
-    for (const d of this.chain(this.char, cs)) Object.assign(r, d.ch)
+    r = overStyles(this.paraBase(para).ch, this.charBase(cs), this.defChp, TOGGLED)
     delete r.cs
     this.runCache.set(key, r)
     return r
@@ -226,7 +243,7 @@ export class RtfStyles {
     }
     const hasDefaultChar = [...this.char.values()].some((d) => this.ids.get(d) === 'DefaultParagraphFont')
     for (const d of this.char.values()) {
-      const parent = d.basedOn !== undefined && d.basedOn !== d.num && this.char.has(d.basedOn) ? this.runBase(undefined, d.basedOn) : this.defChp
+      const parent = d.basedOn !== undefined && d.basedOn !== d.num && this.char.has(d.basedOn) ? { ...this.defChp, ...this.charBase(d.basedOn) } : this.defChp
       const own = { ...d.ch }
       delete own.cs
       const rPr = rPrOwn(t, own, parent)

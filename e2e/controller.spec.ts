@@ -120,7 +120,7 @@ describe('controller and headless mode', () => {
       await v.page.waitForTimeout(200)
       expect((await state(v)).kind).toBe(kind)
       if (kind === 'xlsx') {
-        expect(await state(v)).toMatchObject({ zoom: null, page: null })
+        expect(await state(v)).toMatchObject({ zoom: { value: 1 }, page: null })
         await v.page.evaluate(() => window.__ctl.goto(window.__ctl.snapshot().outline!.items[1].id))
         await until(v, 's.outline.items[1].current')
         await v.typeCell('J12', 'new viewer')
@@ -468,7 +468,7 @@ describe('controller and headless mode', () => {
     expect(await page.locator('.de-tabs').isVisible()).toBe(false)
     await until(v, "s.kind === 'xlsx' && s.outline && s.outline.kind === 'sheets'")
     const s = await state(v)
-    expect(s.zoom).toBeNull()
+    expect(s.zoom).toEqual({ value: 1, effective: 1 })
     expect(s.outline!.items.map((i) => i.title)).toEqual(['Sales', 'Notes', 'Data'])
     expect(s.outline!.items[0].current).toBe(true)
     await page.evaluate((id) => window.__ctl.goto(id), s.outline!.items[1].id)

@@ -89,7 +89,7 @@ describe('PowerPoint 97-2003', () => {
     expect(withText(slides[2], 'Oval')).toMatchObject({ geom: 'ellipse', fill: { c: '#10b981' }, stroke: { c: '#065f46', w: 25400 / 9525 } })
     const arrow = withText(slides[2], 'Arrow')
     expect(arrow.geom).toBe('rightArrow')
-    expect(arrow.fill).toEqual({ t: 'grad', css: 'linear-gradient(0deg, #fef3c7 0%, #f59e0b 100%)' })
+    expect(arrow.fill).toEqual({ t: 'grad', css: 'linear-gradient(180deg, #f59e0b 0%, #fef3c7 100%)' })
     expect(withText(slides[2], 'A free text box').text!.paras[0].runs[1]).toMatchObject({ b: true, color: '#7c3aed', font: expect.stringContaining('Georgia') })
     const line = s3.find((e) => e.geom === 'line')!
     expect(line.stroke).toMatchObject({ c: '#dc2626', tail: 'triangle' })
@@ -321,7 +321,7 @@ describe('PowerPoint 97-2003', () => {
     // the hidden shape is left out; the master title has no fill and no line, so a shape following it has neither
     const [turned, connector, picture, nested, ...rest] = shapes(slides[0])
     expect(rest).toHaveLength(0)
-    expect(turned.box).toMatchObject({ x: px(1200), y: px(800), w: px(200), h: px(600), rot: 90, flipH: true })
+    expect(turned.box).toMatchObject({ x: px(1200), y: px(800), w: px(200), h: px(600), rot: 270, flipH: true })
     expect(connector).toMatchObject({ geom: 'straightConnector1', box: { flipV: true }, stroke: { c: '#000000', tail: 'stealth' } })
     expect(picture.fill).toEqual({ t: 'img', target: 'ppt/media/image1.png', tile: false })
     // groups in groups: each scales its children into its frame
@@ -330,6 +330,142 @@ describe('PowerPoint 97-2003', () => {
     expect(nested.box.w).toBeCloseTo(px(250), 1)
     const zip = await pptx(b.build())
     expect(await zip.text('ppt/slides/slide1.xml')).toContain('<a:outerShdw')
+  })
+
+  test('a shape with one flip is turned the other way: the file turns it first (#833)', async () => {
+    const [H, V] = [0x40, 0x80]
+    const pib = (b: PptBuilder) => b.picture(png(1, 1, [255, 0, 0]))
+    const turn = (deg: number): [number, number][] => [[P.rotation, fixed(deg)]]
+    const red: [number, number] = [P.fillColor, oa('FF0000')]
+    // the turn in the file, its flips, and the turn on the slide (90°, one flip and both: as PowerPoint wrote the same shapes)
+    const rows: [number, number, number | undefined][] = [[90, 0, 90], [90, H, 270], [45, H, 315], [30, V, 330], [30, H | V, 30], [-51.25, H, 51.25], [180, H, 180], [0, H, undefined]]
+    const b = oneSlide((b) => [
+      ...rows.map(([deg, flags], i) => shape({ spt: 13, at: [100 + 400 * i, 100, 300, 300], props: [...turn(deg), red], flags })),
+      shape({ spt: 75, at: [100, 1000, 300, 300], props: [...turn(30), [P.pib | 0x4000, pib(b)]], flags: V }),
+      shape({ spt: 20, at: [100, 2000, 300, 200], props: turn(30), flags: H }),
+      group([1000, 2000, 300, 300], [0, 0, 100, 100], [shape({ spt: 1, child: true, at: [0, 0, 100, 100], props: [red] })], false, { props: turn(30), flags: H }),
+    ])
+    const { slides } = await openPpt(b.build())
+    const turns = slides[0].els.map((e) => [e.box.rot || undefined, !!e.box.flipH, !!e.box.flipV])
+    expect(turns).toEqual([...rows.map(([, flags, rot]) => [rot, !!(flags & H), !!(flags & V)]), [330, false, true], [330, true, false], [330, true, false]])
+    // the anchor of a shape turned by about 90 degrees is the turned box, whichever way it is flipped
+    const wide = oneSlide(() => [shape({ spt: 13, at: [1000, 1000, 200, 600], props: [...turn(50), red], flags: H })])
+    expect(shapes((await openPpt(wide.build())).slides[0])[0].box).toMatchObject({ x: px(800), y: px(1200), w: px(600), h: px(200), rot: 310 })
+    // (at 45 degrees it is, at 315 it is not: the angle of the file counts, as in PowerPoint's own files)
+    const edge = oneSlide(() => [45, 315].map((deg) => shape({ spt: 13, at: [1000, 1000, 200, 600], props: [...turn(deg), red], flags: H })))
+    expect(shapes((await openPpt(edge.build())).slides[0]).map((e) => [e.box.rot, e.box.w > e.box.h])).toEqual([[315, true], [45, false]])
+  })
+
+  /** the fills of rectangles with these properties, red the fill color and blue the back one */
+  async function fillsOf(rows: { props: [number, number][]; complex?: [number, Uint8Array][]; flags?: number }[]) {
+    const b = oneSlide(() => rows.map((r, i) => shape({ spt: 1, at: [100 + 400 * i, 100, 300, 300], props: [[P.fillColor, oa('FF0000')], [P.fillBackColor, oa('0000FF')], ...r.props], complex: r.complex, flags: r.flags })))
+    return shapes((await openPpt(b.build())).slides[0]).map((e) => e.fill)
+  }
+
+  test('a gradient runs the way its angle and focus say (#833)', async () => {
+    const [R, B] = ['#ff0000', '#0000ff']
+    const two = (deg: number, a: string, z: string) => `linear-gradient(${deg}deg, ${a} 0%, ${z} 100%)`
+    const there = (deg: number, a: string, z: string) => `linear-gradient(${deg}deg, ${a} 0%, ${z} 50%, ${a} 100%)`
+    const rows: [number, number, string][] = [
+      // (these as PowerPoint wrote the same shapes in DrawingML)
+      [0, 100, two(180, R, B)], [90, 100, two(90, R, B)], [135, 100, two(45, R, B)], [0, 50, there(180, R, B)], [90, 50, there(90, R, B)], [180, 100, two(0, R, B)],
+      [0, 0, two(180, B, R)], [0, -50, there(180, B, R)],
+      // below 0 the first color is the one within the shape, so far from its end
+      [0, -20, `linear-gradient(180deg, ${B} 0%, ${R} 80%, ${B} 100%)`], [0, -80, `linear-gradient(180deg, ${B} 0%, ${R} 20%, ${B} 100%)`], [0, -100, two(180, R, B)],
+      // (a place beyond the shape is its edge)
+      [0, 150, two(180, R, B)], [0, -150, two(180, R, B)],
+      // below 0, the colors change places
+      [-90, 100, two(270, B, R)], [-90, 0, two(270, R, B)], [-45, -50, there(225, R, B)],
+      // (0°, 45° and 135° in a:lin, as LibreOffice writes them)
+      [-270, 0, two(90, R, B)], [-315, 0, two(135, R, B)], [-45, 0, two(225, R, B)],
+    ]
+    const fills = await fillsOf(rows.map(([angle, focus]) => ({ props: [[P.fillType, 7], [P.fillAngle, fixed(angle)], [P.fillFocus, focus >>> 0]] })))
+    expect(fills).toEqual(rows.map(([, , css]) => ({ t: 'grad', css })))
+  })
+
+  test('a gradient of several colors, its focus anywhere, and its transparency (#833)', async () => {
+    // red, yellow at a quarter, blue
+    const colors = cat(u16(3), u16(3), u16(8), ...([['FF0000', 0], ['FFFF00', 0.25], ['0000FF', 1]] as const).flatMap(([c, at]) => [u32(oa(c)), u32(fixed(at))]))
+    const preset = (focus: number, more: [number, number][] = []) => ({ props: [[P.fillType, 7], [P.fillFocus, focus >>> 0], ...more] as [number, number][], complex: [[0x0197, colors]] as [number, Uint8Array][] })
+    const fills = await fillsOf([preset(100), preset(0), preset(50), { props: [[P.fillType, 7], [P.fillFocus, 20]] }, { props: [[P.fillType, 7], [P.fillFocus, 100], [0x0182, fixed(0.5)]] }, preset(100, [[0x0182, fixed(0.2)]]), preset(-20), { props: [[P.fillType, 7], [P.fillFocus, 100]], complex: [[0x0197, cat(u16(1), u16(1), u16(8), u32(oa('00FF00')), u32(0))]] }])
+    expect(fills.map((f) => (f as { css: string }).css)).toEqual([
+      'linear-gradient(180deg, #ff0000 0%, #ffff00 25%, #0000ff 100%)',
+      'linear-gradient(180deg, #0000ff 0%, #ffff00 75%, #ff0000 100%)',
+      'linear-gradient(180deg, #ff0000 0%, #ffff00 12%, #0000ff 50%, #ffff00 87%, #ff0000 100%)',
+      'linear-gradient(180deg, #ff0000 0%, #0000ff 20%, #ff0000 100%)',
+      'linear-gradient(180deg, rgba(255,0,0,0.5) 0%, #0000ff 100%)',
+      // (from the opacity of the first to that of the last)
+      'linear-gradient(180deg, rgba(255,0,0,0.2) 0%, rgba(255,255,0,0.4) 25%, #0000ff 100%)',
+      'linear-gradient(180deg, #0000ff 0%, #ffff00 60%, #ff0000 80%, #ffff00 85%, #0000ff 100%)',
+      // (one color alone is no gradient: the fill's two)
+      'linear-gradient(180deg, #ff0000 0%, #0000ff 100%)',
+    ])
+  })
+
+  test('a gradient to a darker or lighter fill color', async () => {
+    const b = oneSlide(() => [0x10cc01f0, 0x104602f0, 0x100000f0].map((v, i) => shape({ spt: 1, at: [100 + 400 * i, 100, 300, 300], props: [[P.fillType, 7], [P.fillFocus, 100], [P.fillColor, oa('FF0000')], [P.fillBackColor, v]] })))
+    const fills = shapes((await openPpt(b.build())).slides[0]).map((e) => e.fill)
+    expect(fills.map((f) => (f as { css: string }).css)).toEqual(['cc0000', 'ffb9b9', 'ff0000'].map((c) => `linear-gradient(180deg, #ff0000 0%, #${c} 100%)`))
+  })
+
+  test('a gradient around a rectangle has it where the file says (#833)', async () => {
+    const to = (l: number, t: number, r: number, b: number): [number, number][] => [[0x018d, fixed(l)], [0x018e, fixed(t)], [0x018f, fixed(r)], [0x0190, fixed(b)]]
+    const fills = await fillsOf([
+      { props: [[P.fillType, 6], [P.fillFocus, 100], ...to(0.5, 0.5, 0.5, 0.5)] },
+      { props: [[P.fillType, 6]] },
+      { props: [[P.fillType, 5], [P.fillFocus, 100]] },
+      { props: [[P.fillType, 5], ...to(1, 0, 1, 0)] },
+      // (an angle says nothing here)
+      { props: [[P.fillType, 5], [P.fillAngle, fixed(-90)], [P.fillFocus, 100]] },
+    ])
+    expect(fills).toEqual([
+      { t: 'grad', css: 'radial-gradient(circle, #ff0000 0%, #0000ff 100%)' },
+      { t: 'grad', css: 'radial-gradient(circle, #0000ff 0%, #ff0000 100%)' },
+      { t: 'grad', css: 'radial-gradient(circle at 0% 0%, #ff0000 0%, #0000ff 100%)', rect: [0, 0, 1, 1] },
+      { t: 'grad', css: 'radial-gradient(circle at 100% 0%, #0000ff 0%, #ff0000 100%)', rect: [1, 0, 0, 1] },
+      { t: 'grad', css: 'radial-gradient(circle at 0% 0%, #ff0000 0%, #0000ff 100%)', rect: [0, 0, 1, 1] },
+    ])
+  })
+
+  test('a gradient stays as it is when its shape is turned, unless the file says it turns along (#833)', async () => {
+    const grad: [number, number][] = [[P.fillType, 7], [P.fillAngle, fixed(90)], [P.fillFocus, 100], [P.rotation, fixed(30)]]
+    const fills = await fillsOf([{ props: grad }, { props: grad, flags: 0x40 }, { props: [...grad, [P.fillBooleans, 0x00300030]] }])
+    // (in the shape's own space: red is on the left of the slide in the first two)
+    expect(fills.map((f) => (f as { css: string }).css.slice(0, 24))).toEqual(['linear-gradient(60deg, #', 'linear-gradient(240deg, ', 'linear-gradient(90deg, #'])
+  })
+
+  test('a picture keeps its grayscale, black and white, brightness and contrast (#833)', async () => {
+    const looks: [number, number][][] = [
+      [],
+      [[0x013f, 0x00040004]],
+      [[0x013f, 0x00060006]],
+      // (said to be neither)
+      [[0x013f, 0x00060000], [0x0108, 0x10000], [0x0109, 0]],
+      [[0x0109, 13107]],
+      [[0x0109, -9830 >>> 0], [0x013f, 0x00040004]],
+      // the washout, and contrast added: 50 of the 100 there are
+      [[0x0108, 0x4ccd], [0x0109, 0x599a]],
+      [[0x0108, 0x20000]],
+      [[0x0108, 0x7fffffff], [0x0109, 0x7fffffff]],
+      [[0x0108, 0]],
+    ]
+    const b = oneSlide((b) => {
+      const pib = b.picture(png(1, 1, [255, 0, 0]))
+      return looks.map((l, i) => shape({ spt: 75, at: [100 + 300 * i, 100, 200, 200], props: [[P.pib | 0x4000, pib], ...l] }))
+    })
+    const { slides } = await openPpt(b.build())
+    expect(slides[0].els.map((e) => (e.t === 'pic' ? e.fx : null))).toEqual([
+      undefined,
+      { gray: true },
+      { biLevel: 0.5 },
+      undefined,
+      { lum: { bright: 0.4, contrast: 0 } },
+      { gray: true, lum: { bright: -0.3, contrast: 0 } },
+      { lum: { bright: 0.7, contrast: -0.7 } },
+      { lum: { bright: 0, contrast: 0.5 } },
+      { lum: { bright: 1, contrast: 1 } },
+      { lum: { bright: 0, contrast: -1 } },
+    ])
   })
 
   test("a master's date, footer and number boxes without a text: the slide's values are shown in them", async () => {

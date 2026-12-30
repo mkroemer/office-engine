@@ -100,6 +100,9 @@
     "access": "public"
   },
   "homepage": "https://p10node.github.io/office-engine/",
+  "bugs": {
+    "url": "https://github.com/p10node/office-engine/issues"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/p10node/office-engine.git"

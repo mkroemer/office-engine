@@ -113,6 +113,17 @@ describe('lookups and conditions over a range many formulas read', () => {
     }
   })
 
+  test('texts read as dates are kept apart for the formulas that read the day first and the month first', async () => {
+    // 40 texts, three times 5 December and five times 12 May 2026
+    const cells = [...Array.from({ length: 40 }, () => '05/12/2026'), 46361, 46361, 46361, 46154, 46154, 46154, 46154, 46154]
+    const first = ['COUNTIF($A$1:$A$48,46361)', 'SUMIF($A$1:$A$48,"05/12/2026",$B$1:$B$48)', 'COUNTIF($A$1:$A48,46361)']
+    const grid: CellSpec[][] = cells.map((v, i) => [v, 1, ...first.flatMap((f) => (i % 2 ? [f, `${f}+0*MONTH("25/12/2026")`] : [`${f}+0*MONTH("25/12/2026")`, f]).map((x) => ({ f: x })))])
+    const o = await openBook(await book({ sheets: [{ name: 'S', rows: rows(grid) }], pr: '' }))
+    await o.engine.call('xlsx.set', [0, [{ r: 0, c: 1, input: '2' }, { r: 0, c: 0, input: "'5/12/2026" }]])
+    expectAsRead(o)
+    expect([2, 3, 4, 5].map((c) => value(o, 47, c))).toEqual([3, 43, 46, 44])
+  })
+
   test('a lookup of each of an array gives what it gives without what is shared', async () => {
     const formulas = [
       'LOOKUP(D1:D60,$A$1:$B$60)', 'LOOKUP(D1:D60,$A$1:$A$60,$B$1:$B$60)', 'MATCH(D1:D60,$A$1:$A$60,0)', 'MATCH(D1:D60,$A$1:$A$60,-1)',

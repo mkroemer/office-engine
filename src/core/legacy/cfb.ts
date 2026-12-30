@@ -3,8 +3,6 @@
  * (.doc, .xls, .ppt). A small file system of storages (folders) and streams (files) in fixed-size sectors.
  */
 
-import { inTimeZone } from '../draw/zone'
-
 const SIGNATURE = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]
 const END_OF_CHAIN = 0xfffffffe
 const FREE = 0xffffffff
@@ -40,6 +38,8 @@ interface RawEntry {
 export class Cfb {
   private entries = new Map<string, RawEntry & { path: string }>()
   private replaced = new Map<string, Uint8Array>()
+  /** the entries of each storage, by its path: made when first asked for */
+  private kids?: Map<string, CfbEntry[]>
   private sectorSize: number
   private miniSize: number
   private cutoff: number
@@ -222,8 +222,16 @@ export class Cfb {
 
   /** the entries directly inside a storage ("" for the root) */
   children(path: string): CfbEntry[] {
-    const prefix = path ? path.toLowerCase() + '/' : ''
-    return this.list().filter((e) => e.path.toLowerCase().startsWith(prefix) && !e.path.slice(prefix.length).includes('/'))
+    if (!this.kids) {
+      this.kids = new Map()
+      for (const e of this.list()) {
+        const dir = e.path.slice(0, Math.max(0, e.path.lastIndexOf('/'))).toLowerCase()
+        const of = this.kids.get(dir)
+        if (of) of.push(e)
+        else this.kids.set(dir, [e])
+      }
+    }
+    return [...(this.kids.get(path.toLowerCase()) ?? [])]
   }
 
   /** the bytes of a stream, or undefined when there is none at the path */
@@ -236,37 +244,17 @@ export class Cfb {
     return e.size < this.cutoff ? this.miniChain(e.start, e.size) : this.chain(e.start, e.size)
   }
 
+  /** the length of what `stream` gives, without reading it */
+  streamLength(path: string): number | undefined {
+    const other = this.replaced.get(path.toLowerCase())
+    if (other) return other.length
+    const e = this.entries.get(path.toLowerCase())
+    if (!e || e.type !== 2) return undefined
+    return Math.min(e.size, e.size < this.cutoff ? this.miniStream.length : this.bytes.length)
+  }
+
   /** has `stream` give other bytes for a stream (an encrypted one, decrypted); the file's own stay as they are */
   replace(path: string, data: Uint8Array) {
     this.replaced.set(path.toLowerCase(), data)
   }
-}
-
-/**
- * When the file was last saved, by its summary information ([MS-OLEPS]: property 13, a FILETIME); undefined when it
- * does not say. Its "local" parts are those of UTC, so they are the same on every machine.
- */
-export function savedDate(cfb: Cfb): Date | undefined {
-  try {
-    const b = cfb.stream('\u0005SummaryInformation')
-    if (!b) return undefined
-    const all = new DataView(b.buffer, b.byteOffset, b.byteLength)
-    const from = all.getUint32(44, true)
-    const size = all.getUint32(from, true)
-    if (from + size > b.byteLength) return undefined
-    // (its property set, and nothing after it)
-    const v = new DataView(b.buffer, b.byteOffset + from, size)
-    const count = Math.min(v.getUint32(4, true), 100)
-    for (let i = 0; i < count; i++) {
-      if (v.getUint32(8 + i * 8, true) !== 13) continue
-      const at = v.getUint32(12 + i * 8, true)
-      // VT_FILETIME: 100 ns since 1601
-      if (v.getUint32(at, true) !== 0x40) return undefined
-      const ms = Number(v.getBigUint64(at + 4, true) / 10000n) - 11644473600000
-      return ms > 0 ? inTimeZone(new Date(ms), 'UTC') : undefined
-    }
-  } catch {
-    // (a damaged stream says nothing)
-  }
-  return undefined
 }

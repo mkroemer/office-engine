@@ -135,8 +135,12 @@ describe('#243 a duplicated sheet has no id without its relationship', () => {
     // the picture behind the cells: one part for both
     expect(copy).toContain('<picture r:id="rId6"/>')
     expect(own).toContain('Target="../media/image1.png"')
-    // drawings, controls, tables, slicers: not copied, and nothing left of what named them
-    for (const gone of ['<drawing', 'legacyDrawing', 'control', 'AlternateContent', 'tablePart', 'slicer', 'extLst']) expect([gone, copy.includes(gone)]).toEqual([gone, false])
+    // controls and slicers are not copied, nor a drawing with nothing in it, and nothing is left of what named them
+    for (const gone of ['<drawing', 'legacyDrawing', 'control', 'AlternateContent', 'slicer', 'extLst']) expect([gone, copy.includes(gone)]).toEqual([gone, false])
+    // the table is the copy's own, under another name and id (`T2` would be a cell)
+    expect(copy).toContain('<tablePart r:id="rId8"/>')
+    expect(own).toContain('Target="../tables/table2.xml"')
+    expect(strFromU8(z['xl/tables/table2.xml'])).toContain('id="2" name="T_2" displayName="T_2"')
     const wb = strFromU8(z['xl/workbook.xml'])
     expect(wb).toContain("<definedName name=\"_xlnm.Print_Area\" localSheetId=\"1\">'Data (2)'!$A$1:$B$2</definedName>")
     expect(wb).toContain("<definedName name=\"_xlnm.Print_Titles\" localSheetId=\"1\">'Data (2)'!$1:$1</definedName>")

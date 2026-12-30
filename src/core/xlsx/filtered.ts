@@ -39,10 +39,10 @@ export function runsOf(rows: number[]): RowRuns {
   return out
 }
 
-/** whether `x` is runs of rows of a sheet (one from a peer or a host is checked before it is used: rows past a sheet's last would be walked one by one) */
-export function isRuns(x: unknown): x is RowRuns {
+/** whether `x` is runs of rows of a sheet (one from a peer or a host is checked before it is used: rows past a sheet's last would be walked one by one). `rows`: the sheet's `rowLimit` (`MAX_TEXT_ROWS` where the sheet is not known) */
+export function isRuns(x: unknown, rows = MAX_ROWS): x is RowRuns {
   let at = -1
-  return Array.isArray(x) && x.every((r) => Array.isArray(r) && r.length === 2 && Number.isInteger(r[0]) && Number.isInteger(r[1]) && r[0] > at && r[1] >= r[0] && r[1] < MAX_ROWS && ((at = r[1]), true))
+  return Array.isArray(x) && x.every((r) => Array.isArray(r) && r.length === 2 && Number.isInteger(r[0]) && Number.isInteger(r[1]) && r[0] > at && r[1] >= r[0] && r[1] < rows && ((at = r[1]), true))
 }
 
 export function inRuns(runs: RowRuns, r: number): boolean {

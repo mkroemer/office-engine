@@ -4,22 +4,34 @@ import type { ClientMsg, HubMsg } from './protocol'
 
 export type TransportStatus = 'connecting' | 'open' | 'closed'
 
+/** `why`, with 'closed': the other end closed the connection because a message was larger than it takes */
+export type ClosedWhy = 'too-big'
+
 /** Message pipe to a hub. Implement it to plug collaboration into your own backend. */
 export interface Transport {
   connect(): void
   send(msg: ClientMsg): void
   close(): void
+  /**
+   * Told how often in a row the connection closed on changes that were being sent and were not acknowledged (0: they
+   * were). To wait longer before each new connection by it: one that opens says nothing of whether they get through.
+   */
+  tries?(n: number): void
   onMessage?: (msg: HubMsg) => void
-  onStatus?: (s: TransportStatus) => void
+  onStatus?: (s: TransportStatus, why?: ClosedWhy) => void
 }
 
-/** WebSocket transport with automatic reconnection (exponential backoff). */
+/**
+ * WebSocket transport with automatic reconnection (exponential backoff up to 10 s; a minute, where connections have closed
+ * on what is sent for a while).
+ */
 export class WebSocketTransport implements Transport {
   onMessage?: (msg: HubMsg) => void
-  onStatus?: (s: TransportStatus) => void
+  onStatus?: (s: TransportStatus, why?: ClosedWhy) => void
   private ws?: WebSocket
   private closed = false
   private retry = 0
+  private refused = 0
   private timer?: ReturnType<typeof setTimeout>
 
   constructor(
@@ -43,12 +55,16 @@ export class WebSocketTransport implements Transport {
     ws.onmessage = (e) => {
       if (typeof e.data === 'string') this.onMessage?.(decode<HubMsg>(e.data))
     }
-    ws.onclose = () => {
+    ws.onclose = (e) => {
       if (this.ws !== ws) return
       this.ws = undefined
-      this.onStatus?.('closed')
+      // (1009: "message too big")
+      this.onStatus?.('closed', e?.code === 1009 ? 'too-big' : undefined)
       if (this.closed) return
-      const delay = Math.min(10_000, 300 * 2 ** this.retry++) * (0.75 + Math.random() * 0.5)
+      // (connected and closed on what was sent, ten times by now: hardly a poor line, and each try may be many MB)
+      const wait = this.refused < 10 ? Math.min(10_000, 300 * 2 ** Math.max(this.retry, this.refused - 1)) : 60_000
+      this.retry++
+      const delay = wait * (0.75 + Math.random() * 0.5)
       this.timer = setTimeout(() => this.open(), delay)
     }
     ws.onerror = () => ws.close()
@@ -56,6 +72,10 @@ export class WebSocketTransport implements Transport {
 
   send(msg: ClientMsg) {
     if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(encode(msg))
+  }
+
+  tries(n: number) {
+    this.refused = n
   }
 
   close() {
@@ -74,7 +94,7 @@ export class WebSocketTransport implements Transport {
  */
 export class MemoryTransport implements Transport {
   onMessage?: (msg: HubMsg) => void
-  onStatus?: (s: TransportStatus) => void
+  onStatus?: (s: TransportStatus, why?: ClosedWhy) => void
   private conn?: HubConnection
   private up = Promise.resolve()
   private down = Promise.resolve()

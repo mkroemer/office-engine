@@ -6,7 +6,7 @@ import { CollabHub } from '../src/collab/hub'
 import { MemoryTransport } from '../src/collab/transport'
 import { DocumentClient } from '../src/core/worker/client'
 import { DocxEditor } from '../src/react/docx/DocxEditor'
-import { opDelete, opEnter, opInsert } from '../src/react/edit/input'
+import { opBackspace, opDelete, opEnter, opInsert } from '../src/react/edit/input'
 import { bareDocx, para, table } from './docx-builder'
 import { BlobSource } from '../src/core/source'
 import { ZipArchive } from '../src/core/zip'
@@ -69,6 +69,29 @@ async function two(body: string) {
   return { a: cs[0].ed, b: cs[1].ed, cs, hub, lag, join, snapshot, shows }
 }
 const ABOUT = para('Alpha') + table([['t']]) + para('Beta')
+
+for (const first of ['undo', 'typing']) {
+  for (const [typed, backspaces, correction, redo, expected] of [
+    ['helo', 1, '', false, 'abcdhelefgh'],
+    ['123', 2, '', false, 'abcd1efgh'],
+    ['teh', 2, 'he', false, 'abcdtheefgh'],
+    ['123', 0, '', true, 'aXY1efgh'],
+  ] as const) {
+    test(`typing ${typed} and correcting it across a replacement undo${redo ? ' and redo' : ''}: ${first} first`, async () => {
+      const { a, b, lag, shows } = await two(para('abcdefgh'))
+      opInsert(b, at(0, 1, 0, 4), 'XY')
+      expect(await shows()).toBe('aXYefgh')
+      lag[first === 'undo' ? 0 : 1] = 10
+      opInsert(a, at(0, 2), typed)
+      for (let i = 0; i < backspaces; i++) opBackspace(a, at(0, 2 + typed.length - i))
+      if (correction) opInsert(a, at(0, 3), correction)
+      if (redo) opDelete(a, at(0, 3, 0, 5))
+      b.undo()
+      if (redo) b.redo()
+      expect(await shows()).toBe(expected)
+    })
+  }
+}
 
 test('#477: typed in the text a deletion over a table left, redone and undone', async () => {
   const { a, b, shows } = await two(ABOUT)
@@ -335,18 +358,18 @@ test('in a room with an older editor, whose operations say nothing of this: both
 
 test('an edit made while a batch of another is half applied says what of it was there', async () => {
   const { a, b, cs, shows } = await two(para('abcdef') + para('ghijkl'))
-  const { client } = cs[0]
-  const direct = client.direct.bind(client) as any
-  // a comment, between two edits of the batch, takes its time
-  client.direct = (async (method: string, ...args: unknown[]) => {
-    if (method === 'comments.set') {
+  // Pause the adapter, not the worker: remote comment writes no longer wait for the worker.
+  const adapter = (cs[0].collab.session as any).adapter
+  const apply = adapter.apply.bind(adapter)
+  adapter.apply = async (op: { t: string }, kind: string) => {
+    if (op.t === 'comment' && kind === 'remote') {
       await new Promise((r) => setTimeout(r, 3))
       expect(text(cs[0].st.blocks)).toBe('XYabcdef | ghijkl')
       opDelete(a, at(0, 3, 0, 5))
       await new Promise((r) => setTimeout(r, 3))
     }
-    return direct(method, ...args)
-  }) as typeof client.direct
+    return apply(op, kind)
+  }
   cs[1].wire.drop()
   opInsert(b, at(0, 0), 'XY')
   void cs[1].client.call('comments.set', 'A0000001', { id: 'A0000001', author: { name: 'B' }, time: '2026-12-01T10:00:00Z', text: 'note' })

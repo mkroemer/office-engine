@@ -9,8 +9,11 @@ import { THEME } from '../../convert'
 import { OoxmlPack, Part, PML_CLRMAP as CLR_MAP, PML_CT as PML, PML_GRP as GRP, PML_NS as NS, pmlLayoutXml, pmlMasterXml, pmlPresentationXml, pmlSlideXml, THEME_CT, XML_HEAD } from '../../ooxml'
 import { escAttr, escText } from '../../raw'
 import type { Cfb } from '../cfb'
+import { addDocProps, oleProps } from '../props'
 import { PptDocument, type HeadersFooters, type SlideRef } from './document'
-import { BlipStore, patternBmp, type Props } from './escher'
+import { patternBmp } from '../art/paint'
+import type { Props } from '../art/props'
+import { BlipStore } from './escher'
 import { emu, lvlXml, TextStyles, type TextEnv } from './paragraphs'
 import { Rec, RT } from './records'
 import { allShapes, drawingOf, DrawingWriter, shapeInfo, wordArtText, type ShapeInfo } from './shapes'
@@ -68,7 +71,7 @@ export class PptConverter {
   /** comment authors (name and initials) by name */
   private authors = new Map<string, { id: number; initials: string; last: number }>()
 
-  constructor(cfb: Cfb) {
+  constructor(private cfb: Cfb) {
     this.doc = new PptDocument(cfb)
     const dgg = this.doc.doc.kid(RT.PPDrawingGroup)?.kid(RT.DggContainer)
     this.blips = new BlipStore(dgg, this.doc.pictures)
@@ -237,6 +240,7 @@ export class PptConverter {
         attrs: doc.firstSlideNumber !== 1 ? ` firstSlideNum="${doc.firstSlideNumber}"` : '',
       }),
     )
+    addDocProps(this.pack, oleProps(this.cfb))
     return this.pack.pack()
   }
 

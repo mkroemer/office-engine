@@ -33,6 +33,8 @@ test('in a slide: a line break, on the slide and in the file; one undo takes the
   await v.page.waitForFunction(() => document.querySelector('.de-txt-edit')?.textContent?.includes('East'))
   await v.page.keyboard.press('Escape')
   await v.page.locator('.de-txt-edit').waitFor({ state: 'detached' })
+  // (the slide is drawn with the new text a moment after the box has gone)
+  await v.page.waitForFunction(() => document.querySelector('.de-slide-frame[data-slide="1"] [data-sid]')?.textContent?.includes('East'))
   expect((await title.innerText()).split('\n').filter(Boolean)).toEqual(['North', 'South', 'East'])
   const xml = strFromU8(unzipSync((await v.save()).bytes)['ppt/slides/slide1.xml'])
   expect(xml).toMatch(/<a:t>North<\/a:t><\/a:r><a:br(?:\/>|>.*?<\/a:br>)<a:r>(?:<a:rPr.*?)?<a:t>South<\/a:t><\/a:r>(?:(?!<\/a:p>).)*<\/a:p>/s)

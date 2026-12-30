@@ -456,11 +456,21 @@ class VisioConverter {
       }
       let lastCp = '0'
       let chars = 0
+      // "initial caps" (Case 2) has no attribute in DrawingML: the letters that begin a word are written as capitals
+      let before = ''
+      const initialCaps = (text: string, cp: string): string => {
+        const had = before.length
+        const all = before + text
+        before = all.slice(-1)
+        if (toNum(r.rowCell('Character', cp, 'Case')) !== 2) return text
+        return all.replace(/(?<![\p{L}\p{M}\p{N}'\u2019])\p{L}/gu, (c) => c.toUpperCase()).slice(had)
+      }
       for (const run of p.runs) {
         lastCp = run.cp
         chars = run.br ? 0 : chars + run.text.length
         longest = Math.max(longest, chars)
-        runs += run.br ? `<a:br>${rPr(run.cp)}</a:br>` : `<a:r>${rPr(run.cp)}<a:t>${escText(run.text)}</a:t></a:r>`
+        if (run.br) before = ''
+        runs += run.br ? `<a:br>${rPr(run.cp)}</a:br>` : `<a:r>${rPr(run.cp)}<a:t>${escText(initialCaps(run.text, run.cp))}</a:t></a:r>`
       }
       for (const w of p.runs.map((x) => (x.br ? ' ' : x.text)).join('').split(/[\s\u00ad-]+/)) {
         // CJK text breaks between any two characters: only the letters that stay together count
@@ -696,7 +706,7 @@ class VisioConverter {
         const target = rels.get(vkid(p, 'Rel')?.a['r:id'] ?? '')?.target
         pages.push({
           id: p.a.ID,
-          name: p.a.Name ?? p.a.NameU ?? `Page ${pages.length + 1}`,
+          name: p.a.Name ?? p.a.NameU ?? '',
           part: target && zip.has(target) ? target : undefined,
           sheet: new Sheet(vkid(p, 'PageSheet')),
           background: p.a.Background === '1',
@@ -752,7 +762,7 @@ class VisioConverter {
       }
       await this.drawPage(page, byId, to, g, new Set())
       const bg = `<p:bg><p:bgPr>${solid({ hex: mixed ? '#f0f0f0' : paper, trans: 0 })}<a:effectLst/></p:bgPr></p:bg>`
-      pack.addPart(part, pmlSlideXml(this.out.join(''), { bg, name: page.name }), `${PML_CT}.slide+xml`, true)
+      pack.addPart(part, pmlSlideXml(this.out.join(''), { bg, name: page.name || undefined }), `${PML_CT}.slide+xml`, true)
       sldIds += `<p:sldId id="${256 + i}" r:id="${presRels.rel('slide', `slides/slide${i + 1}.xml`)}"/>`
     }
     presRels.rel('theme', 'theme/theme1.xml')

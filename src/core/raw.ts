@@ -223,6 +223,22 @@ export function textContent(n: RChild): string {
   return n.c.map(textContent).join('')
 }
 
+/** the branch of an `mc:AlternateContent` a reader takes, as TreeBuilder does: a Choice it understands, else the Fallback */
+export function takenBranch(alt: RNode, understood: ReadonlySet<string>): RNode | undefined {
+  const branch = (name: string, ok: (x: RNode) => boolean) => alt.c.find((x): x is RNode => isNode(x) && local(x.q) === name && ok(x))
+  return branch('Choice', (x) => choiceUnderstood(getAttr(x, 'Requires'), understood)) ?? branch('Fallback', () => true)
+}
+
+/** the children of `n` as TreeBuilder has them: in place of an `mc:AlternateContent` what its branch holds */
+export function kidsRead(n: RNode, understood: ReadonlySet<string>): readonly RChild[] {
+  if (!n.c.some((c) => isNode(c) && local(c.q) === 'AlternateContent')) return n.c
+  return n.c.flatMap((c) => {
+    if (!isNode(c) || local(c.q) !== 'AlternateContent') return [c]
+    const branch = takenBranch(c, understood)
+    return branch ? kidsRead(branch, understood) : []
+  })
+}
+
 /**
  * Preorder walk mirroring TreeBuilder semantics: mc:Fallback skipped, only the first
  * mc:Choice of an mc:AlternateContent is visited. `visit` returns true to stop descending.
@@ -232,13 +248,13 @@ export function walkOoxml(n: RNode, visit: (node: RNode, parent: RNode, index: n
     let choiceSeen = false
     const isAlt = local(node.q) === 'AlternateContent'
     // with `understood`, as TreeBuilder: the first choice whose requirements are understood, else the fallback
-    const taken = isAlt && understood ? node.c.find((x) => isNode(x) && local(x.q) === 'Choice' && choiceUnderstood(getAttr(x, 'Requires'), understood)) : undefined
+    const taken = isAlt && understood ? takenBranch(node, understood) : undefined
     for (let i = 0; i < node.c.length; i++) {
       const c = node.c[i]
       if (!isNode(c)) continue
       const l = local(c.q)
       if (l === 'Fallback') {
-        if (isAlt && understood && !taken) rec(c)
+        if (isAlt && understood && c === taken) rec(c)
         continue
       }
       if (isAlt && l === 'Choice') {

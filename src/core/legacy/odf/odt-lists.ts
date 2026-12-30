@@ -40,11 +40,20 @@ interface Abstract {
   levels: Level[]
 }
 
+/** One list and the instances that go on from one another in it, `at` the one that counted last. `own`: the id of its definition, when it has one of its own (a copy) */
+interface Count {
+  at: number
+  own?: number
+}
+
 /** The numbering part being built: one abstract numbering per list style, instances (w:num) per list. */
 export class OdtNumbering {
   private abs = new Map<ONode, Abstract>()
   private absXml: string[] = []
-  private nums: { abs: number; starts: Record<number, number> | null }[] = []
+  /** `count`: what the instance counts with, `from`: the level of its first item when it goes on from another */
+  private nums: { abs: number; starts: Record<number, number> | null; count?: Count; from?: number }[] = []
+  /** what counted last with each abstract numbering */
+  private last = new Map<number, Count>()
   private shared = new Map<ONode, number>()
 
   /** `charProps`: the run properties of a character style (bullet and number labels) */
@@ -148,7 +157,8 @@ export class OdtNumbering {
 
   /** the list style an abstract numbering was made of */
   styleOf(abs: string | undefined): ONode | undefined {
-    for (const [ls, a] of this.abs) if (String(a.id) === abs) return ls
+    const id = this.nums.find((n) => n.count?.own !== undefined && String(n.count.own) === abs)?.abs ?? abs
+    for (const [ls, a] of this.abs) if (String(a.id) === String(id)) return ls
     return undefined
   }
 
@@ -164,6 +174,21 @@ export class OdtNumbering {
     a.levels.forEach((lv, l) => (all[l] = starts[l] ?? lv.start))
     this.nums.push({ abs: a.id, starts: all })
     return this.nums.length
+  }
+
+  /**
+   * An item of an instance is counted at a level (`before`: the instance it goes on from). In a Word document the lists of
+   * one definition count together: one that goes on after another has counted gets a definition of its own.
+   */
+  counts(numId: number, level: number, before: number) {
+    const n = this.nums[numId - 1]
+    const last = this.last.get(n.abs)
+    const goesOn = n.count ?? this.nums[before - 1].count
+    if (!n.count && goesOn) n.from = level
+    n.count = goesOn ?? { at: numId }
+    n.count.at = numId
+    if (last && last !== n.count && (goesOn || level > 0)) n.count.own ??= -1
+    this.last.set(n.abs, n.count)
   }
 
   /** the one instance of a list style whose numbers never restart (bullet lists) */
@@ -183,6 +208,17 @@ export class OdtNumbering {
     if (n?.starts) n.starts[level] = start
   }
 
+  /** whether another instance went on from this one since it counted: the numbers of its list are not its own any more */
+  passed(numId: number): boolean {
+    const c = this.nums[numId - 1]?.count
+    return !!c && c.at !== numId
+  }
+
+  /** where an instance starts at a level, when it says so */
+  startOf(numId: number, level: number): number | undefined {
+    return this.nums[numId - 1]?.starts?.[level]
+  }
+
   /** whether a list style numbers a level (not bullets nor nothing) */
   numbered(ls: ONode, level: number): boolean {
     const el = children(ls).find((e) => LEVEL_KINDS.has(e.name) && Number(e.attrs['text:level'] ?? 1) - 1 === level)
@@ -194,10 +230,19 @@ export class OdtNumbering {
   }
 
   xml(ns: string): string {
-    const nums = this.nums.map(({ abs, starts }, k) => {
-      const over = starts ? Object.entries(starts).map(([l, v]) => `<w:lvlOverride w:ilvl="${l}"><w:startOverride w:val="${v}"/></w:lvlOverride>`).join('') : ''
-      return `<w:num w:numId="${k + 1}"><w:abstractNumId w:val="${abs}"/>${over}</w:num>`
+    // (the definitions are all known now: the copies are numbered after them)
+    const copies: string[] = []
+    for (const { abs, count } of this.nums) {
+      if (count?.own !== -1) continue
+      count.own = this.absXml.length + copies.length + 1
+      copies.push(this.absXml[abs - 1].replace(/w:abstractNumId="\d+"/, `w:abstractNumId="${count.own}"`))
+    }
+    const nums = this.nums.map(({ abs, starts, count, from = 0 }, k) => {
+      // (one that goes on from another counts on with it: a start for the levels above its first item would begin them
+      // again at their next one)
+      const over = starts ? Object.entries(starts).filter(([l]) => Number(l) >= from).map(([l, v]) => `<w:lvlOverride w:ilvl="${l}"><w:startOverride w:val="${v}"/></w:lvlOverride>`).join('') : ''
+      return `<w:num w:numId="${k + 1}"><w:abstractNumId w:val="${count?.own ?? abs}"/>${over}</w:num>`
     })
-    return `<w:numbering ${ns}>${this.absXml.join('')}${nums.join('')}</w:numbering>`
+    return `<w:numbering ${ns}>${this.absXml.join('')}${copies.join('')}${nums.join('')}</w:numbering>`
   }
 }

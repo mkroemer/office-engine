@@ -8,6 +8,7 @@ import { testFont } from '../test/font-builder'
 import { plainToOffice } from '../src/core/plain'
 import { READY, useBrowser, viewer, type Viewer } from './harness'
 import { bareDocx, para } from '../test/docx-builder'
+import { announce } from '../test/announce'
 
 useBrowser()
 
@@ -232,5 +233,17 @@ describe('a crafted file', () => {
     const v = await viewer({ src: 'samples/sample.xlsx' })
     await openBytes(v, 'evil.docx', await plainToOffice(EVIL_SVG, 'svg', 'evil.svg'))
     await opensAsOpaque(v, '.de-page-inner img')
+  })
+})
+
+describe('a file that unpacks to more than there is room for', () => {
+  test('is refused with words, before a document is shown', async () => {
+    // (a small file that says its body is 3 GB: past any text Chromium holds as one string)
+    const file = await announce(await bareDocx(para('hello')), 'word/document.xml', 3 * 2 ** 30)
+    const v = await viewer({ src: 'big.docx' }, { wait: false, setup: async (x) => x.ctx.route('**/big.docx', async (r) => r.fulfill({ body: Buffer.from(await file.arrayBuffer()) })) })
+    const err = await v.waitEvent('error')
+    expect(err.message).toBe('word/document.xml is too large to open (over 1536 MB unpacked)')
+    expect(await v.page.locator('.de-error').innerText()).toContain('is too large to open')
+    expect(await v.events('load')).toEqual([])
   })
 })

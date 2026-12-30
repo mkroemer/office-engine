@@ -1,7 +1,7 @@
 import type { FmtPatch } from '../../core/xlsx/types'
 import { MARK_KEY, type FormatCommand, type TextFormat } from '../controller'
 import type { DocxEditor, FormatState } from '../docx/DocxEditor'
-import type { PptxEditor, PptxFormat } from '../pptx/PptxEditor'
+import type { PptxFormat, TextCommands } from '../pptx/PptxEditor'
 import { fontName } from './Toolbar'
 
 // The editors' formatting states as the controller's TextFormat, and its commands as editor calls: one formatting
@@ -31,7 +31,7 @@ export function pptxFormat(s: PptxFormat): TextFormat {
   return { bold: s.b, italic: s.i, underline: s.u, strike: s.strike, font: fontName(s.font) || undefined, size: half(s.sz), color: s.color, highlight: s.hl, align: alignOf(s.algn), list: s.bullet === 'bullet' || s.bullet === 'number' ? s.bullet : null }
 }
 
-export function applyPptx(ed: PptxEditor, c: FormatCommand) {
+export function applyPptx(ed: TextCommands, c: FormatCommand) {
   if (c.op === 'toggle') ed.toggle(MARK_KEY[c.mark])
   else if (c.op === 'font') ed.setFont(c.name)
   else if (c.op === 'size') ed.setSize(c.pt)

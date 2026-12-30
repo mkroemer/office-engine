@@ -3,17 +3,18 @@
  * (BIFF5, the "Book" stream: 8-bit strings in the workbook's code page) too. Cells keep their values, formats and
  * formulas (decoded to formula text, with the cached results), and sheets their layout, view, page setup,
  * hyperlinks and comments. Colors are the palette's, or the full colors (theme colors with tints) that Excel 2007+
- * adds. Column and bar charts on a sheet become DrawingML charts. Chart sheets become empty sheets; pictures, other
- * charts, conditional formats and data validation are left out.
+ * adds. Charts become DrawingML charts (a chart sheet: a sheet with its chart); pictures,
+ * conditional formats and data validation are left out.
  */
 import type { Cfb } from '../cfb'
 import { packXlsx, Part, SML_CT as SML, SML_NS, SML_NS_R as NS, smlSheetName, smlVmlNotes, XML_HEAD, xlsxPack, type XlsxPackSheet } from '../../ooxml'
+import { addDocProps, type DocProps } from '../props'
 import { escAttr } from '../../raw'
 import { colName } from '../../xlsx/workbook'
 import { BUILTIN_FORMATS } from '../../xlsx/numfmt'
 import { codepageDecoder, Parts, R, str8At } from './biff'
-import { chartXml, type ChartEnv } from './chart'
-import { drawingXml, type Anchor } from './drawing'
+import { chartSheetSize, chartXml, emptyChartXml, type ChartEnv } from './chart'
+import { chartSheetDrawingXml, drawingXml, type Anchor } from './drawing'
 import { formulaText, quoteSheet, Unsupported, type FormulaEnv } from './formula'
 import { readSheet, type Note, type SheetEnv } from './sheet'
 import { sheetXml, xstr, type SheetOut } from './sheet-xml'
@@ -88,7 +89,10 @@ class XlsBook {
 
   private dv: DataView
 
-  constructor(private data: Uint8Array) {
+  constructor(
+    private data: Uint8Array,
+    private props?: DocProps,
+  ) {
     this.dv = new DataView(data.buffer, data.byteOffset, data.byteLength)
   }
 
@@ -368,24 +372,31 @@ class XlsBook {
       palette: this.palette,
       font: (i) => styles.font(i),
       format: (id) => this.formats.get(id) ?? BUILTIN_FORMATS[id],
+      date1904: this.date1904,
+    }
+    /** a chart that cannot be read leaves a box in its place: the workbook converts either way */
+    const chartOrBox = (pos: number, sheet: number) => {
+      try {
+        return chartXml(chartEnv, this.data, pos, sheet)
+      } catch {
+        return emptyChartXml()
+      }
     }
     /** the sheets with charts: their drawing part and chart parts */
     const drawings = new Map<number, { xml: string; charts: string[] }>()
     const outs: SheetOut[] = this.sheets.map((s, k) => {
       const at = starts[k]
+      // a chart sheet: a sheet with its chart alone, at its size
+      if (s.type === 2 && at >= 0) {
+        drawings.set(k, { xml: chartSheetDrawingXml(chartSheetSize(this.data, at)), charts: [chartOrBox(at, k)] })
+        return { xml: [XML_HEAD, `<worksheet ${NS}><sheetViews><sheetView showGridLines="0" workbookViewId="0"/></sheetViews><sheetData/></worksheet>`], links: [], notes: [], selected: false }
+      }
       if ((s.type !== 0 && s.type !== 1) || at < 0) return { xml: [XML_HEAD, `<worksheet ${NS}><sheetData/></worksheet>`], links: [], notes: [], selected: false }
       const model = readSheet(env, this.data, at)
       const charts: string[] = []
       const anchors: Anchor[] = []
       for (const c of model.charts) {
-        let xml: string | undefined
-        try {
-          xml = chartXml(chartEnv, this.data, c.pos, k)
-        } catch {
-          // a chart is an optional part: the workbook converts without it
-        }
-        if (!xml) continue
-        charts.push(xml)
+        charts.push(chartOrBox(c.pos, k))
         anchors.push(c.anchor)
       }
       if (charts.length) drawings.set(k, { xml: drawingXml(model, anchors), charts })
@@ -405,6 +416,7 @@ class XlsBook {
     })
 
     const pack = xlsxPack(outs.length)
+    addDocProps(pack, this.props)
     // VML shape ids come in blocks of 1024, each block used once in the workbook
     let block = 1
     let chartCount = 0
@@ -448,6 +460,7 @@ class XlsBook {
 
     const first = Math.min(this.firstTab, active)
     return packXlsx({
+      converted: true,
       pack,
       sheets: packSheets,
       stylesXml: styles.xml(),
@@ -570,7 +583,10 @@ export function xlsStream(cfb: Cfb): Uint8Array {
   return stream
 }
 
-/** Converts a BIFF5 / BIFF8 workbook stream (the records, as some programs write them without a compound file) to an XLSX file. */
-export function biffToXlsx(stream: Uint8Array): Promise<Blob> {
-  return new XlsBook(stream).convert()
+/**
+ * Converts a BIFF5 / BIFF8 workbook stream (the records, as some programs write them without a compound file) to an
+ * XLSX file. `props`: what the compound file says of the workbook.
+ */
+export function biffToXlsx(stream: Uint8Array, props?: DocProps): Promise<Blob> {
+  return new XlsBook(stream, props).convert()
 }

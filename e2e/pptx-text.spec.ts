@@ -311,7 +311,7 @@ describe('editing text with tabs and equations', () => {
     // for other programs: what is drawn, with its look and none of the viewer's attributes
     expect(clip['text/html']).toContain('✓')
     expect(clip['text/html']).toContain('Wingdings')
-    expect(clip['text/html']).toContain('font-size: 18pt')
+    expect(clip['text/html']).toContain('font-size:18pt')
     expect(clip['text/html']).not.toMatch(/data-|contenteditable|class=/)
     expect(clip['text/plain']).toBe('\uf0fc')
     await select(v, 0, 5)

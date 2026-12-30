@@ -18,9 +18,9 @@ env:
 
 jobs:
   verify:
-    name: Typecheck, test, build
+    name: Typecheck, build
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
 
@@ -30,10 +30,6 @@ jobs:
 
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
-      # a test that fails is run once more; one that passes then is named in the summary (scripts/retried.sh)
-      - run: set -o pipefail; bun test --retry=1 2>&1 | tee unit.log
-      - if: success() || failure()
-        run: bash scripts/retried.sh unit.log
       - run: bun run build
       - run: bun run build:packages
 
@@ -43,13 +39,34 @@ jobs:
           npm pack --dry-run
           for pkg in packages/*; do (cd "$pkg" && npm pack --dry-run); done
 
-  # The browser tests run as ten jobs side by side, about four minutes each: as one job they took 25 of the 30 minutes
-  # a job may take, and more with every new spec. `bun test --shard` deals the spec files out by how long each took
-  # (`e2e/timings.json`), so a new spec file needs nothing here.
+  # The tests run as several jobs side by side: as one job each, the unit tests took 13 minutes and the browser tests
+  # more than half an hour. `bun test --shard` deals the files out by how long each took (`timings.json` beside them), so
+  # a new test file needs nothing here. (Not `--parallel` in one job: some tests compare how long two sizes take.)
+  unit:
+    name: Unit tests (${{ matrix.shard }}/3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - run: bun install --frozen-lockfile
+      # a test that fails is run once more; one that passes then is named in the summary (scripts/retried.sh)
+      - run: set -o pipefail; bun test --shard=${{ matrix.shard }}/3 --timings=test/timings.json --retry=1 2>&1 | tee unit.log
+      - if: success() || failure()
+        run: bash scripts/retried.sh unit.log
+
   e2e:
     name: Browser tests (${{ matrix.shard }}/10)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -62,8 +79,33 @@ jobs:
           bun-version: ${{ env.BUN_VERSION }}
 
       - run: bun install --frozen-lockfile
+      # The browser and the system packages it wants (fonts, mostly) are kept for this image and this version of
+      # Playwright: Ubuntu's mirror at times gives them at 40 kB/s, which is nine minutes for 22 MB.
+      - id: chromium
+        run: echo "key=chromium-$ImageOS-$ImageVersion-$(node -p "require('playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
+      - id: kept
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/ms-playwright
+            ~/chromium-packages
+          key: ${{ steps.chromium.outputs.key }}
       # same version as the playwright-core devDependency
-      - run: bunx playwright@$(node -p "require('playwright-core/package.json').version") install --with-deps chromium
+      - name: Install Chromium
+        env:
+          KEPT: ${{ steps.kept.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          playwright="playwright@$(node -p "require('playwright-core/package.json').version")"
+          mkdir -p ~/chromium-packages
+          if [ "$KEPT" = true ]; then
+            sudo dpkg -i ~/chromium-packages/*.deb || bunx "$playwright" install-deps chromium
+          else
+            echo 'APT::Keep-Downloaded-Packages "true";' | sudo tee /etc/apt/apt.conf.d/99-keep-packages
+            bunx "$playwright" install --with-deps chromium
+            find /var/cache/apt/archives -maxdepth 1 -name '*.deb' -exec cp {} ~/chromium-packages/ \;
+            ls -l ~/chromium-packages
+          fi
 
       - uses: actions/setup-python@v7
         with:

@@ -2,8 +2,11 @@ import { useRef, useState } from 'react'
 import { cellFormat } from '../edit/format'
 import { isDateFormat } from '../../core/xlsx/numfmt'
 import type { BorderKind, FmtPatch } from '../../core/xlsx/types'
-import { EditorBar } from '../common/Slots'
-import { Btn, ColorBtn, Dropdown, fontOptions, Icon, Menu, Pop, PromptBox, Select, Sep, SizeBox, useDismiss, type DropOption, type IconName } from '../edit/Toolbar'
+import { currencyFormat } from '../../core/number-input'
+import { useLocale } from '../common/locale'
+import { EditorBar, useViewer } from '../common/Slots'
+import { usePopup } from '../edit/popup'
+import { Btn, ColorBtn, Dropdown, fontOptions, Icon, Menu, Pop, PromptBox, Select, Sep, SizeBox, type DropOption, type IconName } from '../edit/Toolbar'
 import { useStrings, type Strings } from '../strings'
 import { shortcut } from '../common/keys'
 
@@ -107,7 +110,7 @@ const CUSTOM = '\u0000custom'
 function NumberFormat({ format, onPick }: { format: string; onPick: (code: string) => void }) {
   const [typing, setTyping] = useState(false)
   const ref = useRef<HTMLSpanElement>(null)
-  useDismiss(ref, typing, () => setTyping(false))
+  const { close, wrap } = usePopup(ref, typing, () => setTyping(false))
   const t = useStrings()
   const known = FORMATS.find((x) => x.value === format)
   const options: DropOption<string>[] = [
@@ -116,16 +119,16 @@ function NumberFormat({ format, onPick }: { format: string; onPick: (code: strin
     { value: CUSTOM, label: t.xlsx.customFormat, sep: true },
   ]
   return (
-    <span ref={ref} className="de-tb-color">
+    <span ref={ref} className="de-tb-color" {...wrap}>
       <Select title={t.xlsx.numberFormat(t.xlsx.formats[known?.k ?? 'custom'])} width={96} menuWidth={270} value={format} options={options} onChange={(v) => (v === CUSTOM ? setTyping(true) : onPick(v))} />
       {typing && (
-        <div className="de-tb-pop" role="dialog" aria-label={t.xlsx.customFormatTitle} onKeyDown={(e) => e.key === 'Escape' && setTyping(false)}>
+        <div className="de-tb-pop" role="dialog" aria-label={t.xlsx.customFormatTitle}>
           <PromptBox
             placeholder={t.xlsx.formatCode}
             initial={format === 'General' ? '' : format}
             ok={t.common.apply}
             onOk={(v) => {
-              setTyping(false)
+              close()
               // (a format code holds 255 characters at most)
               onPick(v.trim().slice(0, 255) || 'General')
             }}
@@ -164,9 +167,14 @@ export function XlsxToolbar(props: {
   /** puts a filter on the table around the selection, or takes the sheet's filter off; without it the toolbar has no Filter button */
   onFilter?: () => void
   onRows: (k: 'rowAbove' | 'rowBelow' | 'colLeft' | 'colRight' | 'delRow' | 'delCol' | 'hideRows' | 'hideCols' | 'unhideRows' | 'unhideCols') => void
+  /** the selected ranges name no rows / columns (whole columns / rows among several): those commands are off */
+  noRows?: boolean
+  noColumns?: boolean
   onFind: () => void
   /** opens the Data validation dialog for the selected cells; without it the toolbar has no button for it */
   onValidation?: () => void
+  /** asks for the link of the selected cells */
+  onLink?: () => void
 }) {
   const { css, onFormat: f } = props
   const [bColor, setBColor] = useState('#000000')
@@ -178,15 +186,18 @@ export function XlsxToolbar(props: {
   const sz = look.size
   const font = look.font ?? ''
   const t = useStrings()
+  const { currency } = useViewer()
+  const locale = useLocale()
+  const money = (currency && currencyFormat(currency, locale)) || '"$"#,##0.00'
   const kb = (label: string, keys: string) => t.edit.keyed(label, keys)
   const borderTitle = (k: BorderKind) => (k === 'none' ? t.xlsx.clearBorders : t.format.borders[k])
   return (
     <EditorBar>
-      <Btn icon="undo" title={kb(t.edit.undo, shortcut('mod+z'))} disabled={!props.canUndo} onClick={props.onUndo} />
-      <Btn icon="redo" title={kb(t.edit.redo, shortcut('mod+y'))} disabled={!props.canRedo} onClick={props.onRedo} />
+      <Btn icon="undo" title={kb(t.edit.undo, shortcut('mod+z', t))} disabled={!props.canUndo} onClick={props.onUndo} />
+      <Btn icon="redo" title={kb(t.edit.redo, shortcut('mod+y', t))} disabled={!props.canRedo} onClick={props.onRedo} />
       <Btn icon="paint" title={t.xlsx.paint} active={props.painter} onClick={props.onPaint} />
       <Sep />
-      <Btn icon="currency" title={t.xlsx.currency} onClick={() => f({ numFmt: '"$"#,##0.00' })} />
+      <Btn icon="currency" title={t.xlsx.currency} onClick={() => f({ numFmt: money })} />
       <Btn icon="percent" title={t.xlsx.percent} onClick={() => f({ numFmt: '0%' })} />
       <Btn icon="decLess" title={t.xlsx.decLess} onClick={() => f({ numFmt: decimals(props.format, -1, props.shownNumber()) })} />
       <Btn icon="decMore" title={t.xlsx.decMore} onClick={() => f({ numFmt: decimals(props.format, 1, props.shownNumber()) })} />
@@ -196,10 +207,10 @@ export function XlsxToolbar(props: {
       <Sep />
       <SizeBox value={sz} sizes={SIZES} onChange={(v) => f({ sz: v })} />
       <Sep />
-      <Btn icon="bold" title={kb(t.edit.bold, shortcut('mod+b'))} active={look.bold} onClick={() => props.onToggle('b')} />
-      <Btn icon="italic" title={kb(t.edit.italic, shortcut('mod+i'))} active={look.italic} onClick={() => props.onToggle('i')} />
-      <Btn icon="underline" title={kb(t.edit.underline, shortcut('mod+u'))} active={look.underline} onClick={() => props.onToggle('u')} />
-      <Btn icon="strike" title={kb(t.edit.strike, shortcut('mod+shift+x'))} active={look.strike} onClick={() => props.onToggle('strike')} />
+      <Btn icon="bold" title={kb(t.edit.bold, shortcut('mod+b', t))} active={look.bold} onClick={() => props.onToggle('b')} />
+      <Btn icon="italic" title={kb(t.edit.italic, shortcut('mod+i', t))} active={look.italic} onClick={() => props.onToggle('i')} />
+      <Btn icon="underline" title={kb(t.edit.underline, shortcut('mod+u', t))} active={look.underline} onClick={() => props.onToggle('u')} />
+      <Btn icon="strike" title={kb(t.edit.strike, shortcut('mod+shift+x', t))} active={look.strike} onClick={() => props.onToggle('strike')} />
       <ColorBtn icon="color" title={t.edit.textColor} value={look.color} onPick={(c) => f({ color: c })} noneLabel={t.edit.automatic} />
       <Sep />
       <ColorBtn icon="fill" title={t.xlsx.fillColor} value={look.highlight} onPick={(c) => f({ fill: c })} noneLabel={t.format.noFill} />
@@ -262,14 +273,14 @@ export function XlsxToolbar(props: {
         label={t.xlsx.rowsMenu}
         icon="rowAdd"
         items={[
-          { value: 'rowAbove', label: t.table.rowAbove, icon: 'rowAbove' },
-          { value: 'rowBelow', label: t.table.rowBelow, icon: 'rowBelow' },
-          { value: 'colLeft', label: t.table.colLeft, icon: 'colLeft' },
-          { value: 'colRight', label: t.table.colRight, icon: 'colRight' },
-          { value: 'delRow', label: t.xlsx.delRows, icon: 'delRow', sep: true },
-          { value: 'delCol', label: t.xlsx.delCols, icon: 'delCol' },
-          { value: 'hideRows', label: t.xlsx.hideRows, icon: 'hide', sep: true },
-          { value: 'hideCols', label: t.xlsx.hideCols, icon: 'hide' },
+          { value: 'rowAbove', label: t.table.rowAbove, icon: 'rowAbove', disabled: props.noRows },
+          { value: 'rowBelow', label: t.table.rowBelow, icon: 'rowBelow', disabled: props.noRows },
+          { value: 'colLeft', label: t.table.colLeft, icon: 'colLeft', disabled: props.noColumns },
+          { value: 'colRight', label: t.table.colRight, icon: 'colRight', disabled: props.noColumns },
+          { value: 'delRow', label: t.xlsx.delRows, icon: 'delRow', sep: true, disabled: props.noRows },
+          { value: 'delCol', label: t.xlsx.delCols, icon: 'delCol', disabled: props.noColumns },
+          { value: 'hideRows', label: t.xlsx.hideRows, icon: 'hide', sep: true, disabled: props.noRows },
+          { value: 'hideCols', label: t.xlsx.hideCols, icon: 'hide', disabled: props.noColumns },
           { value: 'unhideRows', label: t.xlsx.unhideRows, icon: 'view' },
           { value: 'unhideCols', label: t.xlsx.unhideCols, icon: 'view' },
         ]}
@@ -294,7 +305,7 @@ export function XlsxToolbar(props: {
         ]}
         onChange={(v) => props.onSort(v === 'desc')}
       />
-      {props.onFilter && <Btn icon="filter" title={kb(t.xlsx.filter, shortcut('mod+shift+l'))} active={props.filtered} onClick={props.onFilter} />}
+      {props.onFilter && <Btn icon="filter" title={kb(t.xlsx.filter, shortcut('mod+shift+l', t))} active={props.filtered} onClick={props.onFilter} />}
       <Menu
         title={t.xlsx.viewMenuTitle}
         label={t.xlsx.viewMenu}
@@ -309,9 +320,10 @@ export function XlsxToolbar(props: {
         onPick={(v) => (v === 'grid' ? props.onGridlines() : props.onFreeze(v as 'row'))}
       />
       <Sep />
-      <Btn icon="clear" title={kb(t.edit.clearFormat, shortcut('mod+\\'))} onClick={() => f({ clear: true })} />
-      <Btn icon="search" title={kb(t.edit.findReplace, shortcut('mod+f'))} onClick={props.onFind} leaves />
+      <Btn icon="clear" title={kb(t.edit.clearFormat, shortcut('mod+\\', t))} onClick={() => f({ clear: true })} />
+      <Btn icon="search" title={kb(t.edit.findReplace, shortcut('mod+f', t))} onClick={props.onFind} leaves />
       {props.onValidation && <Btn icon="validation" title={t.xlsx.validation} onClick={props.onValidation} />}
+      {props.onLink && <Btn icon="link" title={kb(t.edit.link, shortcut('mod+k', t))} onClick={props.onLink} />}
     </EditorBar>
   )
 }

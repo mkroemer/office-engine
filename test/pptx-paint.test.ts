@@ -2,7 +2,7 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { strFromU8, strToU8, unzipSync, zipSync, zlibSync } from 'fflate'
-import { drawingColor, sheetColor } from '../src/core/color'
+import { cssPaint, drawingColor, sheetColor } from '../src/core/color'
 import { decodePng } from '../src/core/draw/image'
 import type { DrawItem } from '../src/core/draw/types'
 import { FontBook } from '../src/core/font'
@@ -10,13 +10,14 @@ import { patternCover, patternSvg } from '../src/core/pattern'
 import { parsePath } from '../src/core/draw/path'
 import { insidePath, slidePage } from '../src/core/pptx/draw'
 import { LINE_GEOMS, pictureOutline, presetNames, shapeParts } from '../src/core/pptx/geometry'
-import { pathFill, pictureLevels } from '../src/core/pptx/paint'
+import { paintPixels, pathFill, pictureSteps } from '../src/core/pptx/paint'
 import type { SlideEl, SlideModel } from '../src/core/pptx/types'
 import { Engine } from '../src/core/worker/engine'
 import { parseTheme } from '../src/core/theme'
 import type { XEl } from '../src/core/xml'
 import { crc32 } from '../src/core/zipwrite'
 import { slidesToText } from '../src/react/file/text'
+import { dropPainted } from '../src/react/pptx/painted'
 import { testFont } from './font-builder'
 
 const SAMPLE = unzipSync(new Uint8Array(readFileSync(`${import.meta.dir}/../playground/public/samples/sample.pptx`)))
@@ -228,8 +229,8 @@ describe('the text of a styled table', () => {
     const m = await slide()
     expect(run(m, 0, 1)).toMatchObject({ color: '#ffffff', b: true })
     expect(run(m, 1, 1).color).toBe('#000000')
-    // the bands of the built-in look are tints of accent 1, by the same rule
-    expect(own(m, 40, 'table').rows.map((r) => r.cells[1].fill)).toEqual([{ t: 'solid', c: '#4f81bd' }, { t: 'solid', c: '#d0d8e8' }, { t: 'solid', c: '#e9edf4' }])
+    // the bands of the built-in look are tints of accent 1, by the same rule; this table has a total row too
+    expect(own(m, 40, 'table').rows.map((r) => r.cells[1].fill)).toEqual([{ t: 'solid', c: '#4f81bd' }, { t: 'solid', c: '#d0d8e8' }, { t: 'solid', c: '#4f81bd' }])
     await engine.call('pptx.setText', [0, 40, [{ k: 0, runs: [{ text: 'typed', src: [0, 0] }] }], [0, 1]])
     await engine.call('pptx.setText', [0, 40, [{ k: 0, runs: [{ text: 'new' }] }], [0, 2]])
     const saved = await xml()
@@ -255,7 +256,7 @@ describe('pictures', () => {
     expect(own(m, 54, 'pic').fx).toEqual({ lum: { bright: 0.7, contrast: -0.7 } })
     expect(own(m, 55, 'pic').geom).toBe('triangle')
     // the washout of PowerPoint leaves black light, and short of white
-    const [l] = pictureLevels(own(m, 54, 'pic').fx)!.levels
+    const [l] = pictureSteps(own(m, 54, 'pic').fx)!.levels
     expect(l.intercept[0]).toBeCloseTo(0.805)
     expect(l.slope[0] + l.intercept[0]).toBeCloseTo(0.895)
   })
@@ -497,5 +498,278 @@ describe('outlines from a group and from what a shape inherits', () => {
     const saved = await xml()
     expect(saved).toContain('<a:ln w="50800"/>')
     expect(saved).not.toContain('tx1')
+  })
+})
+
+describe('radial and rectangular gradients (#826)', () => {
+  const grad = (path: string, to = '') =>
+    `<a:gradFill><a:gsLst><a:gs pos="0">${rgb('FFFF00')}</a:gs><a:gs pos="100000">${rgb('C00000')}</a:gs></a:gsLst><a:path path="${path}">${to && `<a:fillToRect ${to}/>`}</a:path></a:gradFill>`
+  const corner = 'l="0" t="0" r="100000" b="100000"'
+  const other = 'l="100000" t="100000" r="0" b="0"'
+  const middle = 'l="50000" t="50000" r="50000" b="50000"'
+  const stops = '#ffff00 0%, #c00000 100%'
+
+  test('the centre is where fillToRect says, also outside the box; `rect` keeps the rectangle', async () => {
+    const rows = [grad('circle', corner), grad('circle', other), grad('circle', middle), grad('circle'), grad('circle', 'l="50000" t="-80000" r="50000" b="180000"'), grad('rect', middle), grad('circle', 'l="1e300" t="x"')]
+    const d = await open(deck(rows.map((f, i) => sp(10 + i, f)).join('')))
+    const m = await d.slide()
+    const fills = rows.map((_, i) => own(m, 10 + i, 'shape').fill)
+    expect(fills.slice(0, 6)).toEqual([
+      { t: 'grad', css: `radial-gradient(circle at 0% 0%, ${stops})` },
+      { t: 'grad', css: `radial-gradient(circle at 100% 100%, ${stops})` },
+      { t: 'grad', css: `radial-gradient(circle, ${stops})` },
+      { t: 'grad', css: `radial-gradient(circle, ${stops})` },
+      { t: 'grad', css: `radial-gradient(circle at 50% -80%, ${stops})` },
+      { t: 'grad', css: `radial-gradient(circle, ${stops})`, rect: [0.5, 0.5, 0.5, 0.5] },
+    ])
+    // (numbers that are none: bounded)
+    expect(cssPaint((fills[6] as { css: string }).css)).toBeDefined()
+    // a darkened path of a shape keeps the rectangle
+    expect(pathFill(fills[5]!, 'darken')).toMatchObject({ rect: [0.5, 0.5, 0.5, 0.5] })
+  })
+
+  test('a gradient that does not turn with its shape stays where it is on the slide (#833)', async () => {
+    const lin = (still: string) => `<a:gradFill${still}><a:gsLst><a:gs pos="0">${rgb('FFFF00')}</a:gs><a:gs pos="100000">${rgb('C00000')}</a:gs></a:gsLst><a:lin ang="0"/></a:gradFill>`
+    const at = (id: number, attrs: string, fill: string) => sp(id, fill).replace('<a:xfrm>', `<a:xfrm ${attrs}>`)
+    const still = ' rotWithShape="0"'
+    const cornered = grad('rect', 'l="0" t="0" r="100000" b="100000"').replace('<a:gradFill', `<a:gradFill${still}`)
+    const rows: [string, string][] = [
+      ['rot="1800000"', lin('')], ['rot="1800000"', lin(' rotWithShape="1"')], ['rot="1800000"', lin(still)], ['rot="1800000" flipH="1"', lin(still)], ['rot="1800000" flipV="1"', lin(still)], ['flipH="1" flipV="1"', lin(' rotWithShape="false"')],
+      ['rot="5400000"', cornered], ['rot="10800000" flipH="1"', cornered], ['rot="16200000"', cornered], ['flipV="1"', cornered], ['flipH="1"', cornered],
+    ]
+    const m = await (await open(deck(rows.map(([a, f], i) => at(10 + i, a, f)).join('')))).slide()
+    const fills = rows.map((_, i) => own(m, 10 + i, 'shape').fill as { css: string; rect?: number[] })
+    // the way the colors run, turned and flipped as the shape is: to the right of the slide, but for the first two
+    expect(fills.slice(0, 6).map((f) => /[\d.]+(?=deg)/.exec(f.css)![0])).toEqual(['90', '90', '60', '300', '120', '270'])
+    expect(fills.slice(6).map((f) => f.rect)).toEqual([[0, 1, 1, 0], [0, 1, 1, 0], [1, 0, 0, 1], [0, 1, 1, 0], [1, 0, 0, 1]])
+
+    // the same of the theme's gradient, and of the group's in a shape of the group
+    const style = '<p:style><a:lnRef idx="0"/><a:fillRef idx="1"/><a:effectRef idx="0"/><a:fontRef idx="minor"/></p:style>'
+    const themed = deck(at(30, 'flipH="1"', '').replace('</p:sp>', `${style}</p:sp>`) + grp(40, lin(still), at(41, 'flipH="1"', '<a:grpFill/>') + grp(42, '<a:grpFill/>', at(43, 'rot="1800000"', '<a:grpFill/>'))), {
+      'ppt/theme/theme1.xml': (x) => x.replace(/(<a:fillStyleLst>)<a:solidFill>.*?<\/a:solidFill>/s, `$1${lin(still)}`),
+    })
+    const all = (await (await open(themed)).slide()).els.map((e) => (e as { fill: { css: string } }).fill.css)
+    expect(all.map((c) => /[\d.]+(?=deg)/.exec(c)![0])).toEqual(['270', '270', '60'])
+  })
+
+  test('the PDF draws the same: a circle from the corner, four sides for a rectangle', async () => {
+    const d = await open(deck(sp(10, grad('circle', corner)) + sp(11, grad('rect', corner))))
+    const paints: Extract<DrawItem, { t: 'path' }>[] = []
+    const walk = (items: DrawItem[]) => {
+      for (const it of items) {
+        if (it.t === 'group') walk(it.items)
+        else if (it.t === 'path' && it.fill && it.fill.t !== 'color') paints.push(it)
+      }
+    }
+    walk((await d.page()).items)
+    expect(paints[0].fill).toMatchObject({ t: 'radial', cx: 0, cy: 0, r: Math.hypot(100, 100) })
+    // from the top left corner: across the box, and towards the bottom under the diagonal (none above, none left)
+    expect(paints.slice(1).map((p) => [p.fill!.t, p.d.flatMap((s) => (s.k === 'Z' ? [] : [[s.x, s.y]]))])).toEqual([
+      ['linear', [[0, 0], [100, 0], [100, 100], [0, 100]]],
+      ['linear', [[0, 100], [0, 0], [0, 0], [100, 100]]],
+    ])
+    expect(paints[1].fill).toMatchObject({ x0: 0, y0: 0, x1: 100, y1: 0 })
+    expect(paints[2].fill).toMatchObject({ x0: 0, y0: 0, x1: 0, y1: 100 })
+  })
+})
+
+describe('text that is not wrapped (#828)', () => {
+  test('the PDF lets a longer line run over on the sides its alignment gives', async () => {
+    const box = (id: number, algn: string) =>
+      sp(id, '', `<p:txBody><a:bodyPr wrap="none" lIns="0" rIns="0"/><a:lstStyle/><a:p><a:pPr algn="${algn}"/><a:r><a:rPr lang="en-US" sz="1500"><a:latin typeface="Test Em"/></a:rPr><a:t>abcdefghij</a:t></a:r></a:p></p:txBody>`)
+    const d = await open(deck(box(10, 'l') + box(11, 'ctr') + box(12, 'r')))
+    const xs: number[] = []
+    const walk = (items: DrawItem[]) => {
+      for (const it of items) {
+        if (it.t === 'group') walk(it.items)
+        else if (it.t === 'text') xs.push(it.x)
+      }
+    }
+    walk((await d.page()).items)
+    // ten glyphs of 20 px in a box of 100
+    expect(xs).toEqual([0, -50, -100])
+  })
+})
+
+describe('one color of a picture made see-through (#830)', () => {
+  const change = (from: string, to: string, alpha = '') => `<a:clrChange><a:clrFrom>${rgb(from)}</a:clrFrom><a:clrTo><a:srgbClr val="${to}">${alpha}</a:srgbClr></a:clrTo></a:clrChange>`
+
+  test('is read, and the pixels of that color alone are changed, before the other effects', () => {
+    const steps = pictureSteps({ change: { from: '#ffffff', to: 'rgba(255,255,255,0)' } })!
+    const px = new Uint8Array([255, 255, 255, 255, 255, 255, 254, 255, 255, 0, 0, 128])
+    paintPixels(px, steps)
+    expect([...px]).toEqual([255, 255, 255, 0, 255, 255, 254, 255, 255, 0, 0, 128])
+    const two = new Uint8Array([0, 0, 0, 255])
+    paintPixels(two, pictureSteps({ change: { from: '#000000', to: '#ff0000' }, gray: true }), 0.5)
+    expect([...two]).toEqual([54, 54, 54, 128])
+  })
+
+  test('the PDF has the changed picture, with its transparency', async () => {
+    const d = await open(deck(pic(10, change('FF0000', '00FF00', '<a:alpha val="0"/>'))))
+    const m = await d.slide()
+    expect(own(m, 10, 'pic').fx).toEqual({ change: { from: '#ff0000', to: 'rgba(0,255,0,0)' } })
+    const images: Extract<DrawItem, { t: 'image' }>[] = []
+    const walk = (items: DrawItem[]) => {
+      for (const it of items) {
+        if (it.t === 'group') walk(it.items)
+        else if (it.t === 'image') images.push(it)
+      }
+    }
+    walk((await d.page()).items)
+    const px = await decodePng(images[0].image.bytes)
+    // the red pixel gone, the other as it was
+    expect([...px.alpha!]).toEqual([0, 128])
+    expect(d.warnings).toEqual([])
+  })
+})
+
+describe('effects of a picture that fills a shape or a background (#831)', () => {
+  const fill = (fx: string, rid = 'rIdP') => `<a:blipFill><a:blip r:embed="${rid}">${fx}</a:blip><a:stretch><a:fillRect/></a:stretch></a:blipFill>`
+
+  test('are read into the fill, and the PDF draws the picture see-through and recolored, not the text over it', async () => {
+    const d = await open(deck(sp(10, fill('<a:alphaModFix amt="15000"/>'), text('over')) + sp(11, fill('<a:grayscl/>'))))
+    const m = await d.slide()
+    expect(own(m, 10, 'shape').fill).toMatchObject({ t: 'img', fx: { alpha: 0.15 } })
+    expect(own(m, 11, 'shape').fill).toMatchObject({ t: 'img', fx: { gray: true } })
+    const seen: [number | undefined, DrawItem['t']][] = []
+    const images: Uint8Array[] = []
+    const walk = (items: DrawItem[], opacity?: number) => {
+      for (const it of items) {
+        if (it.t === 'group') walk(it.items, it.opacity ?? opacity)
+        else if (it.t === 'image') (images.push(it.image.bytes), seen.push([opacity, it.t]))
+        else if (it.t === 'text') seen.push([opacity, it.t])
+      }
+    }
+    walk((await d.page()).items)
+    expect(seen).toEqual([[0.15, 'image'], [undefined, 'text'], [undefined, 'image']])
+    const gray = await decodePng(images[1])
+    expect([...gray.color.slice(0, 3)]).toEqual([54, 54, 54])
+  })
+})
+
+describe('the table style a file names without defining it (#832)', () => {
+  const tc = `<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>c</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc>`
+  const table = (flags: string) =>
+    `<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="30" name="T"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="0" y="0"/><a:ext cx="${emu(400)}" cy="${emu(160)}"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblPr ${flags}><a:tableStyleId>{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}</a:tableStyleId></a:tblPr><a:tblGrid>${`<a:gridCol w="${emu(100)}"/>`.repeat(4)}</a:tblGrid>${`<a:tr h="${emu(40)}">${tc.repeat(4)}</a:tr>`.repeat(4)}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>`
+  /** each cell as its fill and its text: 'D' the accent, 'm' the band, '.' the pale; 'B' white bold text */
+  const rows = async (flags: string) => {
+    const d = await open(deck(table(flags)))
+    const el = own(await d.slide(), 30, 'table')
+    const accent = el.rows[0].cells[0].fill as { c: string }
+    const fills = [...new Set(el.rows.flatMap((r) => r.cells.map((c) => (c.fill as { c: string }).c)))]
+    const light = (c: string) => parseInt(c.slice(1, 3), 16) + parseInt(c.slice(3, 5), 16) + parseInt(c.slice(5), 16)
+    fills.sort((a, b) => light(a) - light(b))
+    expect(accent.c).toBeDefined()
+    return el.rows.map((r) =>
+      r.cells
+        .map((c) => {
+          const run = c.text!.paras[0].runs[0]
+          return 'Dm.'[fills.length === 2 ? [0, 2][fills.indexOf((c.fill as { c: string }).c)] : fills.indexOf((c.fill as { c: string }).c)] + (run.b && run.color === '#ffffff' ? 'B' : ' ')
+        })
+        .join(''),
+    )
+  }
+
+  test('has the total row, the first and last column and the banded columns', async () => {
+    expect(await rows('firstRow="1" firstCol="1" lastCol="1" lastRow="1" bandCol="1"')).toEqual(['DBDBDBDB', 'DBm . DB', 'DBm . DB', 'DBDBDBDB'])
+    expect(await rows('firstRow="1" bandRow="1"')).toEqual(['DBDBDBDB', 'm m m m ', '. . . . ', 'm m m m '])
+  })
+})
+
+describe('text that does not fit in its columns (#836)', () => {
+  /** ten lines of 24 px in two columns of a box 100 wide and `h` high */
+  const lines = async (h: number) => {
+    const body = `<p:txBody><a:bodyPr numCol="2" lIns="0" rIns="0" tIns="0" bIns="0"/><a:lstStyle/>${Array.from({ length: 10 }, () => '<a:p><a:r><a:rPr lang="en-US" sz="1500"><a:latin typeface="Test Em"/></a:rPr><a:t>ab</a:t></a:r></a:p>').join('')}</p:txBody>`
+    const d = await open(deck(`<p:sp>${nv(10)}<p:spPr>${xfrm(0, 0, 100, h)}${prst('rect')}</p:spPr>${body}</p:sp>`))
+    const at: [number, number][] = []
+    const walk = (items: DrawItem[], dx = 0, dy = 0) => {
+      for (const it of items) {
+        if (it.t === 'group') walk(it.items, dx + (it.transform?.[4] ?? 0), dy + (it.transform?.[5] ?? 0))
+        else if (it.t === 'text') at.push([it.x + dx, it.y + dy])
+      }
+    }
+    walk((await d.page()).items)
+    return [at.filter(([x]) => x < 50).length, at.filter(([x]) => x >= 50).length]
+  }
+
+  test('in a PDF too the columns get as high as the text needs, and no higher than the box where it fits', async () => {
+    expect(await lines(100)).toEqual([5, 5])
+    expect(await lines(200)).toEqual([8, 2])
+    expect(await lines(10)).toEqual([5, 5])
+  })
+})
+
+describe('the text of a shape flipped vertically (#885)', () => {
+  test('is turned half round in the PDF; one that grows to its text keeps the side its text begins at', async () => {
+    const shape = (id: number, flip: string, fit = '') =>
+      `<p:sp>${nv(id)}<p:spPr><a:xfrm${flip}><a:off x="0" y="${emu(200)}"/><a:ext cx="${emu(100)}" cy="${emu(20)}"/></a:xfrm>${prst('rect')}${solid('00FF00')}</p:spPr>` +
+      `<p:txBody><a:bodyPr lIns="0" rIns="0" tIns="0" bIns="0">${fit}</a:bodyPr><a:lstStyle/><a:p><a:r><a:rPr lang="en-US" sz="1500"><a:latin typeface="Test Em"/></a:rPr><a:t>ab</a:t></a:r></a:p><a:p><a:r><a:rPr lang="en-US" sz="1500"><a:latin typeface="Test Em"/></a:rPr><a:t>cd</a:t></a:r></a:p></p:txBody></p:sp>`
+    const d = await open(deck(shape(10, ''), {}))
+    const e = await open(deck(shape(10, ' flipV="1"') + shape(11, ' flipV="1"', '<a:spAutoFit/>')))
+    const matrices = async (x: Awaited<ReturnType<typeof open>>) => {
+      const out: { flipped: boolean; box: number[] }[] = []
+      const page = await x.page()
+      const walk = (items: DrawItem[], seen: number[][]) => {
+        for (const it of items) {
+          if (it.t === 'group') walk(it.items, it.transform ? [...seen, it.transform] : seen)
+          else if (it.t === 'text' && it.text === 'ab') out.push({ flipped: seen.some((m) => Math.abs(m[0] + 1) < 1e-9 && Math.abs(m[3] + 1) < 1e-9), box: seen[0].slice(4) })
+        }
+      }
+      walk(page.items, [])
+      return out
+    }
+    expect((await matrices(d)).map((m) => m.flipped)).toEqual([false])
+    const flipped = await matrices(e)
+    expect(flipped.map((m) => m.flipped)).toEqual([true, true])
+    // two lines of 24 px in 20: the grown box goes up from its bottom, where the text begins
+    expect(flipped[1].box).toEqual([0, 172])
+  })
+})
+
+describe('glow, soft edges and inner shadow (#889)', () => {
+  const fx = (e: string) => `<a:effectLst>${e}</a:effectLst>`
+  const glow = (rad: number | string) => `<a:glow rad="${rad}">${rgb('FF0000')}</a:glow>`
+  const soft = (rad: number) => `<a:softEdge rad="${rad}"/>`
+  const inner = `<a:innerShdw blurRad="${emu(12)}" dist="${emu(10)}" dir="5400000">${rgb('000000')}</a:innerShdw>`
+  const effects = async (shapes: string) => (await (await open(deck(shapes))).slide()).els.flatMap((e) => (e.t === 'shape' || e.t === 'pic' ? [e.effects] : [])).slice(-1)[0]
+
+  test('are read for shapes and pictures, no longer than 200 px, edges no softer than half the outline', async () => {
+    expect(await effects(sp(10, solid('0000FF') + fx(glow(emu(12)) + inner + soft(emu(8)))))).toEqual({ glow: { c: '#ff0000', r: 12 }, soft: 8, inner: { c: '#000000', blur: 12, dx: 0, dy: 10 } })
+    expect(await effects(pic(11, '', prst('rect'), 'rIdP', '', fx(glow(emu(5)))))).toEqual({ glow: { c: '#ff0000', r: 5 } })
+    expect(await effects(sp(12, solid('0000FF') + fx(glow('99999999999') + soft(emu(4000)))))).toEqual({ glow: { c: '#ff0000', r: 200 }, soft: 50 })
+    for (const bad of [fx(glow('-1') + soft(0)), fx(glow('wide')), fx('<a:reflection/>'), fx('')]) expect(await effects(sp(13, solid('0000FF') + bad))).toBeUndefined()
+  })
+
+  test('in a PDF the glow is drawn under the outline, and what is left out is said', async () => {
+    const colored = async (spPr: string) => {
+      const { page, warnings } = await open(deck(sp(20, spPr)))
+      return { colors: fills((await page()).items).map((c) => `${c.r},${c.g},${c.b}`).filter((c) => c !== '255,255,255'), warnings: warnings.filter((w) => w.includes('Soft edges')) }
+    }
+    const lit = await colored(solid('0000FF') + fx(glow(emu(12))))
+    expect([lit.colors[0], lit.colors.at(-1), lit.warnings]).toEqual(['255,0,0', '0,0,255', []])
+    expect((await colored(solid('0000FF') + fx(soft(emu(8))))).warnings).toHaveLength(1)
+    // nothing drawn of the shape itself: nothing glows
+    expect((await colored(fx(glow(emu(12))))).colors).toEqual([])
+  })
+})
+
+describe('pictures repainted and no longer shown (#830)', () => {
+  test('are kept up to a bound, the ones released longest ago let go first; one still shown stays', () => {
+    const entry = (bytes: number, users = 0) => ({ url: Promise.resolve(''), done: `u${bytes}`, bytes, users })
+    const all = new Map([['shown', entry(900, 1)], ['as it is', entry(0)], ['old', entry(60)], ['mid', entry(30)], ['new', entry(20)]])
+    const revoked: string[] = []
+    dropPainted(all, { count: 10, bytes: 60 }, (u) => revoked.push(u))
+    expect([[...all.keys()], revoked]).toEqual([['shown', 'mid', 'new'], ['u60']])
+    dropPainted(all, { count: 1, bytes: 1000 }, (u) => revoked.push(u))
+    expect([[...all.keys()], revoked]).toEqual([['shown', 'new'], ['u60', 'u30']])
+  })
+})
+
+describe('a text outline of no width (#886)', () => {
+  test('is a hairline, on screen as in the PDF', async () => {
+    const body = `<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US"><a:ln w="0">${solid('C00000')}</a:ln><a:noFill/></a:rPr><a:t>x</a:t></a:r></a:p></p:txBody>`
+    const { slide } = await open(deck(sp(90, '', body)))
+    const el = (await slide()).els.find((e) => e.t === 'shape' && e.sid === 90) as Extract<SlideEl, { t: 'shape' }>
+    expect(el.text!.paras[0].runs[0].line!.w).toBeCloseTo(1 / 3, 3)
   })
 })

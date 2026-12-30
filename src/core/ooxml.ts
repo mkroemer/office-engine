@@ -109,6 +109,7 @@ export class OoxmlPack {
   private files = new Map<string, PartData>()
   private overrides = new Map<string, string>()
   private defaults = new Set<string>()
+  private rootRels: string[] = []
 
   /** `main`: path of the main part; `mime`: type of the package, which the main part's content type is made of */
   constructor(
@@ -130,6 +131,12 @@ export class OoxmlPack {
     if (contentType) this.declare(path, contentType)
     if (part?.rels.length) this.addRels(part)
     return this
+  }
+
+  /** adds a part that the package itself relates to (its properties) */
+  addRoot(type: string, path: string, data: PartData, contentType: string): this {
+    this.rootRels.push(`<Relationship Id="rId${this.rootRels.length + 2}" Type="${type}" Target="${path}"/>`)
+    return this.add(path, data, contentType)
   }
 
   /** adds a `Part` and its `.rels` (even when `rels` is empty if `alwaysRels` is set) */
@@ -173,17 +180,17 @@ export class OoxmlPack {
   }
 
   /** writes the ZIP blob: `[Content_Types].xml` and `_rels/.rels` first, as Office does, then the parts as added */
-  pack(extraRootRels = '', opts?: { undated?: boolean }): Promise<Blob> {
-    return writeZip(this.parts(extraRootRels), this.mime, opts)
+  pack(opts?: { undated?: boolean }): Promise<Blob> {
+    return writeZip(this.parts(), this.mime, opts)
   }
 
   /** the files of the package, not packed */
-  parts(extraRootRels = ''): Map<string, PartData> {
+  parts(): Map<string, PartData> {
     const overrides = [...this.overrides].map(([path, type]) => `<Override PartName="/${path}" ContentType="${type}"/>`).join('')
     const types =
       `${XML_HEAD}<Types xmlns="${CT_NS}"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
       `<Default Extension="xml" ContentType="application/xml"/>${[...this.defaults].join('')}${overrides}</Types>`
-    return new Map<string, PartData>([['[Content_Types].xml', types], ['_rels/.rels', rootRelsXml(this.main, extraRootRels)], ...this.files])
+    return new Map<string, PartData>([['[Content_Types].xml', types], ['_rels/.rels', rootRelsXml(this.main, this.rootRels.join(''))], ...this.files])
   }
 }
 
@@ -315,6 +322,9 @@ export function xlsxPack(sheets: number): OoxmlPack {
   return pack
 }
 
+/** how a workbook made from another format says so (`fileVersion appName`) */
+export const CONVERTED = 'converted'
+
 /** Writes an XLSX package (workbook, sheets, styles, sharedStrings, and any extra parts already added to `pack`, an `xlsxPack`). */
 export function packXlsx(opts: {
   pack?: OoxmlPack
@@ -327,6 +337,8 @@ export function packXlsx(opts: {
   workbookPr?: boolean
   definedNames?: string
   fullCalcOnLoad?: boolean
+  /** made from a file of another format, not every macro and name of which is kept */
+  converted?: boolean
 }): Promise<Blob> {
   const pack = opts.pack ?? xlsxPack(opts.sheets.length)
   const wb = new Part('xl/workbook.xml')
@@ -345,7 +357,7 @@ export function packXlsx(opts: {
   const pr = opts.date1904 ? '<workbookPr date1904="1"/>' : opts.workbookPr ? '<workbookPr/>' : ''
   const first = opts.firstSheet && opts.firstSheet > 0 ? ` firstSheet="${opts.firstSheet}"` : ''
   const wbXml =
-    `${XML_HEAD}<workbook ${SML_NS_R}>${pr}<bookViews><workbookView${first} activeTab="${Math.max(0, opts.activeTab)}"/></bookViews>` +
+    `${XML_HEAD}<workbook ${SML_NS_R}>${opts.converted ? `<fileVersion appName="${CONVERTED}"/>` : ''}${pr}<bookViews><workbookView${first} activeTab="${Math.max(0, opts.activeTab)}"/></bookViews>` +
     `<sheets>${sheetTags}</sheets>${opts.definedNames ?? ''}${opts.fullCalcOnLoad ? '<calcPr fullCalcOnLoad="1"/>' : ''}</workbook>`
   return pack.addMain(wb, wbXml).pack()
 }
@@ -398,3 +410,10 @@ export function pmlPresentationXml(opts: { masterIds: string; sldIds: string; cx
     `${opts.sldIds ? `<p:sldIdLst>${opts.sldIds}</p:sldIdLst>` : ''}<p:sldSz cx="${opts.cx}" cy="${opts.cy}"/><p:notesSz cx="${opts.notesCx ?? 6858000}" cy="${opts.notesCy ?? 9144000}"/></p:presentation>`
   )
 }
+
+/**
+ * What an `a:blip` holds beside its picture when it has an SVG version: `r:embed` names the raster every program draws,
+ * this extension the SVG the newer ones draw instead (MS-ODRAWXML). `rid`: the relationship to the SVG.
+ */
+export const svgBlipExt = (rid: string): string =>
+  `<a:extLst xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:ext uri="{96DAC541-7B7A-43D3-8B79-37D633B846F1}"><asvg:svgBlip xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main" r:embed="${rid}"/></a:ext></a:extLst>`

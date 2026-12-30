@@ -301,8 +301,8 @@ describe('the look follows the table, and the file does not change by it', () =>
     expect((await looks(o))('A1')!.background).toBe(BLUE)
     await o.engine.call('xlsx.bookOp', [{ op: 'duplicate', index: 0 }])
     await o.load(1)
-    // (a copy of a sheet gets none of its tables, so it is drawn as plain cells)
-    expect((await looks(o, 1))('A1')).toBeUndefined()
+    // (a copy of a sheet has a copy of its tables, drawn like them)
+    expect((await looks(o, 1))('A1')!.background).toBe(BLUE)
     expect((await looks(o))('A1')!.background).toBe(BLUE)
   })
 

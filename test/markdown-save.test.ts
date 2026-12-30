@@ -152,7 +152,7 @@ describe('#174: one character typed, and only it changes in the file', () => {
     ['a reference link', 'See [site][r] and Edit me\n\n[r]: https://example.com\n', 'Edit me'],
     ['a setext heading', 'Edit me\n=======\n', 'Edit me'],
     ['an address in angle brackets', 'see <https://example.com> Edit me\n', 'Edit me'],
-    ['HTML and a comment', 'H<sub>2</sub>O <!-- note --> Edit me\n', 'Edit me'],
+    ['HTML and a comment', 'H<sub>2</sub>O <kbd>k</kbd> <!-- note --> Edit me\n', 'Edit me'],
     ['a footnote', 'text[^1] more.\n\n[^1]: note\n', 'more.'],
     ['numbers from 5', '5. five\n6. Edit me\n7. seven\n', 'Edit me'],
     ['task boxes', '- [ ] open\n- [x] done Edit me\n', 'Edit me'],
@@ -192,7 +192,7 @@ const pick = <T>(a: T[]) => a[rnd(a.length)]
 let made = 0
 const w = () => `w${(made++).toString(36)}`
 const ws = () => Array.from({ length: 1 + rnd(3) }, w).join(' ')
-const inline = () => pick([ws, ws, ws, () => `**${w()}** ${w()}`, () => `${w()} *${w()}*`, () => `\`${w()}\` ${w()}`, () => `$${w()}$ ${w()}`, () => `[${w()}](http://e.com/${w()})`, () => `![${w()}](p.png)`, () => `~~${w()}~~ ${w()}`, () => `[${w()}][r] ${w()}`, () => `${w()} <sub>${w()}</sub>`])()
+const inline = () => pick([ws, ws, ws, () => `**${w()}** ${w()}`, () => `${w()} *${w()}*`, () => `\`${w()}\` ${w()}`, () => `$${w()}$ ${w()}`, () => `[${w()}](http://e.com/${w()})`, () => `![${w()}](p.png)`, () => `~~${w()}~~ ${w()}`, () => `[${w()}][r] ${w()}`, () => `${w()} <sub>${w()}</sub>`, () => `${w()}<sup>${w()}</sup> <kbd>${w()}</kbd>`])()
 const list = () => {
   const kind = pick(['-', '*', '+', '1.', '1)', '7.', 'task', 'all1'])
   const loose = !rnd(6)
@@ -570,7 +570,8 @@ describe('what stands in a paragraph goes where its text goes', () => {
       ['aaa\n\n![p](x.png) t\n', '\uFFFC t', 'aaa![p](x.png) t\n'],
       ['aaa\n\n![p](https://e.com/x.png) t\n', '\uFFFC t', 'aaa![p](https://e.com/x.png) t\n'],
       ['# Title\n\n![build](https://i.io/b.svg)\n', '\uFFFC', '# Title![build](https://i.io/b.svg)\n'],
-      ['aaa\n\nH<sub>2</sub>O\n', 'H<sub>', 'aaaH<sub>2</sub>O\n'],
+      ['aaa\n\nH<kbd>2</kbd>O\n', 'H<kbd>', 'aaaH<kbd>2</kbd>O\n'],
+      ['aaa\n\nH<sub>2</sub>O\n', 'H2O', 'aaaH<sub>2</sub>O\n'],
       ['aaa\n\nsee <!-- c --> x\n', 'see', 'aaasee <!-- c --> x\n'],
       ['aaa\n\nsee [t](http://e.com "T")\n', 'see', 'aaasee [t](http://e.com "T")\n'],
       ['aaa\n\nsee [t][r]\n\n[r]: http://e.com\n', 'see', 'aaasee [t][r]\n\n[r]: http://e.com\n'],
@@ -635,7 +636,7 @@ describe('every construct on either side of a join, a split, a selection deleted
     ['![pic](x.png)', '\uFFFC'],
     ['![web](https://e.com/w.png)', '\uFFFC'],
     ['[![badge](https://i.io/b.svg)](https://ci.example.com)', '\uFFFC'],
-    ['H<sub>2</sub>O', 'H<sub>2</sub>O'],
+    ['H<kbd>2</kbd>O', 'H<kbd>2</kbd>O'],
     ['<!-- note -->', '<!-- note -->'],
     ['[titled](http://e.com "T")', 'titled'],
     ['[referred][r]', 'referred'],
@@ -918,7 +919,7 @@ describe('a marked stretch whose text is no longer the words of its construct', 
 
   /** [as written, its words] */
   const EACH: [string, string][] = [
-    ['H<sub>2</sub>O', '<sub>'],
+    ['H<kbd>2</kbd>O', '<kbd>'],
     ['<!-- note -->', '<!-- note -->'],
     ['[titled](http://e.com "T")', 'titled'],
     ['[referred][r]', 'referred'],
@@ -1094,8 +1095,7 @@ describe('a picture named by an address is one item', () => {
     await other.settled()
     expect(pictures(other).map((p) => p.x.alt)).toEqual(['b', 'logo'])
     const out = await save('to \n\nend\n', other)
-    // (the link's title is the first file's writing of it: it does not come along)
-    expect(out).toEqual({ text: `to \n\nend[![b](${B})](https://ci.example) ![logo](<i/my logo.png>)\n`, lost: [] })
+    expect(out).toEqual({ text: `to \n\nend[![b](${B})](https://ci.example "T") ![logo](<i/my logo.png>)\n`, lost: [] })
     d.client.destroy()
     other.client.destroy()
   })
@@ -1464,6 +1464,26 @@ describe('what a file cannot hold rewrites its own block only', () => {
   })
 })
 
+describe('the first block of an item, written anew', () => {
+  const A = '[a](http://e.com)'
+  for (const [md, want] of [
+    [`- > ${A}\n`, `- > ${A}Z\n`],
+    [`1. > ${A}\n2. b\n`, `1. > ${A}Z\n\n2. b\n`],
+    [`- > > ${A}\n`, `- > > ${A}Z\n`],
+    [`- > - ${A}\n- b\n`, `- > - ${A}Z\n- b\n`],
+    [`- - > ${A}\n`, `- - > ${A}Z\n`],
+    [`> - > ${A}\n`, `> - > ${A}Z\n`],
+    [`- # ${A}\n`, `- # ${A}Z\n`],
+  ])
+    test(`typed after the link: ${JSON.stringify(md)}`, async () => {
+      const out = await changed(md, (d) => {
+        const [pa] = find(d, 'a')
+        opInsert(d.ed, at(pa, 1), 'Z')
+      })
+      expect(out).toEqual({ text: want, lost: [] })
+    })
+})
+
 describe('the look of the document', () => {
   test('a link is blue and underlined', async () => {
     const d = await open('[words](http://a.com) end\n')
@@ -1507,7 +1527,9 @@ describe('any file, typed into', () => {
         // (typed into a picture's words it is the same picture with other words, where the one before is no longer)
         const address = (x: string) => /^picture !\[.*(\]\(.*)$/s.exec(x)?.[1]
         const reworded = more(constructs(md), constructs(out)).map(address)
-        const added = more(constructs(out), constructs(md)).filter((x) => /^(html|tag|footnote|charref|picture) /.test(x) && !/^tag <\/?(strong|em|del)>/.test(x) && !(address(x) && reworded.includes(address(x))))
+        // (a `<` typed behind a comment stands in its block of HTML, where a backslash shows: `&lt;` is how it is written)
+        const escaped = text.startsWith('<!--') && typed_.includes('<')
+        const added = more(constructs(out), constructs(md)).filter((x) => /^(html|tag|footnote|charref|picture) /.test(x) && !/^tag <\/?(strong|em|del|sup|sub)>/.test(x) && !(escaped && x === 'charref &lt;') && !(address(x) && reworded.includes(address(x))))
         // (typed inside what is shown as text, it is of that: said. Typed beside a drawing, it is a block of its own in
         // a file, and that is said too)
         const split = lost.includes('break') && (md.match(/```mermaid/g)?.length ?? 0) === (out.match(/```mermaid/g)?.length ?? 0)

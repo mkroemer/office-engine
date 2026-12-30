@@ -1,0 +1,195 @@
+/**
+ * The data labels of a chart, for every chart type: what a point's label says, how it looks and in which color. A
+ * label is one or more lines, each a text or runs with looks of their own (`Span`).
+ */
+import { lineHeight, textWidth, type Span, type Svg } from '../diagram/svg'
+import { parseColor } from '../draw/path'
+import { dict } from '../dict'
+import { cssFont } from '../fonts'
+import { labelsAt, type ChartModel, type ChartSeries, type DataLabels, type FillLook, type TextRun } from './chart'
+import { formatValue } from './numfmt'
+
+const PX = 96 / 72
+
+export interface PointLabel {
+  settings: DataLabels
+  lines: (string | Span[])[]
+  size: number
+  bold?: boolean
+  /** the color the file gives */
+  color?: string
+  font?: string
+}
+
+/** what a label can show that its series does not hold: a slice's share, a bubble's size */
+export interface PointFacts {
+  share?: number
+}
+
+const fmt = (v: number, f: string | undefined, date1904: boolean) => (Number.isFinite(v) ? formatValue(v, f || 'General', date1904).text : '')
+
+/** the most characters a label shows of one text */
+const MAX_TEXT = 500
+
+/**
+ * The label point `k` of `s` shows, or undefined where it shows none. `sep`: what Excel writes between its parts
+ * where the file says nothing.
+ */
+export function pointLabel(m: ChartModel, s: ChartSeries, k: number, facts: PointFacts = {}, sep = ', '): PointLabel | undefined {
+  const l = labelsAt(s, k)
+  if (!l) return undefined
+  // (a label is drawn for an empty cell only where the chart shows it as zero)
+  const v = s.values[k] ?? (m.blanks === 'zero' ? 0 : null)
+  const share = facts.share
+  const percent = () => (share === undefined ? '' : fmt(share, l.format?.includes('%') ? l.format : '0%', m.date1904))
+  // (in the unit of its axis, as the axis' own numbers are)
+  const value = () => (v === null || v === undefined ? '' : fmt(s.units ? v / s.units : v, l.format ?? s.format, m.date1904))
+  const fields: Record<string, () => string | undefined> = dict({
+    VALUE: value,
+    YVALUE: value,
+    SERIESNAME: () => s.name,
+    CATEGORYNAME: () => s.cats[k] ?? '',
+    XVALUE: () => (s.xs ? (s.xs[k] === null || s.xs[k] === undefined ? '' : fmt(s.xs[k]!, s.xFormat, m.date1904)) : (s.cats[k] ?? '')),
+    PERCENTAGE: percent,
+    CELLRANGE: () => s.labelRange?.[k],
+    BUBBLESIZE: () => (s.sizes?.[k] === null || s.sizes?.[k] === undefined ? '' : fmt(s.sizes[k]!, l.format, m.date1904)),
+  })
+  const look = { size: (l.text?.size ?? m.fontSize) * PX, bold: l.text?.bold, color: l.text?.color, font: l.text?.font && cssFont(l.text.font) }
+  let lines: (string | Span[])[]
+  if (l.rich) {
+    const span = (r: TextRun): Span => ({
+      text: ((r.field ? fields[r.field.toUpperCase()]?.() : undefined) ?? r.text).slice(0, MAX_TEXT),
+      ...(r.color ? { color: r.color } : {}),
+      ...(r.size ? { size: r.size * PX } : {}),
+      ...(r.bold !== undefined ? { bold: r.bold } : {}),
+      ...(r.font ? { font: cssFont(r.font) } : {}),
+    })
+    lines = l.rich.flatMap((p): (string | Span[])[] => {
+      const spans = p.map(span)
+      // a line break inside a field or a cell's text starts a line of its own
+      return spans.some((x) => x.text.includes('\n')) ? spans.map((x) => x.text).join('').split('\n') : [spans]
+    })
+  } else {
+    const parts: string[] = []
+    if (l.range && s.labelRange?.[k]) parts.push(s.labelRange[k])
+    if (l.series) parts.push(s.name)
+    if (l.category) parts.push(s.cats[k] ?? '')
+    if (l.value) parts.push(value())
+    if (l.percent && share !== undefined) parts.push(percent())
+    if (l.bubbleSize && s.sizes) parts.push(fields.BUBBLESIZE()!)
+    if (!parts.length) return undefined
+    lines = parts.map((p) => p.slice(0, MAX_TEXT)).join(l.sep ?? sep).split('\n')
+  }
+  return { settings: l, lines, ...look }
+}
+
+/** a label's widest line and its height, px */
+export function labelSize(label: PointLabel): { w: number; h: number } {
+  const width = (line: string | Span[]) =>
+    typeof line === 'string' ? textWidth(line, label.size, label.bold) : line.reduce((a, r) => a + textWidth(r.text, r.size ?? label.size, r.bold ?? label.bold), 0)
+  return { w: label.lines.reduce((a, line) => Math.max(a, width(line)), 0), h: label.lines.length * lineHeight(label.size) }
+}
+
+/** how light a color looks (WCAG's relative luminance) */
+function luminance(color: string): number | undefined {
+  const c = parseColor(color)
+  if (!c) return undefined
+  const channel = (v: number) => (v / 255 <= 0.04045 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4)
+  return 0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b)
+}
+
+export function contrast(a: string, b: string): number {
+  const x = luminance(a)
+  const y = luminance(b)
+  return x === undefined || y === undefined ? 21 : (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05)
+}
+
+/** how tall a digit or a capital stands, in parts of the font's size */
+const CAP_HEIGHT = 0.72
+
+type Rgb = [number, number, number]
+
+/** `color` as it looks over `under`; one that is no color leaves `under` */
+function over(color: string | null | undefined, under: Rgb): Rgb {
+  const c = parseColor(color)
+  if (!c) return under
+  return [c.r, c.g, c.b].map((v, i) => v * c.a + under[i] * (1 - c.a)) as Rgb
+}
+
+/**
+ * The one color a fill looks like over `under`, for telling what can be read on it: a gradient's is the mean of its
+ * stops (a label in the middle of a mark lies about there), a pattern's the even mix of its two colors (tiles cover
+ * from a twentieth to nine tenths of theirs).
+ */
+function flat(fill: string | null | undefined, look: FillLook | undefined, under: Rgb): Rgb {
+  const colors = !look ? [fill] : look.kind === 'gradient' ? look.stops.map((s) => s.color) : [look.fg, look.bg]
+  if (fill === null || !colors.length) return under
+  const seen = colors.map((c) => over(c, under))
+  return [0, 1, 2].map((i) => seen.reduce((a, c) => a + c[i], 0) / seen.length) as Rgb
+}
+
+/**
+ * What a mark's fill looks like where it is drawn: over the plot area's fill (of a chart that has one drawn), the
+ * chart area's, and what lies under the chart (a slide's background; else the white of a page or sheet).
+ */
+function markColor(m: ChartModel, on: NonNullable<LabelPlace['on']>): string {
+  let under: Rgb = over(m.under, [255, 255, 255])
+  if (m.bg !== null) under = flat(m.bg ?? '#ffffff', m.bgLook, under)
+  if (on.plot && m.plotFill) under = flat(m.plotFill, m.plotLook, under)
+  return `#${flat(on.fill, on.look, under).map((v) => Math.round(v).toString(16).padStart(2, '0')).join('')}`
+}
+
+/**
+ * The color of a label the file gives none: the chart's text color. One that lies whole on a mark (`on`, its fill)
+ * against which that color cannot be read is white instead, or black where white cannot be read either.
+ */
+export function labelColor(m: ChartModel, label: PointLabel, on?: string): string {
+  if (label.color) return label.color
+  if (!on || contrast(m.textColor, on) >= 3) return m.textColor
+  return contrast('#ffffff', on) >= 3 ? '#ffffff' : '#000000'
+}
+
+export interface LabelPlace {
+  x: number
+  y: number
+  anchor?: 'start' | 'middle' | 'end'
+  /** the mark the label stands on: its fill and the room there; `plot`: the plot area's fill is drawn under it */
+  on?: { fill: string | null; look?: FillLook; plot?: boolean; w: number; h: number }
+  /** the color chosen for it with the other labels around it */
+  color?: string
+}
+
+/** whether the mark holds the label: what is seen of it is its digits, not the line's spacing above and below them */
+function holds(label: PointLabel, on: NonNullable<LabelPlace['on']>): boolean {
+  const box = labelSize(label)
+  return box.w <= on.w + 0.5 && box.h - lineHeight(label.size) + label.size * CAP_HEIGHT <= on.h + 0.5
+}
+
+/**
+ * Gives the labels of one pie the same color, as Excel writes them: the chart's text color where it can be read
+ * wherever one of them lies, else white or black where that can. Where none can, each keeps a color of its own.
+ */
+export function oneColor(m: ChartModel, labels: readonly { label: PointLabel; place: LabelPlace }[]) {
+  const inside = labels.filter(({ label, place }) => !label.color && place.on?.fill)
+  if (!inside.length) return
+  // (one its slice does not hold, or one moved, is read over what surrounds the slice)
+  const grounds = inside.map(({ label, place }) => markColor(m, holds(label, place.on!) && !label.settings.move ? place.on! : { ...place.on!, fill: null }))
+  const color = [m.textColor, '#ffffff', '#000000'].find((c) => grounds.every((g) => contrast(c, g) >= 3))
+  if (color) for (const { place } of inside) place.color = color
+}
+
+/**
+ * Draws a point's label at its place, moved where the file moved it (a chart of `size` px), with a line back to the
+ * place it left where the chart shows such lines.
+ */
+export function drawLabel(svg: Svg, m: ChartModel, label: PointLabel, place: LabelPlace, size: { w: number; h: number }) {
+  const { move, leader } = label.settings
+  let { x, y } = place
+  if (move) {
+    x += move.x * size.w
+    y += move.y * size.h
+    if (leader && Math.hypot(x - place.x, y - place.y) > label.size * 2) svg.line(place.x, place.y, x, y, { stroke: m.axisColor, sw: 1 })
+  }
+  const color = place.color ?? labelColor(m, label, place.on?.fill && !move && holds(label, place.on) ? markColor(m, place.on) : undefined)
+  svg.text(x, y, label.lines, { size: label.size, color, bold: label.bold, font: label.font, anchor: place.anchor ?? 'middle' })
+}

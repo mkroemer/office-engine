@@ -5,13 +5,40 @@
 
 /** the tone marks (combining grave, acute, tilde, hook above, dot below) */
 const TONE = /[\u0300\u0301\u0303\u0309\u0323]/g
-/** a tone mark right after a vowel (the base letters Windows-1258 has: a e i o u y â ê ô ă ơ ư) */
-const PAIR = /[aeiouyAEIOUY\u00e2\u00ea\u00f4\u00c2\u00ca\u00d4\u0103\u0102\u01a1\u01a0\u01b0\u01af][\u0300\u0301\u0303\u0309\u0323]/g
+/** the vowels Windows-1258 has without a mark: a e i o u y â ê ô ă ơ ư */
+const VOWEL = /[aeiouy\u00e2\u00ea\u00f4\u0103\u01a1\u01b0]/i
 /**
- * Whether bytes that are not UTF-8 are Windows-1258 (Vietnamese): read as such, the text has tone marks (combining
- * U+0300 / 0301 / 0303 / 0309 / 0323) after vowels, and no more of them after anything else. Other languages' text
- * read this way has none after vowels: Italian ì / ò come after consonants, Portuguese ã / õ and Icelandic ð / þ
- * are single letters.
+ * A letter and its mark no other language writes: a vowel only Vietnamese has under one (`êÞ`, `ýò` in Windows-1252),
+ * or a mark whose byte is a capital letter after a small one (`iÌ`, `aÒ`, `aÞ`).
+ */
+const SURE = /[^\x00-\x7f][\u0300\u0301\u0303\u0309\u0323]|[aeiouy][\u0300\u0303\u0309]/
+/**
+ * A Vietnamese syllable with its mark (T) after a, e, i, o, u or y: `cụ`, `hoạt`, `quý`. Spelling tells it from Italian:
+ * c, g and ng are ch / k, gh / gi and ngh before e and i (so `ciò` and `giò` are none), and a mark is not at the end of
+ * two vowels like `uiò`, nor after `sp` or `cr`. `Può` is left out by name: no word begins with p and u.
+ */
+const SYLLABLE = new RegExp(
+  '^(?:[bdhklmnrstvx\u0111]|[ckt]h|tr|nh|ngh|qu|gi|gh|ph|p(?!u)|c(?![eiy])|n?g(?![ey]|i[\u0309\u0323]))?(?:aT[iouy]?|eTo?|iT[au]?|oT[aei]?|uT[aiy]?|yT|oaT[iy]?|oeT|ooT|uyTu?)(?:ch|c|nh|ng|n|m|p|t)?$'.replace(/T/g, '[\u0300\u0301\u0303\u0309\u0323]'),
+  'i',
+)
+const LETTER = /[\p{L}\p{M}]/u
+/** the longest syllable has 8 characters in Windows-1258: `nghiêÞng` is `nghiêng` and a mark */
+const LONGEST = 8
+
+/** the word around a mark at `i`, cut where it is longer than any syllable */
+function wordAt(t: string, i: number): string {
+  let from = i
+  let to = i + 1
+  while (from > 0 && i - from <= LONGEST && LETTER.test(t[from - 1])) from--
+  while (to < t.length && to - i <= LONGEST && LETTER.test(t[to])) to++
+  return t.slice(from, to)
+}
+
+/**
+ * Whether bytes that are not UTF-8 are Windows-1258 (Vietnamese). Read as such, the text has tone marks (combining
+ * U+0300 / 0301 / 0303 / 0309 / 0323) after vowels, and in Windows-1252 their bytes are Ì ì Þ Ò ò. Italian and Catalan
+ * have ò and ì after vowels too (`può`, `iniziò`, `costituì`, `biòleg`), so such a mark counts only in what can be a
+ * Vietnamese word. All other marks, those after consonants among them (`però`), speak against it.
  */
 export function isWindows1258(b: Uint8Array): boolean {
   // only high bytes matter, and a sample tells: the file is read whole where it is small
@@ -22,12 +49,19 @@ export function isWindows1258(b: Uint8Array): boolean {
   } catch {
     return false
   }
-  const pairs = t.match(PAIR)?.length ?? 0
-  if (!pairs) return false
-  const marks = t.match(TONE)?.length ?? 0
-  // marks after something else than a vowel: not Vietnamese
-  if (marks - pairs > pairs) return false
-  return true
+  let sure = 0
+  let fits = 0
+  let marks = 0
+  for (const m of t.matchAll(TONE)) {
+    marks++
+    const i = m.index
+    if (!i || !VOWEL.test(t[i - 1])) continue
+    if (SURE.test(t.slice(i - 1, i + 1))) sure++
+    else if (SYLLABLE.test(wordAt(t, i))) fits++
+  }
+  const against = marks - sure - fits
+  // (`Liò`, a name, could be a word: alone it must be more than what speaks against it)
+  return sure ? sure + fits >= against : fits > against
 }
 
 /** the label `TextDecoder` knows it by, or null for a label it does not know */

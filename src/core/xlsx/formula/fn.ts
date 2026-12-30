@@ -101,7 +101,7 @@ export function S(min: number, max: number, f: (a: Value[], ev: Ev) => Value): F
       const xs = args.map((a): Value | Value[][] => {
         if (a instanceof RangeV) {
           if (a.h === 1 && a.w === 1) return ev.cell(a.sheet, a.r0, a.c0)
-          if (top) return ev.scalar(a)
+          if (top || ev.intersects()) return ev.scalar(a)
         } else if (a instanceof ArrayV) {
           if (a.h === 1 && a.w === 1) return a.data[0][0]
         } else if (a instanceof UnionV || a instanceof RefsV || a instanceof LambdaV) return ERR.VALUE
@@ -185,7 +185,7 @@ export function lift(single: (i: number, n: number) => boolean, fn: EagerFn, who
     if (whole && ev.intersects()) return fn(args, ev, top)
     const data = args.map((a, i): Value[][] | null => {
       if (!single(i, args.length)) return null
-      if (a instanceof ArrayV ? a.h * a.w <= 1 : !(a instanceof RangeV) || top || a.h * a.w <= 1) return null
+      if (a instanceof ArrayV ? a.h * a.w <= 1 : !(a instanceof RangeV) || top || ev.intersects() || a.h * a.w <= 1) return null
       const d = ev.toArray(a)
       any = true
       h = Math.max(h, d.length)
@@ -273,6 +273,8 @@ export function opt(a: Value[], i: number, def: number): number {
 /** 2-D values of a range/array/scalar; unions throw #VALUE!. */
 export function grid(v: Val, ev: Ev): Value[][] {
   if (v instanceof UnionV) throw ERR.VALUE
+  // An argument that is itself an error (a deleted range, `#REF!`) is the result, not a one-cell range holding it.
+  if (v instanceof FormulaError) throw v
   return ev.toArray(v)
 }
 

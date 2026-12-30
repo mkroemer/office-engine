@@ -30,7 +30,8 @@ describe('#247 a 3-D reference whose end sheet is deleted goes on over the sheet
   const RUN = 'S1:S3!A1'
   const workbook = () =>
     book({
-      names: `<definedName name="All">${RUN}</definedName>`,
+      // (with `$`: without it a name is read from the cell that uses it)
+      names: '<definedName name="All">S1:S3!$A$1</definedName>',
       sheets: [
         { name: 'S1', rows: rows([[1]]) },
         { name: 'S2', rows: rows([[2]]) },
@@ -65,7 +66,7 @@ describe('#247 a 3-D reference whose end sheet is deleted goes on over the sheet
       expect(sheet).toContain(`<f>SUM(${left})</f>`)
       expect(sheet).toContain(`<formula>SUM(${left})&gt;0</formula>`)
       expect(sheet).toContain(`<formula1>SUM(${left})&gt;0</formula1>`)
-      expect(strFromU8(z['xl/workbook.xml'])).toContain(`<definedName name="All">${left}</definedName>`)
+      expect(strFromU8(z['xl/workbook.xml'])).toContain(`<definedName name="All">'S2:S3'!$A$1</definedName>`)
       expect(strFromU8(z['xl/tables/table1.xml'])).toContain(`<calculatedColumnFormula>SUM(${left})</calculatedColumnFormula>`)
       const re = await openBook(saved, 2)
       expect(await re.shown(2, 0, 0)).toBe('6')

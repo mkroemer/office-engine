@@ -213,7 +213,9 @@ describe('character formatting', () => {
     expect(run(p, 'sup').s.va).toBe('sup')
     expect(run(p, 'sub').s.va).toBe('sub')
     expect(run(p, 'wide').s.spacing).toBe(1)
-    expect(run(p, 'plain').s).toEqual({ font: expect.stringContaining('Times New Roman'), sz: 12 })
+    // (the same for East Asian text and complex scripts)
+    const times = expect.stringContaining('Times New Roman')
+    expect(run(p, 'plain').s).toEqual({ font: times, fontEa: times, fontCs: times, sz: 12, szCs: 12 })
     const xml = await part(doc(String.raw`\pard {\up6 up}{\dn4 down}{\v hidden}{\outl o}\par`))
     expect(xml).toContain('<w:position w:val="6"/>')
     expect(xml).toContain('<w:position w:val="-4"/>')
@@ -708,8 +710,11 @@ describe('paragraph formatting', () => {
     const rtf = doc(String.raw`\pard one\line two\page three\column four\tab five\emdash\endash\bullet\lquote\rquote\ldblquote\rdblquote soft\-hyphen non\_breaking\par`)
     expect(await part(rtf)).toContain('<w:br w:type="column"/>')
     const { paras } = await open(rtf)
-    expect(texts(paras)).toEqual(['one\ntwo', 'three[\n]four\tfive\u2014\u2013\u2022\u2018\u2019\u201c\u201dsoft\u00adhyphen non\u2011breaking'])
+    expect(texts(paras)).toEqual(['one\ntwo', 'three', 'four\tfive\u2014\u2013\u2022\u2018\u2019\u201c\u201dsoft\u00adhyphen non\u2011breaking'])
     expect(paras[1].pb).toBe(true)
+    expect(paras[1].br?.col).toBeUndefined()
+    // (a column break starts the next column)
+    expect([paras[2].pb, paras[2].br?.col]).toEqual([true, true])
   })
 })
 
@@ -1075,4 +1080,224 @@ describe('large files', () => {
     const { paras } = await open(rtf)
     expect(paras.length).toBe(6060)
   }, 30000)
+})
+
+describe('comments', () => {
+  const PRICE =
+    String.raw`The {\*\atrfstart 1}price{\*\atrfend 1}{\*\atnid AB}{\*\atnauthor Alice}\chatn{\*\annotation{\*\atnref 1}{\*\atndate 132326036}\pard\plain Check this number.\par\b Twice.} is final.\par`
+
+  test('are read with their author, initials, date and range', async () => {
+    const rtf = doc(PRICE)
+    const document = await part(rtf)
+    expect(document).toMatch(/The <\/w:t><\/w:r><w:commentRangeStart w:id="0"\/>.*>price<.*<w:commentRangeEnd w:id="0"\/><w:r><w:commentReference w:id="0"\/><\/w:r>.*> is final\./)
+    expect(document).not.toContain('Check this number')
+    const xml = await part(rtf, 'word/comments.xml')
+    expect(xml).toMatch(/<w:comment w:id="0" w:author="Alice" w:date="2026-03-04T10:20:00Z" w:initials="AB">/)
+    expect(xml).toContain('Check this number.')
+    expect(xml.match(/<w:p>/g)).toHaveLength(2)
+    expect(xml).toContain('<w:b/>')
+    expect(texts((await open(rtf)).paras)).toEqual(['The price is final.'])
+  })
+
+  test('a reply, a comment without a range, and a range without a comment', async () => {
+    const rtf = doc(
+      PRICE +
+        String.raw`\pard {\*\atrfstart 9}open{\*\atnid C}{\*\atnauthor Carl}{\*\annotation{\*\atnref 2}{\*\atnparent 1}\pard\plain Agreed.} end{\*\atrfend 7}\par`,
+    )
+    const document = await part(rtf)
+    expect(document).toContain('<w:commentReference w:id="1"/>')
+    expect(document).not.toContain('w:atn=')
+    expect(document).not.toContain('<w:commentRangeStart w:id="1"/>')
+    const xml = await part(rtf, 'word/comments.xml')
+    const ids = [...xml.matchAll(/w14:paraId="(\w+)"/g)].map((m) => m[1])
+    expect(await part(rtf, 'word/commentsExtended.xml')).toContain(`w15:paraIdParent="${ids[0]}"`)
+    expect(await names(rtf)).toContain('word/commentsExtended.xml')
+  })
+
+  test('a comment in a footnote and in a table cell', async () => {
+    const note = String.raw`{\*\atnid A}{\*\atnauthor Ann}{\*\annotation\pard\plain Note this.}`
+    const rtf = doc(String.raw`Body{\footnote \chftn Foot ${note}text.}\par\trowd\cellx3000\pard\intbl cell ${note}\cell\row\pard\par`)
+    expect(await part(rtf, 'word/footnotes.xml')).toContain('<w:commentReference w:id="0"/>')
+    expect(await part(rtf)).toContain('<w:commentReference w:id="1"/>')
+  })
+
+  test('many comments take time in proportion', async () => {
+    const one = (k: number) => String.raw`{\*\atrfstart ${k}}w{\*\atrfend ${k}}{\*\atnid A}{\*\annotation{\*\atnref ${k}}\pard\plain c} `
+    const time = async (n: number) => {
+      const rtf = doc(Array.from({ length: n }, (_, k) => one(k)).join('') + String.raw`\par`)
+      const t = performance.now()
+      await part(rtf)
+      return performance.now() - t
+    }
+    await time(500)
+    const small = await time(2000)
+    expect(await time(16000)).toBeLessThan(small * 30 + 500)
+  })
+})
+
+describe('numbers Word counts itself (#796)', () => {
+  const f = (instr: string, result = '{\\fldrslt}') => `{\\field{\\*\\fldinst ${instr}}${result}}`
+
+  test('AUTONUM and SEQ without a result are written with their number, and stay fields', async () => {
+    const rtf = doc(
+      `Article ${f('AUTONUM')} Scope\\par Article ${f('AUTONUM', '')} Terms\\par {\\b ${f('AUTONUM', '{\\fldrslt }')}} bold\\par ` +
+        `Figure ${f('SEQ Figure')}\\par Figure ${f('SEQ Figure', '{\\fldrslt 7}')}\\par Figure ${f('SEQ Figure')}\\par`,
+    )
+    const { paras } = await open(rtf)
+    expect(texts(paras)).toEqual(['Article [1.] Scope', 'Article [2.] Terms', '[3.] bold', 'Figure [1]', 'Figure 7', 'Figure [8]'])
+    const xml = await part(rtf)
+    expect(xml).toContain('<w:fldSimple w:instr=" AUTONUM ">')
+    expect(xml).toContain('<w:fldSimple w:instr=" SEQ Figure ">')
+    expect(xml).toMatch(/<w:rPr><w:b\/>.{0,200}<w:t[^>]*>3\.</)
+  })
+
+  test('the level is that of the heading, and a sequence with \\s starts again after one', async () => {
+    const h = (level: number, text: string) => `\\pard\\outlinelevel${level} ${text}\\par\\pard `
+    const rtf = doc(
+      h(0, `${f('AUTONUMLGL')} One`) +
+        h(1, `${f('AUTONUMLGL')} Sub`) +
+        `${f('AUTONUMLGL')} body\\par Eq ${f('SEQ Eq \\\\s 1')}\\par ` +
+        h(0, `${f('AUTONUMLGL')} Two`) +
+        `Eq ${f('SEQ Eq \\\\s 1')}\\par`,
+    )
+    const { paras } = await open(rtf)
+    expect(texts(paras)).toEqual(['[1.] One', '[1.1.] Sub', '[1.1.1.] body', 'Eq [1]', '[2.] Two', 'Eq [1]'])
+  })
+})
+
+describe('tables and sections', () => {
+  const row = (def: string) => `\\trowd${def}\\cellx1500\\cellx3000\\pard\\intbl A\\cell B\\cell\\row\\pard After\\par`
+
+  test('a table with text around it keeps its place (#793)', async () => {
+    const xml = await part(doc(row('\\tposxr\\tposy0\\tphmrg\\tpvpara\\tdfrmtxtLeft180\\tdfrmtxtRight180')))
+    expect(xml).toContain('<w:tblPr><w:tblpPr w:leftFromText="180" w:rightFromText="180" w:vertAnchor="text" w:horzAnchor="margin" w:tblpXSpec="right" w:tblpY="0"/><w:tblW ')
+    const abs = await part(doc(row('\\tposnegx-200\\tposy500\\tphpg\\tpvpg\\tdfrmtxtTop100\\tdfrmtxtBottom50\\tabsnoovrlp1')))
+    expect(abs).toContain('<w:tblpPr w:topFromText="100" w:bottomFromText="50" w:vertAnchor="page" w:horzAnchor="page" w:tblpX="-200" w:tblpY="500"/><w:tblOverlap w:val="never"/><w:tblW ')
+    expect(await part(doc(row('')))).not.toContain('tblpPr')
+    const { blocks } = await open(doc(row('\\tposxc')))
+    expect(blocks[0].t).toBe('tbl')
+  })
+
+  test('a right-to-left table keeps its columns from the right (#794)', async () => {
+    const xml = await part(doc(row('\\rtlrow')))
+    expect(xml).toContain('<w:tblPr><w:bidiVisual/><w:tblW ')
+    // "right" as a side of the page is where such a table starts
+    expect(await part(doc(row('\\rtlrow\\trqr')))).not.toContain('<w:jc ')
+    expect(await part(doc(row('\\rtlrow\\trqc')))).toContain('<w:jc w:val="center"/>')
+    expect(await part(doc(row('\\trqr')))).toContain('<w:jc w:val="right"/>')
+    expect(await part(doc(row('\\rtlrow\\ltrrow')))).not.toContain('bidiVisual')
+  })
+
+  test('a section written from top to bottom stays so (#795)', async () => {
+    const xml = await part(doc('\\sectd\\titlepg\\stextflow1\\rtlsect\\pard text\\par'))
+    expect(xml).toMatch(/<w:titlePg\/><w:textDirection w:val="tbRl"\/>(<w:bidi\/>)?<\/w:sectPr>/)
+    const two = await part(doc('\\sectd\\stextflow1 one\\par\\sect\\sectd two\\par'))
+    expect(two.match(/<w:textDirection /g)).toHaveLength(1)
+  })
+})
+
+describe('settings of the document and the page', () => {
+  const settings = async (words: string) => await part(doc('\\pard text\\par', words), 'word/settings.xml')
+
+  test('changes tracked, protection and hyphenation stay on (#873)', async () => {
+    const all = await settings('\\revisions\\formprot\\enforceprot1\\hyphauto1')
+    expect(all).toContain('<w:trackRevisions/><w:documentProtection w:edit="forms" w:enforcement="1"/>')
+    expect(all).toContain('<w:autoHyphenation/>')
+    expect(await settings('\\annotprot')).toContain('<w:documentProtection w:edit="comments" w:enforcement="1"/>')
+    expect(await settings('\\revprot\\enforceprot0')).toContain('<w:documentProtection w:edit="trackedChanges" w:enforcement="0"/>')
+    expect(await settings('\\enforceprot1\\protlevel3')).toContain('w:edit="readOnly" w:enforcement="1"')
+    // what Word writes for an unprotected document
+    expect(await settings('\\enforceprot0\\protlevel0\\hyphauto0')).not.toMatch(/documentProtection|autoHyphenation|trackRevisions/)
+  })
+
+  test('the spaces of two paragraphs are added up unless the file says otherwise (#665)', async () => {
+    expect(await settings('')).toContain('<w:compat><w:doNotUseHTMLParagraphAutoSpacing/><w:compatSetting ')
+    expect(await settings('\\htmautsp')).not.toContain('doNotUseHTML')
+  })
+
+  test('the page colour (#874)', async () => {
+    const bg = (props: string) => `{\\*\\background{\\shp{\\*\\shpinst\\shpleft0\\shptop0{\\sp{\\sn shapeType}{\\sv 1}}${props}{\\sp{\\sn fBackground}{\\sv 1}}}}}\\viewbksp1`
+    const rtf = doc('\\pard text\\par', bg('{\\sp{\\sn fillColor}{\\sv 65535}}{\\sp{\\sn fFilled}{\\sv 1}}'))
+    expect(await part(rtf)).toContain('<w:background w:color="FFFF00"/><w:body>')
+    expect(await part(rtf, 'word/settings.xml')).toContain('<w:displayBackgroundShape/>')
+    expect(texts((await open(rtf)).paras)).toEqual(['text'])
+    for (const props of ['', '{\\sp{\\sn fillColor}{\\sv 16777215}}', '{\\sp{\\sn fillColor}{\\sv 255}}{\\sp{\\sn fFilled}{\\sv 0}}']) {
+      expect(await part(doc('\\pard text\\par', bg(props)))).not.toContain('w:background')
+    }
+  })
+})
+
+describe('comments and floating tables: where the file says too little or too much', () => {
+  const atn = (ref: number, text: string) => `{\\*\\atnid AB}{\\*\\atnauthor Ann}\\chatn{\\*\\annotation{\\*\\atnref ${ref}}\\pard ${text}}`
+  const range = (ref: number, text: string) => `{\\*\\atrfstart ${ref}}${text}{\\*\\atrfend ${ref}}`
+  const marks = (xml: string) => [...xml.matchAll(/<w:comment(RangeStart|RangeEnd|Reference) w:id="(\d+)"\/>/g)].map((m) => `${m[1]} ${m[2]}`)
+
+  test('a comment in a header or a text box is left out, with its range', async () => {
+    const box = `{\\shp{\\*\\shpinst\\shpleft0\\shptop0\\shpright2000\\shpbottom1000{\\shptxt\\pard ${range(2, 'boxed')}${atn(2, 'in a box')}\\par}}}`
+    const rtf = doc(`{\\header\\pard ${range(1, 'head')}${atn(1, 'in the header')}\\par}\\pard ${box}${range(3, 'body')}${atn(3, 'kept')}\\par`)
+    expect(marks(await part(rtf))).toEqual(['RangeStart 0', 'RangeEnd 0', 'Reference 0'])
+    expect(await part(rtf, 'word/header1.xml')).not.toContain('w:comment')
+    const comments = await part(rtf, 'word/comments.xml')
+    expect(comments.match(/<w:comment /g)).toHaveLength(1)
+    expect(comments).toContain('kept')
+    // none at all: no part
+    expect(await names(doc(`{\\header\\pard ${atn(1, 'x')}\\par}\\pard text\\par`))).not.toContain('word/comments.xml')
+  })
+
+  test('a range said twice is one range', async () => {
+    const xml = await part(doc(`\\pard {\\*\\atrfstart 1}a{\\*\\atrfstart 1}b{\\*\\atrfend 1}c{\\*\\atrfend 1}${atn(1, 'note')}\\par`))
+    expect(marks(xml)).toEqual(['RangeStart 0', 'RangeEnd 0', 'Reference 0'])
+  })
+
+  test('a comment inside an empty SEQ result stays', async () => {
+    const rtf = doc(`\\pard Figure {\\field{\\*\\fldinst SEQ Figure}{\\fldrslt ${range(1, '')}${atn(1, 'on the number')}}}\\par`)
+    const xml = await part(rtf)
+    expect(marks(xml)).toEqual(['RangeStart 0', 'RangeEnd 0', 'Reference 0'])
+    expect(xml).toContain('<w:fldSimple w:instr=" SEQ Figure ">')
+  })
+
+  test('distances from the text alone do not make a table float', async () => {
+    const xml = await part(doc('\\trowd\\tdfrmtxtLeft180\\tdfrmtxtRight180\\tabsnoovrlp1\\cellx1500\\pard\\intbl A\\cell\\row\\pard\\par'))
+    expect(xml).not.toContain('tblpPr')
+    expect(xml).not.toContain('tblOverlap')
+  })
+})
+
+describe('comments that lose a reply between them, and a bookmark in an empty number', () => {
+  test('a reply to a dropped reply answers the comment that began the thread', async () => {
+    const atn = (ref: number, text: string, parent?: number) => `{\\*\\atnid AB}{\\*\\atnauthor Ann}\\chatn{\\*\\annotation{\\*\\atnref ${ref}}${parent ? `{\\*\\atnparent ${parent}}` : ''}\\pard ${text}}`
+    const rtf = doc(`\\pard a${atn(1, 'first')}\\par {\\header\\pard ${atn(2, 'in the header', 1)}\\par}\\pard b${atn(3, 'third', 2)}\\par`)
+    const comments = await part(rtf, 'word/comments.xml')
+    expect(comments.match(/<w:comment /g)).toHaveLength(2)
+    const extended = await part(rtf, 'word/commentsExtended.xml')
+    expect(extended).toContain('w15:paraIdParent="10000001"')
+  })
+
+  test('the field stands where its empty result began, a bookmark’s end after it', async () => {
+    const rtf = doc('\\pard {\\*\\bkmkstart _Ref1}Figure {\\field{\\*\\fldinst SEQ Figure}{\\fldrslt {\\*\\bkmkend _Ref1}}}\\par')
+    expect(await part(rtf)).toMatch(/<w:bookmarkStart[^>]*>.*<w:fldSimple w:instr=" SEQ Figure ">.*<\/w:fldSimple><w:bookmarkEnd/)
+  })
+})
+
+describe('a page background with a fill of another kind', () => {
+  const sp = (n: string, v: string | number) => `{\\sp{\\sn ${n}}{\\sv ${v}}}`
+  const bg = (props: string) => doc('\\pard text\\par', `{\\*\\background{\\shp{\\*\\shpinst\\shpleft0\\shptop0${sp('shapeType', 1)}${props}${sp('fBackground', 1)}}}}`)
+
+  test('gradient and texture give the fill colour, and no shape or picture is drawn', async () => {
+    const png = '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489'
+    for (const props of [sp('fillType', 7) + sp('fillColor', 255) + sp('fillBackColor', 0), sp('fillType', 2) + sp('fillColor', 255) + sp('fillBlip', `{\\pict\\pngblip ${png}}`)]) {
+      const xml = await part(bg(props))
+      expect(xml).toContain('<w:background w:color="FF0000"/>')
+      expect(xml).not.toContain('<w:drawing>')
+      expect(texts((await open(bg(props))).paras)).toEqual(['text'])
+    }
+    expect(await part(bg(sp('fillType', 9) + sp('fillColor', 255)))).not.toContain('w:background')
+  })
+
+  test('what stands in for the shape in a reader without shapes is not text of the page', async () => {
+    const rtf = bg(sp('fillColor', 255)).replace(/\}\}(?=\s*\\pard text)/, '{\\shprslt\\pard behind\\par}}}')
+    expect(rtf).toContain('behind')
+    expect(await part(rtf)).toContain('<w:background w:color="FF0000"/>')
+    expect(texts((await open(rtf)).paras)).toEqual(['text'])
+  })
 })

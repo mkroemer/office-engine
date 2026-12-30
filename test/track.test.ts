@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { Inline, Paragraph, TrackMark } from '../src/core/docx/types'
-import { deleteRange, insertText, type RRun } from '../src/react/edit/rich'
+import { deleteRange, insertText, plen, type RRun, type Sel } from '../src/react/edit/rich'
 import { changeSpans, resolveRuns, trackEdit } from '../src/react/docx/track'
 
 const ME: TrackMark = { k: 'ins', author: 'Vy', date: '2026-11-08T10:00:00Z' }
@@ -9,12 +9,18 @@ const t = (text: string, tc?: TrackMark['k']): Inline => ({ t: 'text', text, s: 
 const caret = (o: number, pa = '0') => ({ a: { pa, o }, f: { pa, o } })
 /** text with changes shown as [+ins] and [-del] */
 const show = (p: Paragraph) => p.runs.map((r) => (r.t !== 'text' ? '￼' : r.tc ? `[${r.tc.k === 'ins' ? '+' : '-'}${r.text}]` : r.text)).join('')
+/** `trackEdit` of an edit that replaced the selection `on` (a caret: what is next to it) */
+const trackSel = (before: Paragraph[], next: Paragraph[], pa0: string, sel: Sel, on: Sel, mark: TrackMark) => {
+  const [a, b] = [on.a, on.f].sort((x, y) => Number(x.pa) - Number(y.pa) || x.o - y.o)
+  const last = before[Number(b.pa) - Number(pa0)]
+  return trackEdit(before, next, pa0, sel, on, mark, [a.o, plen(last.runs as RRun[]) - b.o])
+}
 
 describe('tracking an edit', () => {
   test('typing is marked inserted, by me', () => {
     const b = para([t('Hello world')])
     const n = para(insertText(b.runs as RRun[], 5, ' big') as Inline[])
-    const r = trackEdit([b], [n], '0', caret(9), caret(5), ME)
+    const r = trackSel([b], [n], '0', caret(9), caret(5), ME)
     expect(show(r.next[0])).toBe('Hello[+ big] world')
     const ins = r.next[0].runs[1] as Inline & { t: 'text' }
     expect(ins.tc).toEqual({ k: 'ins', author: 'Vy', date: '2026-11-08T10:00:00Z' })
@@ -24,19 +30,19 @@ describe('tracking an edit', () => {
   test('Backspace keeps the letter, deleted, and the caret moves before it', () => {
     const b = para([t('Hello')])
     const n = para(deleteRange(b.runs as RRun[], 4, 5) as Inline[])
-    const r = trackEdit([b], [n], '0', caret(4), caret(5), ME)
+    const r = trackSel([b], [n], '0', caret(4), caret(5), ME)
     expect(show(r.next[0])).toBe('Hell[-o]')
     expect(r.sel).toEqual(caret(4))
     // again: the deleted letter is skipped, the one before goes
     const n2 = para(deleteRange(r.next[0].runs as RRun[], 3, 4) as Inline[])
-    const r2 = trackEdit([r.next[0]], [n2], '0', caret(3), caret(4), ME)
+    const r2 = trackSel([r.next[0]], [n2], '0', caret(3), caret(4), ME)
     expect(show(r2.next[0])).toBe('Hel[-lo]')
   })
 
   test('Delete keeps the letter, deleted, and the caret moves past it', () => {
     const b = para([t('Hello')])
     const n = para(deleteRange(b.runs as RRun[], 0, 1) as Inline[])
-    const r = trackEdit([b], [n], '0', caret(0), caret(0), ME)
+    const r = trackSel([b], [n], '0', caret(0), caret(0), ME)
     expect(show(r.next[0])).toBe('[-H]ello')
     expect(r.sel).toEqual(caret(1))
   })
@@ -44,7 +50,7 @@ describe('tracking an edit', () => {
   test('typing over a selection: deletion then insertion, caret after the new text', () => {
     const b = para([t('Revenue grew 24% this year')])
     const n = para(insertText(deleteRange(b.runs as RRun[], 13, 16), 13, '31%') as Inline[])
-    const r = trackEdit([b], [n], '0', caret(16), { a: { pa: '0', o: 13 }, f: { pa: '0', o: 16 } }, ME)
+    const r = trackSel([b], [n], '0', caret(16), { a: { pa: '0', o: 13 }, f: { pa: '0', o: 16 } }, ME)
     expect(show(r.next[0])).toBe('Revenue grew [-24%][+31%] this year')
     expect(r.sel).toEqual(caret(19))
   })
@@ -52,32 +58,33 @@ describe('tracking an edit', () => {
   test('removing text I inserted removes it for real; others’ deletions stay', () => {
     const b = para([t('ab'), { ...t('XY'), tc: { k: 'ins', author: 'Vy' } } as Inline, t('cd', 'del'), t('e')])
     const n = para(deleteRange(b.runs as RRun[], 1, 6) as Inline[])
-    const r = trackEdit([b], [n], '0', caret(1), { a: { pa: '0', o: 1 }, f: { pa: '0', o: 6 } }, ME)
+    const r = trackSel([b], [n], '0', caret(1), { a: { pa: '0', o: 1 }, f: { pa: '0', o: 6 } }, ME)
     // "XY" (mine) is gone; "b" is deleted by me, "cd" stays deleted by Lan
     expect(show(r.next[0])).toBe('a[-b][-cd]e')
     const marks = r.next[0].runs.filter((x) => x.t === 'text' && x.tc).map((x) => (x as { tc: TrackMark }).tc.author)
     expect(marks).toEqual(['Vy', 'Lan'])
   })
 
-  test('formatting and paragraph splits are not tracked', () => {
+  test('formatting is not tracked; a split marks the paragraph mark it puts in', () => {
     const b = para([t('Hello')])
     const n = para([{ ...t('Hello'), s: { b: true } } as Inline])
-    expect(trackEdit([b], [n], '0', caret(0), caret(0), ME).next[0]).toBe(n)
+    expect(trackSel([b], [n], '0', caret(0), caret(0), ME).next[0]).toBe(n)
     const split = [para([t('Hel')]), para([t('lo')], 2)]
-    expect(trackEdit([b], split, '0', caret(0, '1'), caret(3), ME).next).toBe(split)
+    const r = trackSel([b], split, '0', caret(0, '1'), caret(3), ME).next
+    expect([r.map(show), r.map((p) => p.end?.k)]).toEqual([['Hel', 'lo'], ['ins', undefined]])
   })
 
-  test('deleting across paragraphs keeps the text, deleted, in the joined paragraph', () => {
+  test('deleting across paragraphs keeps the text and the paragraph mark, deleted', () => {
     const b = [para([t('one')]), para([t('two')], 2)]
     const n = [para([t('oo')])]
-    const r = trackEdit(b, n, '0', caret(1), { a: { pa: '0', o: 1 }, f: { pa: '1', o: 2 } }, ME)
-    expect(show(r.next[0])).toBe('o[-netw]o')
+    const r = trackSel(b, n, '0', caret(1), { a: { pa: '0', o: 1 }, f: { pa: '1', o: 2 } }, ME)
+    expect([r.next.map(show), r.next.map((p) => p.end?.k)]).toEqual([['o[-ne]', '[-tw]o'], ['del', undefined]])
   })
 
   test('pasting two paragraphs marks both inserted', () => {
     const b = [para([t('ab')])]
     const n = [para([t('aX')]), para([t('Yb')], 2)]
-    const r = trackEdit(b, n, '0', caret(1, '1'), caret(1), ME)
+    const r = trackSel(b, n, '0', caret(1, '1'), caret(1), ME)
     expect(r.next.map(show)).toEqual(['a[+X]', '[+Y]b'])
   })
 
@@ -87,8 +94,8 @@ describe('tracking an edit', () => {
 
   test('what I type or strike out next to a change of mine goes on with it: one change, whatever the clock says', () => {
     const type = (p: Paragraph, o: number, text: string, mark: TrackMark) =>
-      trackEdit([p], [para(insertText(p.runs as RRun[], o, text) as Inline[])], '0', caret(o + text.length), caret(o), mark).next[0]
-    const strike = (p: Paragraph, a: number, mark: TrackMark) => trackEdit([p], [para(deleteRange(p.runs as RRun[], a, a + 1) as Inline[])], '0', caret(a), caret(a + 1), mark).next[0]
+      trackSel([p], [para(insertText(p.runs as RRun[], o, text) as Inline[])], '0', caret(o + text.length), caret(o), mark).next[0]
+    const strike = (p: Paragraph, a: number, mark: TrackMark) => trackSel([p], [para(deleteRange(p.runs as RRun[], a, a + 1) as Inline[])], '0', caret(a), caret(a + 1), mark).next[0]
 
     // "m", then "s" after it, then "r" before them: one insertion, of when it began
     let p = type(para([t('tea')]), 3, 'm', at(0))
@@ -125,43 +132,43 @@ describe('tracking an edit', () => {
 
     // Enter over a selection right before a deletion of mine: the new deletion stays in the first paragraph, mine
     // starts the next one
-    const enter = trackEdit([b], [para([t('a')]), para([mine('X', 'del', 0), t('e')], 2)], '0', caret(0, '1'), range(1, 2), at(1)).next
+    const enter = trackSel([b], [para([t('a')]), para([mine('X', 'del', 0), t('e')], 2)], '0', caret(0, '1'), range(1, 2), at(1)).next
     expect([enter.map(show), enter.map(dates)]).toEqual([['a[-b]', '[-X]e'], [[at(1).date], [at(0).date]]])
     // a picture pasted over it: the picture is between them
     const img: Inline = { t: 'img', target: 'media/image1.png', w: 10, h: 10 }
-    const pic = trackEdit([b], [para([t('a'), img, mine('X', 'del', 0), t('e')])], '0', caret(2), range(1, 2), at(1)).next[0]
+    const pic = trackSel([b], [para([t('a'), img, mine('X', 'del', 0), t('e')])], '0', caret(2), range(1, 2), at(1)).next[0]
     expect([show(pic), dates(pic)]).toEqual(['a[-b]￼[-X]e', [at(1).date, at(0).date]])
 
     // a paste that begins with a paragraph mark, right after an insertion of mine: the pasted text is in the next paragraph
     const typed = para([t('tea'), mine('m', 'ins', 0), t('x')])
-    const paste = trackEdit([typed], [para([t('tea'), mine('m', 'ins', 0)]), para([t('foox')], 2)], '0', caret(3, '1'), caret(4), at(1)).next
+    const paste = trackSel([typed], [para([t('tea'), mine('m', 'ins', 0)]), para([t('foox')], 2)], '0', caret(3, '1'), caret(4), at(1)).next
     expect([paste.map(show), paste.map(dates)]).toEqual([['tea[+m]', '[+foo]x'], [[at(0).date], [at(1).date]]])
     // …or that holds one, or a picture: only part of it would touch mine, it is a change of its own
-    const two = trackEdit([typed], [para([t('tea'), mine('m', 'ins', 0), t('foo')]), para([t('barx')], 2)], '0', caret(3, '1'), caret(4), at(1)).next
+    const two = trackSel([typed], [para([t('tea'), mine('m', 'ins', 0), t('foo')]), para([t('barx')], 2)], '0', caret(3, '1'), caret(4), at(1)).next
     expect([two.map(show), two.map(dates)]).toEqual([['tea[+m][+foo]', '[+bar]x'], [[at(0).date, at(1).date], [at(1).date]]])
-    const pictured = trackEdit([typed], [para([t('tea'), mine('m', 'ins', 0), t('foo'), img, t('barx')])], '0', caret(8), caret(4), at(1)).next[0]
+    const pictured = trackSel([typed], [para([t('tea'), mine('m', 'ins', 0), t('foo'), img, t('barx')])], '0', caret(8), caret(4), at(1)).next[0]
     expect([show(pictured), dates(pictured)]).toEqual(['tea[+m][+foo]￼[+bar]x', [at(0).date, at(1).date, at(1).date]])
 
     // a selection over a deletion of mine and the letter after it, struck out: the letter goes on with my deletion
     const struck = para([t('ab'), mine('X', 'del', 0), t('cd')])
-    const over2 = trackEdit([struck], [para(deleteRange(struck.runs as RRun[], 2, 4) as Inline[])], '0', caret(2), range(2, 4), at(1)).next[0]
+    const over2 = trackSel([struck], [para(deleteRange(struck.runs as RRun[], 2, 4) as Inline[])], '0', caret(2), range(2, 4), at(1)).next[0]
     expect([show(over2), dates(over2)]).toEqual(['ab[-Xc]d', [at(0).date]])
 
     // typing over a selection right before an insertion of mine: the deletion comes first, the new text touches mine
     const ins = para([t('ab'), mine('XY', 'ins', 0)])
-    const over = trackEdit([ins], [para(insertText(deleteRange(ins.runs as RRun[], 1, 2), 1, 'Z') as Inline[])], '0', caret(2), range(1, 2), at(1)).next[0]
+    const over = trackSel([ins], [para(insertText(deleteRange(ins.runs as RRun[], 1, 2), 1, 'Z') as Inline[])], '0', caret(2), range(1, 2), at(1)).next[0]
     expect([show(over), dates(over)]).toEqual(['a[-b][+ZXY]', [at(1).date, at(0).date]])
   })
 
   test('a change read from the file is not gone on with, even with my name on it: it was made before', () => {
     const old: TrackMark = { k: 'ins', id: '12', author: 'Vy', date: '2026-10-01T09:00:00Z' }
     const file = para([t('tea'), { ...t('m'), tc: old } as Inline])
-    const typed = trackEdit([file], [para(insertText(file.runs as RRun[], 4, 's') as Inline[])], '0', caret(5), caret(4), at(0)).next[0]
+    const typed = trackSel([file], [para(insertText(file.runs as RRun[], 4, 's') as Inline[])], '0', caret(5), caret(4), at(0)).next[0]
     expect([show(typed), dates(typed)]).toEqual(['tea[+m][+s]', [old.date, at(0).date]])
     expect(typed.runs.map((r) => r.tc?.id)).toEqual([undefined, '12', undefined])
 
     const gone = para([t('Hell'), { ...t('o'), tc: { ...old, k: 'del' } } as Inline])
-    const struck = trackEdit([gone], [para(deleteRange(gone.runs as RRun[], 3, 4) as Inline[])], '0', caret(3), caret(4), at(0)).next[0]
+    const struck = trackSel([gone], [para(deleteRange(gone.runs as RRun[], 3, 4) as Inline[])], '0', caret(3), caret(4), at(0)).next[0]
     expect([show(struck), dates(struck)]).toEqual(['Hel[-l][-o]', [at(0).date, old.date]])
   })
 })

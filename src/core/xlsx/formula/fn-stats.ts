@@ -1,5 +1,6 @@
 /** Aggregate, statistical and criteria (*IF/*IFS) functions. */
 import { A, below, eachNum, flat, grid, INF, lift, mean, median, middle, nums, sortedNums, sum, variance, visit, type Ev, type FnDef } from './fn'
+import { getDayFirst } from './dates'
 import { blockId, cellsOf, type Tally } from './kept'
 import { ERR, FormulaError, type Value } from './types'
 import { ArrayV, criteria, num, parseNumberText, RangeV, type Matcher, type Val } from './values'
@@ -147,7 +148,7 @@ function aggregate(c: Conditions, name: string, of: (vs: Value[]) => number): nu
   const ids = found && found.at.length > SHARED_MATCHES ? [...c.ranges, c.values ?? c.ranges[0]].map(blockId) : undefined
   if (!ids || ids.includes(undefined)) return of(matched(c, found))
   const kept = cellsOf(c.ranges[0])!
-  const key = JSON.stringify([name, ids, c.criteria.map((v) => (v instanceof FormulaError ? { e: v.code } : typeof v === 'number' ? String(v) : [v]))])
+  const key = JSON.stringify([name, getDayFirst(), ids, c.criteria.map((v) => (v instanceof FormulaError ? { e: v.code } : typeof v === 'number' ? String(v) : [v]))])
   let result = kept.results.get(key)
   if (result === undefined) {
     try {

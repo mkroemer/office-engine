@@ -1,8 +1,8 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, jest, test } from 'bun:test'
 import { CollabHub } from '../src/collab/hub'
 import { CollabSession, type Adapter } from '../src/collab/session'
-import { MemoryTransport, type Transport } from '../src/collab/transport'
-import { OPS_REV, PEER_COLORS, type ClientMsg, type HubMsg } from '../src/collab/protocol'
+import { MemoryTransport, WebSocketTransport, type Transport } from '../src/collab/transport'
+import { ALREADY, MALFORMED, MAX_PARTS, OPS_REV, PART, PART_WAIT, PARTS_LOST, PEER_COLORS, type Batch, type ClientMsg, type HubMsg } from '../src/collab/protocol'
 import { decode, encode } from '../src/collab/codec'
 
 type TOp = { t: 'ins'; at: number; s: string } | { t: 'del'; at: number; n: number } | { t: 'set'; k: string; v: number } | { t: 'clear' }
@@ -338,6 +338,48 @@ describe('collab', () => {
     b.session.close()
   })
 
+  test('an operation that fails to be prepared while another is being made is told once, not as a rejection nobody handled', async () => {
+    /** the resource of `Bob`’s change cannot be had, and this is known while a change asked meanwhile is still being made */
+    class Failing extends TextAdapter {
+      fails = false
+      asked?: () => void
+      prepare() {
+        if (!this.fails) return Promise.resolve()
+        this.fails = false
+        return new Promise<void>((_, no) => {
+          this.asked?.()
+          setTimeout(() => no(new Error('cannot fetch it')), 2)
+        })
+      }
+    }
+    const hub = new CollabHub()
+    const a = new Failing()
+    const b = new TextAdapter()
+    const ann = new CollabSession<TOp>(new MemoryTransport(hub), a, { room: 'f', user: { name: 'Ann' } })
+    const bob = new CollabSession<TOp>(new MemoryTransport(hub), b, { room: 'f', user: { name: 'Bob' } })
+    await settle([ann, bob])
+    const rejected: unknown[] = []
+    const hear = (e: unknown) => rejected.push(e)
+    process.on('unhandledRejection', hear)
+    a.fails = true
+    let mine: Promise<unknown> | undefined
+    a.asked = () => {
+      const apply = a.apply.bind(a)
+      a.apply = ((op: TOp) => new Promise((r) => setTimeout(() => r(apply(op)), 20))) as never
+      mine = ann.submit({ t: 'ins', at: 0, s: 'A' })
+    }
+    await bob.submit({ t: 'ins', at: 0, s: 'B' })
+    await settle([ann, bob])
+    await mine
+    await settle([ann, bob])
+    process.off('unhandledRejection', hear)
+    expect(rejected).toEqual([])
+    expect(a.text).toBe(b.text)
+    expect([...a.text].sort().join('')).toBe('AB')
+    ann.close()
+    bob.close()
+  })
+
   test('presence and peers', async () => {
     const hub = new CollabHub()
     const a = new CollabSession<TOp>(new MemoryTransport(hub), new TextAdapter(), { room: 'p', user: { name: 'Ann' } })
@@ -449,6 +491,326 @@ describe('a session or a room that stops', () => {
     b.conn.receive(ops('gone', 4))
     expect(b.last()).toEqual({ t: 'error', message: 'Operation is too old to merge; reopen the document' })
     expect(room.seq).toBe(6)
+  })
+
+  /** the message `id` cut into `of` parts, the last one the longest */
+  const cut = (id: string, list: unknown, of: number) => {
+    const text = encode(list)
+    const n = Math.floor(text.length / of)
+    return Array.from({ length: of }, (_, at) => ({ t: 'ops' as const, id, base: 0, ops: { at, of, s: text.slice(at * n, at === of - 1 ? undefined : (at + 1) * n) } }))
+  }
+
+  test('a message in parts is one message, whatever is said between them', async () => {
+    const stored: Batch[] = []
+    const hub = new CollabHub({ onBatch: (_room, b) => stored.push(b) })
+    const a = await joined(hub)
+    const b = await joined(hub)
+    expect(a.got[0]).toMatchObject({ t: 'welcome', parts: MAX_PARTS })
+    // (cut inside a character of two units, and inside bytes)
+    const op = { t: 'ins', at: 0, s: '😀"\\é'.repeat(40), bytes: new Uint8Array([1, 2, 3, 255]) }
+    const parts = cut('p1', [op], 90)
+    for (const [i, p] of parts.entries()) {
+      a.conn.receive(p)
+      if (i === 40) a.conn.receive({ t: 'presence', data: 'here' })
+      if (i === 50) b.conn.receive(ops('b1', 0))
+    }
+    expect(b.got.slice(1).map((m) => m.t)).toEqual(['presence', 'batch', 'batch'])
+    expect(stored.map((x) => [x.id, x.site, x.base])).toEqual([['b1', 2, 0], ['p1', 1, 0]])
+    expect(stored[1].ops).toEqual([op])
+    // sent again after a connection that broke: once in the room
+    parts.forEach((p) => a.conn.receive(p))
+    expect(stored.length).toBe(2)
+  })
+
+  test('parts that do not make a message are refused, and none of them stays', async () => {
+    const stored: Batch[] = []
+    const hub = new CollabHub({ onBatch: (_room, b) => stored.push(b) })
+    const a = await joined(hub)
+    const bad: HubMsg = { t: 'error', message: 'Malformed message' }
+    const op = { t: 'ins', at: 0, s: 'x' }
+    const parts = cut('x', [op], 4)
+    const part = (ops: unknown, id = 'x') => ({ t: 'ops', id, base: 0, ops })
+    const said = (msgs: unknown[]) => {
+      const from = a.got.length
+      for (const m of msgs) a.conn.receive(m as ClientMsg)
+      return a.got.slice(from)
+    }
+    // one missing; one that comes twice; the end of one never begun; that of another; none in it; more than there can be
+    expect(said([parts[0], parts[2]])).toEqual([bad])
+    expect(said([parts[0], parts[1], parts[1]])).toEqual([bad])
+    expect(said([parts[3]])).toEqual([bad])
+    expect(said([parts[0], { ...parts[1], id: 'y' }])).toEqual([bad])
+    expect(said([part({ at: 0, of: 4, s: '' }), part({ at: 0, of: 1e9, s: 'x' }), part({ at: 4, of: 4, s: 'x' }), part(null), part({ length: 1 })])).toEqual([bad, bad, bad, bad, bad])
+    // not a list, not JSON
+    expect(said(cut('x', { at: 0, of: 1, s: '[]' }, 2))).toEqual([bad])
+    expect(said([part({ at: 0, of: 1, s: '[{"t":"ins"' })])).toEqual([bad])
+    // more than it takes: refused when it is passed, and what was here is let go
+    const s = 'x'.repeat(PART)
+    const of = MAX_PARTS / PART + 2
+    expect(said(Array.from({ length: of - 1 }, (_, at) => part({ at, of, s })))).toEqual([bad])
+    expect(stored).toEqual([])
+    // begun again, as after one that was broken off, it is read
+    expect(said([parts[0], parts[1], ...parts]).map((m) => m.t)).toEqual(['batch'])
+    // what is refused of a batch is refused of its first part: who may not edit, a base too far back
+    const reader = await joined(hub, { readOnly: true })
+    reader.conn.receive(cut('r', [op], 3)[0])
+    expect(reader.last()).toEqual({ t: 'error', message: 'This connection cannot edit the document' })
+    hub.rooms.get('r')!.floor = 1
+    expect(said([cut('z', [op], 3)[0]])).toEqual([{ t: 'error', message: 'Operation is too old to merge; reopen the document' }])
+    expect(stored.length).toBe(1)
+  })
+
+  test('parts whose rest does not come are let go, and their sender sends them again', async () => {
+    const stored: Batch[] = []
+    const hub = new CollabHub({ onBatch: (_room, b) => stored.push(b) })
+    const a = await joined(hub)
+    const gone = await joined(hub)
+    const op = { t: 'ins', at: 0, s: 'x' }
+    const parts = cut('x', [op], 4)
+    jest.useFakeTimers()
+    try {
+      a.conn.receive(parts[0])
+      jest.advanceTimersByTime(PART_WAIT - 1)
+      a.conn.receive(parts[1])
+      gone.conn.receive(cut('g', [op], 4)[0])
+      gone.conn.close()
+      jest.advanceTimersByTime(PART_WAIT - 1)
+      expect(a.last()).not.toMatchObject({ t: 'error' })
+      jest.advanceTimersByTime(1)
+      expect(a.last()).toEqual({ t: 'error', message: PARTS_LOST })
+      const said = a.got.length
+      // (the rest was on its way: said once, and read from the start again)
+      for (const p of [parts[2], parts[3], ...parts]) a.conn.receive(p)
+      expect(a.got.slice(said).map((m) => m.t)).toEqual(['batch'])
+      jest.advanceTimersByTime(PART_WAIT * 2)
+      expect([a.got.length, stored.length, gone.got.some((m) => m.t === 'error')]).toEqual([said + 1, 1, false])
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  test('a session told so sends its batch again, and goes on', async () => {
+    const hub = new CollabHub()
+    const t = new MemoryTransport(hub)
+    const mine = new TextAdapter()
+    const s = new CollabSession<TOp>(t, mine, { room: 'r', user: { name: 'a' } })
+    while (s.status !== 'live') await sleep(1)
+    const send = t.send.bind(t)
+    await s.submit({ t: 'ins', at: 0, s: 'abcdefghijklmnop' })
+    while (s.pending) await sleep(1)
+    let held = 0
+    t.send = (m) => (m.t === 'ops' && held++ < 2 ? undefined : send(m))
+    await s.submit({ t: 'ins', at: 3, s: 'y'.repeat(PART + 5) })
+    // (another writes before it meanwhile: what is sent again is where that put it)
+    const doc = new TextAdapter()
+    const b = new CollabSession<TOp>(new MemoryTransport(hub), doc, { room: 'r', user: { name: 'b' } })
+    while (b.status !== 'live') await sleep(1)
+    await b.submit({ t: 'ins', at: 0, s: 'first ' })
+    await b.submit({ t: 'del', at: 0, n: 2 })
+    for (let i = 0; i < 200 && (b.pending || s.rev < b.rev); i++) await sleep(5)
+    t.onMessage!({ t: 'error', message: PARTS_LOST })
+    for (let i = 0; i < 200 && (s.pending || b.rev < s.rev); i++) await sleep(5)
+    expect([s.status, s.pending, held]).toEqual(['live', 0, 4])
+    expect([doc.text === mine.text, doc.text.slice(0, 9)]).toEqual([true, 'rst abcyy'])
+    s.close()
+    b.close()
+  })
+
+  test('a hub told to take none offers none, and refuses those sent all the same', async () => {
+    const stored: Batch[] = []
+    const hub = new CollabHub({ parts: false, onBatch: (_room, b) => stored.push(b) })
+    const a = await joined(hub)
+    expect(a.got[0]).not.toHaveProperty('parts')
+    for (const p of cut('x', [{ t: 'ins', at: 0, s: 'x' }], 2)) a.conn.receive(p)
+    expect(a.got.slice(-2)).toEqual([{ t: 'error', message: MALFORMED }, { t: 'error', message: MALFORMED }])
+    expect(stored).toEqual([])
+    // each change comes whole, however large
+    const t = new MemoryTransport(hub)
+    const s = new CollabSession<TOp>(t, new TextAdapter(), { room: 'r', user: { name: 'b' } })
+    while (s.status !== 'live') await sleep(1)
+    await s.submit({ t: 'ins', at: 0, s: 'y'.repeat(PART * 2) })
+    await settle([s])
+    expect(stored.length).toBe(1)
+    s.close()
+  })
+
+  test('a part that says another number of parts than those before it is refused, with them', async () => {
+    const got: HubMsg[] = []
+    const hub = new CollabHub()
+    const c = hub.connect((m) => got.push(m))
+    c.receive({ t: 'hello', room: 'r', user: { name: 'a' }, rev: OPS_REV })
+    await sleep(5)
+    c.receive({ t: 'ops', id: 'x', base: 0, ops: { at: 0, of: 3, s: '["' } })
+    c.receive({ t: 'ops', id: 'x', base: 0, ops: { at: 1, of: 2, s: 'a"]' } })
+    await sleep(5)
+    expect([got.at(-1), hub.rooms.get('r')!.log.length]).toEqual([{ t: 'error', message: MALFORMED }, 0])
+  })
+
+  test('a batch that is there already is not taken again, whole or a part of it; one who had seen it is told', async () => {
+    const got: HubMsg[] = []
+    const hub = new CollabHub()
+    const c = hub.connect((m) => got.push(m))
+    c.receive({ t: 'hello', room: 'r', user: { name: 'a' }, rev: OPS_REV })
+    await sleep(5)
+    const ids = () => hub.rooms.get('r')!.log.map((b) => b.id)
+    c.receive({ t: 'ops', id: 'x', base: 0, ops: ['one', 'two'] })
+    for (const id of ['x', 'x/0+1', 'x/1']) c.receive({ t: 'ops', id, base: 0, ops: ['one'] })
+    await sleep(5)
+    // (sent again before it heard of it: the batch itself is the answer)
+    expect([ids(), got.filter((m) => m.t === 'error')]).toEqual([['x'], []])
+    for (const id of ['x', 'x/1']) c.receive({ t: 'ops', id, base: 1, ops: ['one'] })
+    await sleep(5)
+    expect([ids(), got.filter((m) => m.t === 'error')]).toEqual([['x'], [{ t: 'error', message: ALREADY }, { t: 'error', message: ALREADY }]])
+  })
+
+  test('a batch left unfinished keeps no process alive', async () => {
+    const at = (p: string) => JSON.stringify(`${import.meta.dir}/../src/collab/${p}`)
+    const code = `import { CollabHub } from ${at('hub.ts')}; import { OPS_REV } from ${at('protocol.ts')}
+      const c = new CollabHub().connect((m) => console.log(m.t)); c.receive({ t: 'hello', room: 'r', user: { name: 'x' }, rev: OPS_REV }); await Bun.sleep(5)
+      c.receive({ t: 'ops', id: 'a', base: 0, ops: { at: 0, of: 2, s: '[' } })`
+    const p = Bun.spawn(['bun', '-e', code], { stdout: 'pipe' })
+    const over = setTimeout(() => p.kill(9), 20_000)
+    expect([await new Response(p.stdout).text(), await p.exited]).toEqual(['welcome\n', 0])
+    clearTimeout(over)
+  }, 30_000)
+
+  test('a line that closes on the same changes again and again: they are sent in smaller parts, the person is told, and nothing is given up', async () => {
+    const hub = new CollabHub()
+    const t = new MemoryTransport(hub)
+    const tries: number[] = []
+    ;(t as Transport).tries = (n) => tries.push(n)
+    const s = new CollabSession<TOp>(t, new TextAdapter(), { room: 'r', user: { name: 'a' } })
+    const seen: unknown[] = []
+    s.on('status', (x) => seen.push(x))
+    s.on('stuck', (x) => seen.push(['stuck', x]))
+    while (s.status !== 'live') await sleep(1)
+    seen.length = 0
+    const send = t.send.bind(t)
+    const sizes: number[] = []
+    let shut = true
+    t.send = (m) => {
+      if (m.t !== 'ops' || !shut) return send(m)
+      if (Array.isArray(m.ops) || m.ops.at === 0) sizes.push(Array.isArray(m.ops) ? -1 : m.ops.s.length)
+      if (Array.isArray(m.ops) || m.ops.at === m.ops.of - 1) queueMicrotask(() => t.drop())
+    }
+    await s.submit({ t: 'ins', at: 0, s: 'y'.repeat(PART + 5) })
+    for (let i = 1; i <= 7; i++) {
+      while (tries.length < i) await sleep(1)
+      await s.idle()
+      // (made meanwhile: it waits)
+      await s.submit({ t: 'ins', at: 0, s: `${i}` })
+      expect([s.stuck, s.pending]).toEqual([i >= 5, i + 1])
+      if (i === 7) shut = false
+      t.connect()
+    }
+    await settle([s])
+    expect(sizes).toEqual([PART, PART / 2, PART / 4, PART / 8, PART / 16, PART / 32, PART / 32])
+    expect(tries).toEqual([1, 2, 3, 4, 5, 6, 7, 0])
+    // (never said to be live until all is through)
+    expect(seen).toEqual(['offline', ['stuck', true], ['stuck', false], 'live'])
+    expect(hub.rooms.get('r')!.log.length).toBe(2)
+    s.close()
+  })
+
+  test('a welcome gone through after the connection closed again does not say live', async () => {
+    const { t, s, seen } = await start()
+    t.onMessage!({ t: 'welcome', site: 1, seq: 1, from: 0, log: [batch(1).b], peers: [] })
+    t.onStatus!('closed')
+    await s.idle()
+    expect([s.rev, s.status, seen.includes('live')]).toEqual([1, 'offline', false])
+    s.close()
+  })
+
+  test('a large batch made while the welcome is on its way is sent once, by that', async () => {
+    const { t, s } = await start()
+    const welcome = (seq: number): HubMsg => ({ t: 'welcome', site: 1, seq, from: seq, log: [], peers: [], parts: MAX_PARTS })
+    t.onMessage!(welcome(0))
+    await s.idle()
+    t.onStatus!('closed')
+    t.onStatus!('open')
+    await s.submit({ t: 'ins', at: 0, s: 'y'.repeat(PART + 5) })
+    await s.idle()
+    const parts = () => t.sent.flatMap((m) => (m.t === 'ops' ? [Array.isArray(m.ops) ? -1 : m.ops.at] : []))
+    expect(parts()).toEqual([])
+    t.onMessage!(welcome(0))
+    await s.idle()
+    expect(parts()).toEqual([0, 1])
+    s.close()
+  })
+
+  test('the wait before a new connection grows while each closes on what is sent, to a minute, and starts again once that is through', async () => {
+    const real = { WebSocket: globalThis.WebSocket, setTimeout: globalThis.setTimeout, random: Math.random }
+    const waits: number[] = []
+    let last!: { onopen(): void; onclose(e: unknown): void }
+    let again = () => {}
+    try {
+      globalThis.WebSocket = class {
+        constructor() {
+          last = this as never
+        }
+        close() {}
+      } as never
+      Math.random = () => 0.5
+      globalThis.setTimeout = ((fn: () => void, ms: number) => ((again = fn), waits.push(ms))) as never
+      const t = new WebSocketTransport('ws://nowhere')
+      t.connect()
+      const close = (tries?: number) => {
+        if (tries !== undefined) {
+          last.onopen()
+          t.tries(tries)
+        }
+        last.onclose({})
+        again()
+      }
+      for (let n = 1; n <= 11; n++) close(n)
+      expect(waits.splice(0)).toEqual([300, 600, 1200, 2400, 4800, 9600, 10_000, 10_000, 10_000, 60_000, 60_000])
+      close(0)
+      // (a server that is down)
+      for (let n = 0; n < 7; n++) close()
+      expect(waits).toEqual([300, 600, 1200, 2400, 4800, 9600, 10_000, 10_000])
+    } finally {
+      globalThis.WebSocket = real.WebSocket
+      globalThis.setTimeout = real.setTimeout
+      Math.random = real.random
+    }
+  })
+
+  test("a server's own check of operations holds for those in parts", async () => {
+    const isIns = (o: unknown) => (o as TOp).t === 'ins'
+    const checks: Record<string, (m: { t: string; ops?: any }) => boolean> = {
+      'by the type': (m) => m.t === 'ops',
+      'each operation': (m) => m.t === 'ops' && !m.ops.every((o: unknown) => !isIns(o)),
+      'if there are any': (m) => m.t === 'ops' && m.ops?.some(isIns),
+      'in a loop': (m) => {
+        if (m.t === 'ops') for (const o of m.ops) if (isIns(o)) return true
+        return false
+      },
+    }
+    for (const [name, refuses] of Object.entries(checks)) {
+      const hub = new CollabHub()
+      const t = new MemoryTransport(hub)
+      const conn = hub.connect.bind(hub)
+      let refused = 0
+      hub.connect = (to) => {
+        const c = conn(to)
+        return {
+          ...c,
+          receive: (m) => {
+            // (one that throws: its server hands nothing on)
+            try {
+              if (!refuses(m)) return c.receive(m)
+            } catch {}
+            refused++
+          },
+        }
+      }
+      const s = new CollabSession<TOp>(t, new TextAdapter(), { room: 'r', user: { name: 'reader' } })
+      while (s.status !== 'live') await sleep(1)
+      await s.submit({ t: 'ins', at: 0, s: 'y'.repeat(PART + 5) })
+      await sleep(20)
+      expect([name, refused, hub.rooms.get('r')!.seq]).toEqual([name, 2, 0])
+      s.close()
+    }
   })
 
   test('a connection that reads sends no ops; a room that was reset takes none from those who were in it', async () => {

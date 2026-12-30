@@ -5,11 +5,11 @@
  * The other kinds (whole numbers, dates, text lengths, custom formulas) are not enforced.
  */
 import { el, escAttr, escText, getAttr, kidOf, kidsOf, prefixOf, serialize, setAttr, textContent, type RChild, type RNode } from '../raw'
-import { anchoredAt, lost, outside, shiftSqref, type Rewrite, type Shift, deletedBy } from './follow'
-import { shiftFormula, stripFunctionPrefixes, translateFormula } from './formula'
+import { anchoredAt, joined, lost, outside, shiftRuleFormula, shiftSqref, type Rewrite, type Shift, deletedBy } from './follow'
+import { stripFunctionPrefixes, translateFormula } from './formula'
 import { runsOf } from './filtered'
 import type { CellValidation, Range } from './types'
-import { colName, MAX_COL, MAX_ROWS, parseRef } from './workbook'
+import { colName, decodeColumn, MAX_COL, MAX_ROWS, parseRef } from './workbook'
 
 /** a `<dataValidation>` of a sheet */
 export interface DataValidation {
@@ -37,18 +37,18 @@ export const LIST_REFUSED = 'This cell takes a value of its list only.'
 /** characters the typed values of a list take at most, commas included (Excel's limit for the formula of a validation) */
 export const LIST_TEXT_MAX = 255
 
-const CELLS = /^\$?([A-Za-z]{1,3})\$?(\d{1,7})(?::\$?([A-Za-z]{1,3})\$?(\d{1,7}))?$/
+const CELLS = /^\$?([A-Za-z]{1,3})\$?(\d{1,10})(?::\$?([A-Za-z]{1,3})\$?(\d{1,10}))?$/
 const on = (v: string | undefined) => v === '1' || v === 'true'
 
 /** the ranges of a `sqref` (`A1 B2:C9`) that are cells of a sheet */
-export function parseSqref(text: string): Range[] {
+export function parseSqref(text: string, rows = MAX_ROWS): Range[] {
   const out: Range[] = []
   for (const part of text.trim().split(/\s+/)) {
     const m = CELLS.exec(part)
     if (!m) continue
     const [r0, c0] = parseRef(`${m[1].toUpperCase()}${m[2]}`)
     const [r1, c1] = m[3] ? parseRef(`${m[3].toUpperCase()}${m[4]}`) : [r0, c0]
-    if (r0 < 0 || c0 < 0 || r1 < r0 || c1 < c0 || r1 >= MAX_ROWS || c1 >= MAX_COL) continue
+    if (r0 < 0 || c0 < 0 || r1 < r0 || c1 < c0 || r1 >= rows || c1 >= MAX_COL) continue
     out.push({ r0, c0, r1, c1 })
   }
   return out
@@ -102,12 +102,20 @@ export function formulaFor(v: DataValidation, f: string, r: number, c: number): 
   return g && (r !== g.r0 || c !== g.c0) ? translateFormula(f, r - g.r0, c - g.c0) : f
 }
 
+/** the input message of a validation (Excel writes its line breaks as `_x000a_`) */
+function promptOf(v: DataValidation): CellValidation['prompt'] {
+  if (!on(v.a.showInputMessage)) return undefined
+  const [title, text] = [v.a.promptTitle, v.a.prompt].map((s) => s && decodeColumn(s).replace(/\r\n?/g, '\n').trim())
+  return title || text ? { ...(title ? { title } : {}), ...(text ? { text } : {}) } : undefined
+}
+
 /** what the view is told of the validation of a cell */
 export function cellValidation(v: DataValidation, r: number, c: number): CellValidation {
   const type = v.a.type ?? 'none'
-  if (type !== 'list') return { type }
+  const prompt = promptOf(v)
+  if (type !== 'list') return { type, ...(prompt ? { prompt } : {}) }
   const values = literalList(v.f1)
-  return { type, dropdown: !on(v.a.showDropDown), ...(values ? { values } : v.f1 ? { source: stripFunctionPrefixes(formulaFor(v, v.f1, r, c)) } : {}), strict: stops(v) }
+  return { type, ...(prompt ? { prompt } : {}), dropdown: !on(v.a.showDropDown), ...(values ? { values } : v.f1 ? { source: stripFunctionPrefixes(formulaFor(v, v.f1, r, c)) } : {}), strict: stops(v) }
 }
 
 /** the validations with their formulas rewritten by `fn`; one it leaves as it was is the same object */
@@ -135,24 +143,14 @@ export function shiftValidations(list: DataValidation[], sheetName: string, s: S
   const out: DataValidation[] = []
   for (const v of list) {
     const sqref = shiftSqref(sqrefOf(v.ranges), [s])
-    const ranges = sqref ? parseSqref(sqref) : []
+    const ranges = sqref ? parseSqref(sqref, s.rows) : []
     if (!ranges.length) continue
     // (its first cell deleted, its formulas are those of the first one left)
-    const from = gone ? (withoutRange([v], gone)[0] ?? v) : v
-    out.push({ ...mapValidations([from], (f) => shiftFormula(f, { sheet: sheetName, formulaSheet: sheetName, ...s }))[0], ranges })
+    const rest = gone ? v.ranges.flatMap((g) => outside(g, gone)) : []
+    const left = rest.length ? rest : v.ranges
+    out.push({ ...mapValidations([v], (f) => shiftRuleFormula(f, v.ranges[0], left[0], left, s, sheetName, sheetName))[0], ranges })
   }
   return out
-}
-
-/** the ranges with those of the same columns that touch or overlap made one, top to bottom */
-function joined(ranges: Range[]): Range[] {
-  const out: Range[] = []
-  for (const g of ranges.sort((a, b) => a.c0 - b.c0 || a.c1 - b.c1 || a.r0 - b.r0)) {
-    const last = out[out.length - 1]
-    if (last && last.c0 === g.c0 && last.c1 === g.c1 && g.r0 <= last.r1 + 1) last.r1 = Math.max(last.r1, g.r1)
-    else out.push({ ...g })
-  }
-  return out.sort((a, b) => a.r0 - b.r0 || a.c0 - b.c0)
 }
 
 /**
@@ -166,6 +164,8 @@ export function sortValidations(list: DataValidation[], range: Range, to: number
       if (!meet(g, range)) return []
       const [r0, r1] = [Math.max(g.r0, range.r0), Math.min(g.r1, range.r1)]
       const [c0, c1] = [Math.max(g.c0, range.c0), Math.min(g.c1, range.c1)]
+      // (on all the rows: in any order they are the same)
+      if (r0 === range.r0 && r1 === range.r1) return [{ r0, c0, r1, c1 }]
       const rows: number[] = []
       for (let r = r0; r <= r1; r++) rows.push(range.r0 + to[r - range.r0])
       const runs = runsOf(rows)

@@ -2,6 +2,9 @@ import { decodeXml } from './xml'
 import { notOffice, PASSWORD_MESSAGE } from './filetype'
 import type { ByteSource } from './source'
 import { crc32 } from './zipwrite'
+import { LimitError, tooLarge, ZIP_LIMITS } from './limits'
+
+export { ZIP_LIMITS }
 
 export interface ZipEntry {
   name: string
@@ -24,32 +27,11 @@ const SIG_LOC = 0x04034b50
 
 const u64 = (dv: DataView, o: number) => Number(dv.getBigUint64(o, true))
 
-/**
- * What a package may ask of the reader. The sizes in a ZIP are whatever its author wrote: a file of a few kilobytes
- * can announce (or unpack to) gigabytes, and name the same part twice. Past these limits the file is refused with
- * an error instead of the memory being asked for. They are far above what documents hold (an object, so that the
- * tests can lower them).
- */
-export const ZIP_LIMITS = {
-  /** entries of the central directory */
-  entries: 200_000,
-  /** bytes of the central directory */
-  directory: 256 * 1024 * 1024,
-  /** bytes of a part read whole into memory (`bytes`, `text`): XML parsed as one text, pictures */
-  whole: 1024 * 1024 * 1024,
-  /** bytes of a part read as a stream (`stream`): sheet data, a document's body */
-  stream: 16 * 1024 * 1024 * 1024,
-}
-
 /** deflate can't pack more than about 1032 to 1: a part announced larger than that for its packed size is not believed */
 const MAX_RATIO = 1032
 
-class LimitError extends Error {}
-
-const tooLarge = (name: string, limit: number) => new LimitError(`${name} is too large to open (over ${Math.round(limit / (1024 * 1024))} MB unpacked)`)
-
 /** `stream`, failing once more than `limit` bytes came through */
-function capped(stream: ReadableStream<Uint8Array>, limit: number, name: string): ReadableStream<Uint8Array> {
+export function capped(stream: ReadableStream<Uint8Array>, limit: number, name: string): ReadableStream<Uint8Array> {
   let total = 0
   return stream.pipeThrough(
     new TransformStream<Uint8Array, Uint8Array>({
@@ -95,7 +77,7 @@ function guarded(inflated: ReadableStream<Uint8Array>, e: ZipEntry, source: { er
 }
 
 /** `raw`, remembering how it failed */
-function tracked(raw: ReadableStream<Uint8Array>, source: { err?: unknown }): ReadableStream<Uint8Array> {
+export function tracked(raw: ReadableStream<Uint8Array>, source: { err?: unknown }): ReadableStream<Uint8Array> {
   const reader = raw.getReader()
   return new ReadableStream<Uint8Array>({
     async pull(ctrl) {
@@ -268,6 +250,56 @@ export class ZipArchive {
     return off
   }
 
+  /**
+   * The beginning of an entry, unpacked: what its first `packed` bytes hold, read until `enough` says so. Only those
+   * bytes are asked of the source. For what stands at the start of a part that is not otherwise needed.
+   */
+  async head(path: string, enough: (bytes: Uint8Array) => boolean, packed = 4096): Promise<Uint8Array> {
+    const e = this.get(path)
+    if (!e) throw new Error(`Missing part: ${path}`)
+    const read = (offset: number, length: number) => {
+      const n = Math.min(length, this.src.size - offset)
+      return this.src.peek ? this.src.peek(offset, n) : this.src.read(offset, n)
+    }
+    const want = Math.min(packed, e.compSize)
+    let piece: Uint8Array
+    if (e.dataOffset !== undefined) piece = await read(e.dataOffset, want)
+    else {
+      // the local header and what follows it in one request: its names are short, a longer one costs a second
+      const all = await read(e.localOffset, 30 + 256 + want)
+      const dv = new DataView(all.buffer, all.byteOffset, all.byteLength)
+      if (all.length < 30 || dv.getUint32(0, true) !== SIG_LOC) throw new Error(`The file is damaged: the part “${e.name}” cannot be found where the file says it is`)
+      const at = 30 + dv.getUint16(26, true) + dv.getUint16(28, true)
+      piece = at + want <= all.length ? all.subarray(at, at + want) : await read(e.localOffset + at, want)
+    }
+    if (e.flags & 1 || (e.method !== 0 && e.method !== 8)) return new Uint8Array(0)
+    if (e.method === 0) return piece
+    const unpack = new DecompressionStream('deflate-raw')
+    const writer = unpack.writable.getWriter()
+    // (the piece is cut off where it ends: what it held is read before the end of the stream complains of that)
+    void writer
+      .write(piece as Uint8Array<ArrayBuffer>)
+      .then(() => writer.close())
+      .catch(() => {})
+    const reader = unpack.readable.getReader()
+    let out = new Uint8Array(0)
+    try {
+      while (!enough(out)) {
+        const { done, value } = await reader.read()
+        if (done) break
+        const next = new Uint8Array(out.length + value.length)
+        next.set(out)
+        next.set(value, out.length)
+        out = next
+      }
+    } catch {
+      // (the end of a cut off piece)
+    } finally {
+      void reader.cancel().catch(() => {})
+    }
+    return out
+  }
+
   /** Compressed bytes of an entry, as stored (zero-copy Blob slice when the source allows). */
   async rawData(e: ZipEntry): Promise<Blob | Uint8Array> {
     const off = await this.dataOffset(e)
@@ -342,7 +374,7 @@ export class ZipArchive {
   }
 
   async text(path: string): Promise<string> {
-    return decodeXml(await this.bytes(path))
+    return decodeXml(await this.bytes(path), this.get(path)?.name)
   }
 }
 

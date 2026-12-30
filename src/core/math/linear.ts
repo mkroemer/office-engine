@@ -43,6 +43,9 @@ const chr = (pr: XEl | undefined, name: string, dflt: string) => {
   return v === undefined ? dflt : v
 }
 
+/** the strikes of a border box, as the combining overlays of Unicode */
+const STRIKES: [string, string][] = [['strikeH', '\u0336'], ['strikeV', '\u20d2'], ['strikeBLTR', '\u0338'], ['strikeTLBR', '\u20e5']]
+
 const RADICAL: Record<string, string> = dict({ 2: '√', 3: '∛', 4: '∜' })
 
 function children(e: XEl | undefined): string {
@@ -103,6 +106,16 @@ function lin(e: XEl): string {
     case 'phant': {
       const show = kid(kid(e, 'phantPr'), 'show')
       return show && (show.a.val === '0' || show.a.val === 'false') ? '' : children(kid(e, 'e'))
+    }
+    case 'borderBox': {
+      // a struck-out term must not read as one that stands: its strikes over every character
+      const pr = kid(e, 'borderBoxPr')
+      const marks = STRIKES.filter(([name]) => {
+        const v = kid(pr, name)
+        return v && v.a.val !== '0' && v.a.val !== 'false' && v.a.val !== 'off'
+      })
+      const body = children(kid(e, 'e'))
+      return marks.length ? body.replace(/[^\s]\p{M}*/gu, (c) => c + marks.map((m) => m[1]).join('')) : body
     }
     default:
       // properties (…Pr) carry no text; the rest (oMath, e, box, borderBox, …) is its content

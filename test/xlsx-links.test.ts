@@ -117,8 +117,8 @@ describe('xlsx: the links of a cell', () => {
     )
     expect(await linksOf(o, 0, 'A1')).toEqual([{ from: 'formula', href: 'https://example.com/a' }])
     expect(await linksOf(o, 0, 'B1')).toEqual([{ from: 'formula', location: 'S!C3', goto: { sheet: 0, r: 2, c: 2 } }])
-    // (not a text: no link told; its value is not one either)
-    expect(await linksOf(o, 0, 'C1')).toBeUndefined()
+    // (an address that is computed: see xlsx-computed-hyperlink)
+    expect(await linksOf(o, 0, 'C1')).toEqual([{ from: 'formula', href: 'https://example.com/b' }])
   })
 
   test('the addresses written in a text, typed or read', async () => {

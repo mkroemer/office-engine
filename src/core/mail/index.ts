@@ -4,7 +4,7 @@
  */
 import { Cfb } from '../legacy/cfb'
 import { extOf } from '../plain'
-import { mailToDocx } from './docx'
+import { mailToDocx, sizeOf } from './docx'
 import { looksLikeEml, readEml, readEmlx } from './mime'
 import { isMsgCfb, readMsg } from './msg'
 import { MAIL_EXT, MAIL_TEXTS, type MailAttachment, type MailInfo, type MailTexts } from './types'
@@ -65,7 +65,7 @@ export async function openMail(bytes: Uint8Array, format: 'eml' | 'emlx' | 'msg'
   return {
     docx,
     from: format === 'msg' ? 'msg' : 'eml',
-    info: { subject: msg.subject, attachments: attachments.map((a) => ({ name: a.name, type: a.type, size: a.data?.length ?? 0 })) },
-    attachments,
+    info: { subject: msg.subject, attachments: attachments.map(({ attachment: a, in: of }) => ({ name: a.name, type: a.type, size: sizeOf(a), ...(of ? { in: of } : {}) })) },
+    attachments: attachments.map((a) => a.attachment),
   }
 }

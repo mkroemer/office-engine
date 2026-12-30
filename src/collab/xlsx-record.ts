@@ -6,18 +6,20 @@
  * nothing in a record: sheets are named by their parts.)
  */
 import { MAX_RESTYLED, packRuns, unpackRuns, type Grown, type XEntry, type XRec } from '../core/xlsx/editor'
-import { columnRenamer, dropSheetInFormula, followFormulas, followsOneByOne, renameSheetInFormula, shiftFormula, type ColumnRename } from '../core/xlsx/formula'
-import { shiftCols, shiftedFilter, shiftFrozen, shiftMerges } from '../core/xlsx/structure'
+import { columnRenamer, dropSheetInFormula, followFormulas, followsOneByOne, renameSheetInFormula, shiftFormula, wholeColumns, type ColumnRename } from '../core/xlsx/formula'
+import { samePanes, shiftPanes } from '../core/xlsx/panes'
+import { shiftCols, shiftedFilter, shiftMerges } from '../core/xlsx/structure'
 import { mapValidations, shiftValidations, type DataValidation } from '../core/xlsx/validation'
 import type { LayoutDelta } from '../core/xlsx/layout'
 import type { HeaderRename, Range } from '../core/xlsx/types'
-import { MAX_COL, MAX_ROWS, T_EMPTY, T_STR } from '../core/xlsx/workbook'
+import { MAX_COL, MAX_ROWS, MAX_TEXT_ROWS, T_EMPTY, T_STR } from '../core/xlsx/workbook'
 import { checkedComment, type DocComment } from '../core/comments'
 
 /** a structural change as what follows it needs it; sheets by their part, `name` as they were called when it was made */
 export type SheetChange =
   /** `renames`: the tables and table columns that went with the rows / columns deleted */
-  | { kind: 'shift'; path: string; name: string; axis: 'row' | 'col'; at: number; n: number; renames?: HeaderRename[] }
+  /** `rows`: the sheet's `rowLimit`, where it is not Excel's */
+  | { kind: 'shift'; path: string; name: string; axis: 'row' | 'col'; at: number; n: number; renames?: HeaderRename[]; rows?: number }
   | { kind: 'rename'; path: string; name: string; to: string }
   /** `order`: the sheets' names before (for 3-D references), `tables`: the names of the tables the sheet held */
   | { kind: 'drop'; path: string; name: string; order: string[]; tables: string[] }
@@ -43,6 +45,8 @@ export function shiftSpan(a: number, b: number, at: number, n: number): [number,
 }
 
 export function shiftRange(r: Range, axis: 'row' | 'col', at: number, n: number): Range | null {
+  // (whole columns stay whole ones, whatever rows come or go in them)
+  if (axis === 'row' && wholeColumns(r)) return r
   const s = axis === 'row' ? shiftSpan(r.r0, r.r1, at, n) : shiftSpan(r.c0, r.c1, at, n)
   if (!s) return null
   return axis === 'row' ? { ...r, r0: s[0], r1: s[1] } : { ...r, c0: s[0], c1: s[1] }
@@ -57,7 +61,8 @@ export function cuts(r: Range, axis: 'row' | 'col', at: number, n: number): bool
 
 // ---------------------------------------------------------------- records
 
-const limit = (axis: 'row' | 'col') => (axis === 'row' ? MAX_ROWS : MAX_COL)
+/** how many rows or columns the sheet of a shift has: what moves past the last is gone */
+export const limit = (c: { axis: 'row' | 'col'; rows?: number }) => (c.axis === 'col' ? MAX_COL : c.rows ?? MAX_ROWS)
 
 // ---------------------------------------------------------------- what a peer says is a record
 
@@ -76,8 +81,9 @@ const list = (v: unknown, is: (v: unknown) => boolean): boolean => {
 /** a `[before, after]` of a record, each as `is` says */
 const sides = (v: unknown, is: (v: unknown) => boolean) => obj(v) && is(v.before) && is(v.after)
 const orNull = (is: (v: unknown) => boolean) => (v: unknown) => v === null || is(v)
-const range = (g: unknown) => obj(g) && int(g.r0, MAX_ROWS) && int(g.r1, MAX_ROWS) && int(g.c0, MAX_COL) && int(g.c1, MAX_COL)
-const CELLS = MAX_ROWS * MAX_COL
+const range = (g: unknown) => obj(g) && int(g.r0, MAX_TEXT_ROWS) && int(g.r1, MAX_TEXT_ROWS) && int(g.c0, MAX_COL) && int(g.c1, MAX_COL)
+// (the shape only: which rows a sheet has is for `adopted` to say)
+const CELLS = MAX_TEXT_ROWS * MAX_COL
 const cellKey = (v: unknown) => int(v, CELLS)
 const entry = orNull((e) => Array.isArray(e) && int(e[0], T_EMPTY + 1))
 const pair = (a: (v: unknown) => boolean, b: (v: unknown) => boolean) => (p: unknown) => Array.isArray(p) && a(p[0]) && b(p[1])
@@ -105,15 +111,16 @@ const restyled = (v: unknown) => {
 const layout = (v: unknown) => {
   if (!obj(v)) return false
   const attrs = orNull(obj)
-  const panes = (p: unknown) => obj(p) && int(p.rows, MAX_ROWS + 1) && int(p.cols, MAX_COL + 1)
+  const panes = (p: unknown) => obj(p) && int(p.rows, MAX_TEXT_ROWS + 1) && int(p.cols, MAX_COL + 1) && opt(p.top, (n) => int(n, MAX_TEXT_ROWS)) && opt(p.left, (n) => int(n, MAX_COL))
   const column = (e: unknown) => Array.isArray(e) && int(e[0], MAX_COL) && obj(e[1]) && ('kept' in e[1] || list(e[1].shown, str))
   const filter = orNull((f) => obj(f) && range(f.range) && list(f.cols, column))
   return (
     opt(v.merges, (m) => obj(m) && list(m.gone, range) && list(m.made, range)) &&
     opt(v.cols, (l) => list(l, (c) => obj(c) && int(c.min, MAX_COL) && int(c.max, MAX_COL) && attrs(c.before) && attrs(c.after))) &&
-    opt(v.rows, (l) => list(l, (r) => obj(r) && int(r.r, MAX_ROWS) && attrs(r.before) && attrs(r.after))) &&
+    opt(v.rows, (l) => list(l, (r) => obj(r) && int(r.r, MAX_TEXT_ROWS) && attrs(r.before) && attrs(r.after))) &&
     opt(v.frozen, (f) => sides(f, panes)) &&
     opt(v.grid, (g) => sides(g, (b) => typeof b === 'boolean')) &&
+    opt(v.zero, (g) => sides(g, (b) => typeof b === 'boolean')) &&
     opt(v.filter, (f) => sides(f, filter))
   )
 }
@@ -131,15 +138,16 @@ const spec = (s: unknown) => obj(s) && str(s.xf) && [s.font, s.fill, s.border, s
  */
 export function readableRecord(x: unknown): x is XRec {
   if (!obj(x) || !str(x.sheet) || !range(x.range) || !obj(x.styles) || !list(Object.values(x.styles), spec)) return false
-  const cell = (c: unknown) => obj(c) && cellKey(c.key) && entry(c.prev) && entry(c.next) && opt(c.prevF, str) && opt(c.nextF, str) && opt(c.prevA, range) && opt(c.nextA, range)
+  const cell = (c: unknown) => obj(c) && cellKey(c.key) && entry(c.prev) && entry(c.next) && opt(c.prevF, str) && opt(c.nextF, str) && opt(c.prevA, range) && opt(c.nextA, range) && opt(c.x, obj)
   const rename = (r: unknown) => obj(r) && str(r.table) && str(r.from) && str(r.to) && str(r.sheet) && range(r.area)
   const spans = (l: unknown, max: number) => list(l, (e) => Array.isArray(e) && int(e[0], max) && int(e[1], max) && e[0] <= e[1])
   return (
     list(x.cells, cell) &&
+    opt(x.links, (l) => list(l, (v) => obj(v) && cellKey(v.key))) &&
     opt(x.lay, layout) &&
     opt(x.rules, (l) => list(l, (v) => obj(v) && str(v.sheet) && opt(v.range, range) && list(v.before, rule) && list(v.after, rule))) &&
     opt(x.parts, Array.isArray) &&
-    opt(x.grown, (g) => obj(g) && str(g.table) && spans(g.rows, MAX_ROWS) && spans(g.cols, MAX_COL) && list(g.names, (e) => Array.isArray(e) && int(e[0], MAX_COL) && str(e[1])) && list(g.calc, (e) => Array.isArray(e) && int(e[0], MAX_COL) && orNull(str)(e[1]) && orNull(str)(e[2]))) &&
+    opt(x.grown, (g) => obj(g) && str(g.table) && spans(g.rows, MAX_TEXT_ROWS) && spans(g.cols, MAX_COL) && list(g.names, (e) => Array.isArray(e) && int(e[0], MAX_COL) && str(e[1])) && list(g.calc, (e) => Array.isArray(e) && int(e[0], MAX_COL) && orNull(str)(e[1]) && orNull(str)(e[2]))) &&
     opt(x.tails, Array.isArray) &&
     opt(x.renamed, (l) => list(l, rename)) &&
     opt(x.moved, (m) => obj(m) && (m.kind !== 'move' || (str(m.from) && str(m.to) && Number.isInteger(m.dr) && Number.isInteger(m.dc) && range(m.range)))) &&
@@ -157,7 +165,7 @@ function movedKey(key: number, c: Extract<SheetChange, { kind: 'shift' }>): numb
   const row = Math.floor(key / MAX_COL)
   const col = key % MAX_COL
   const to = shiftIdx(c.axis === 'row' ? row : col, c.at, c.n)
-  if (to === null || to >= limit(c.axis)) return null
+  if (to === null || to >= limit(c)) return null
   return c.axis === 'row' ? to * MAX_COL + col : row * MAX_COL + to
 }
 
@@ -170,7 +178,7 @@ function rewriter(c: SheetChange): (f: string, home: string, key?: number) => st
   }
   const rename = c.renames?.length ? columnRenamer(c.renames) : undefined
   return (f, home, key) => {
-    const g = shiftFormula(f, { sheet: c.name, formulaSheet: home === c.path ? c.name : '\u0000', axis: c.axis, at: c.at, delta: c.n })
+    const g = shiftFormula(f, { sheet: c.name, formulaSheet: home === c.path ? c.name : '\u0000', axis: c.axis, at: c.at, delta: c.n, rows: c.rows })
     if (!rename) return g
     const [r, col] = key === undefined ? [-1, -1] : [Math.floor(key / MAX_COL), key % MAX_COL]
     return rename(g, c.renames!.find((x) => x.sheet === home && r >= x.area.r0 && r <= x.area.r1 && col >= x.area.c0 && col <= x.area.c1)?.table)
@@ -200,19 +208,21 @@ export function followRecord(x: XRec, c: SheetChange): XRec | null {
 }
 
 /** whether anything of a record is there to be taken back */
-const left = (x: XRec) => !!(x.cells.length || x.others?.length || x.sort || x.restyle || x.lay || x.rules || x.cm || x.grown)
+const left = (x: XRec) => !!(x.cells.length || x.links?.length || x.others?.length || x.sort || x.restyle || x.lay || x.rules || x.cm || x.grown)
 
 /** `followRecord`, whether or not anything is left */
 function step(x: XRec, c: SheetChange): XRec | null {
   // (what was rewritten in parts and after the rows of sheets — a cut and paste through charts, conditional formats,
   // links — is kept as text of the file, which this change rewrote too)
-  if (x.parts?.length || x.tails?.length) return null
+  // (not of a sort: its order says where they go back to, and the text was only what they were word for word)
+  if (x.parts?.length || (x.tails?.length && !x.sort)) return null
   const shift = c.kind === 'shift' ? c : undefined
   const dropped = (path: string) => c.kind === 'drop' && path === c.path
   if (dropped(x.sheet)) return null
   const here = shift && x.sheet === c.path ? shift : undefined
   const rewrite = rewriter(c)
   const out: XRec = { ...x }
+  delete out.tails
   // ---- cells
   let cut = false
   const area = (g: Range | undefined): Range | undefined => {
@@ -241,12 +251,19 @@ function step(x: XRec, c: SheetChange): XRec | null {
   }
   if (cut) return null
   out.cells = cells
+  // (the links of cells go where the cells go)
+  if (x.links && here) {
+    out.links = x.links.flatMap((l) => {
+      const key = movedKey(l.key, here)
+      return key === null ? [] : [{ ...l, key }]
+    })
+  }
   if (here) {
     // (gone with the rows / columns: a place where they were, which only says where to look)
     const a = here.axis === 'row' ? 'r' : 'c'
-    const at = Math.min(here.at, limit(here.axis) - 1)
+    const at = Math.min(here.at, limit(here) - 1)
     const to = shiftRange(x.range, here.axis, here.at, here.n) ?? { ...x.range, [`${a}0`]: at, [`${a}1`]: at }
-    out.range = { r0: to.r0, c0: to.c0, r1: Math.min(to.r1, MAX_ROWS - 1), c1: Math.min(to.c1, MAX_COL - 1) }
+    out.range = { r0: to.r0, c0: to.c0, r1: here.axis === 'row' ? Math.min(to.r1, limit(here) - 1) : to.r1, c1: Math.min(to.c1, MAX_COL - 1) }
   }
   // ---- a table that grew: its rows and columns where they are now
   if (x.grown && here) {
@@ -318,7 +335,7 @@ function step(x: XRec, c: SheetChange): XRec | null {
     for (const v of x.rules) {
       if (dropped(v.sheet)) continue
       const on = shift && v.sheet === shift.path ? shift : undefined
-      const list = (rules: DataValidation[]) => (on ? shiftValidations(rules, on.name, { axis: on.axis, at: on.at, delta: on.n }) : mapValidations(rules, (f) => rewrite(f, v.sheet)))
+      const list = (rules: DataValidation[]) => (on ? shiftValidations(rules, on.name, { axis: on.axis, at: on.at, delta: on.n, rows: on.rows }) : mapValidations(rules, (f) => rewrite(f, v.sheet)))
       const range = v.range && on ? shiftRange(v.range, on.axis, on.at, on.n) : v.range
       if (range === null) continue
       const [before, after] = [list(v.before), list(v.after)]
@@ -335,7 +352,7 @@ function step(x: XRec, c: SheetChange): XRec | null {
       if (dropped(a.sheet)) gone.add(id)
       if (!shift || a.sheet !== shift.path) return t
       const to = shiftIdx(shift.axis === 'row' ? a.r : a.c, shift.at, shift.n)
-      if (to === null || to >= limit(shift.axis)) {
+      if (to === null || to >= limit(shift)) {
         gone.add(id)
         return t
       }
@@ -374,9 +391,9 @@ function step(x: XRec, c: SheetChange): XRec | null {
 function positions(values: Iterable<number>, changes: readonly SheetChange[], path: string, axis: 'row' | 'col'): Map<number, number> {
   const was = [...new Set(values)]
   const now = Int32Array.from(was)
-  const max = limit(axis)
   for (const c of changes) {
     if (c.kind !== 'shift' || c.path !== path || c.axis !== axis) continue
+    const max = limit(c)
     for (let i = 0; i < now.length; i++) {
       const v = now[i]
       if (v < c.at) continue
@@ -439,6 +456,7 @@ export function followAll(x: XRec, changes: readonly SheetChange[]): XRec | null
   const rows = x.lay?.rows
   let rest: XRec = { ...x, cells: [] }
   if (x.others) rest.others = []
+  delete rest.links
   if (x.sort) rest.sort = { order: x.sort.order, before: [], after: [] }
   delete rest.restyle
   if (rows) {
@@ -521,6 +539,13 @@ export function followAll(x: XRec, changes: readonly SheetChange[]): XRec | null
       ...areas,
     }
   })
+  if (x.links) {
+    const to = mover(x.links.map((l) => l.key), here, x.sheet)
+    out.links = x.links.flatMap((l) => {
+      const key = to(l.key)
+      return key === null ? [] : [{ ...l, key }]
+    })
+  }
   if (x.others) out.others = others.map((o) => ({ ...o, prev: now[o.prev], next: now[o.next] }))
   if (out.sort && sort) out.sort = { order: out.sort.order, before: sort.before.map(([k, i]) => [k, now[i]]), after: sort.after.map(([k, i]) => [k, now[i]]) }
   // ---- formats of cells and rows, which there may be as many of as cells
@@ -558,10 +583,10 @@ export function followAll(x: XRec, changes: readonly SheetChange[]): XRec | null
  */
 export function lives(x: XRec, changes: readonly SheetChange[]): boolean | undefined {
   if (!changes.length) return true
-  if (x.parts?.length || x.tails?.length || changes.some((c) => c.kind === 'drop' && c.path === x.sheet)) return false
+  if (x.parts?.length || (x.tails?.length && !x.sort) || changes.some((c) => c.kind === 'drop' && c.path === x.sheet)) return false
   if (x.sort || x.cells.some((c) => c.prevA || c.nextA)) return undefined
   const first = x.restyle?.keys[0]
-  for (const key of [x.cells[0]?.key, x.cells.at(-1)?.key, first]) {
+  for (const key of [x.cells[0]?.key, x.cells.at(-1)?.key, x.links?.[0]?.key, first]) {
     if (key === undefined) continue
     let at: number | null = key
     for (const c of changes) if (at !== null && c.kind === 'shift' && c.path === x.sheet) at = movedKey(at, c)
@@ -576,9 +601,13 @@ function followLayout(lay: LayoutDelta, c: Extract<SheetChange, { kind: 'shift' 
   const { axis, at, n } = c
   if (lay.merges) {
     const merges = (list: Range[]) =>
-      shiftMerges(list, axis, at, n)
-        .filter((m) => m.r0 < MAX_ROWS && m.c0 < MAX_COL)
-        .map((m) => ({ ...m, r1: Math.min(m.r1, MAX_ROWS - 1), c1: Math.min(m.c1, MAX_COL - 1) }))
+      list.flatMap((g) => {
+        // (a change of columns leaves the rows as they are)
+        const rows = axis === 'row' ? limit(c) : MAX_TEXT_ROWS
+        return shiftMerges([g], axis, at, n)
+          .filter((m) => m.r0 < rows && m.c0 < MAX_COL)
+          .map((m) => ({ ...m, r1: Math.min(m.r1, rows - 1), c1: Math.min(m.c1, MAX_COL - 1) }))
+      })
     out.merges = { gone: merges(lay.merges.gone), made: merges(lay.merges.made) }
     if (!out.merges.gone.length && !out.merges.made.length) delete out.merges
   }
@@ -589,18 +618,16 @@ function followLayout(lay: LayoutDelta, c: Extract<SheetChange, { kind: 'shift' 
   if (lay.rows && axis === 'row') {
     out.rows = lay.rows.flatMap((row) => {
       const r = shiftIdx(row.r, at, n)
-      return r === null || r >= MAX_ROWS ? [] : [{ ...row, r }]
+      return r === null || r >= limit(c) ? [] : [{ ...row, r }]
     })
     if (!out.rows.length) delete out.rows
   }
   if (lay.frozen) {
-    const side = axis === 'row' ? 'rows' : 'cols'
-    const panes = (p: { rows: number; cols: number }) => ({ ...p, [side]: shiftFrozen(p[side], at, n) })
-    out.frozen = { before: panes(lay.frozen.before), after: panes(lay.frozen.after) }
-    if (out.frozen.before.rows === out.frozen.after.rows && out.frozen.before.cols === out.frozen.after.cols) delete out.frozen
+    out.frozen = { before: shiftPanes(lay.frozen.before, axis, at, n), after: shiftPanes(lay.frozen.after, axis, at, n) }
+    if (samePanes(out.frozen.before, out.frozen.after)) delete out.frozen
   }
   if (lay.filter) {
-    const state = (f: NonNullable<LayoutDelta['filter']>['before']) => (f ? shiftedFilter(f.range, f.cols, axis, at, n) : null)
+    const state = (f: NonNullable<LayoutDelta['filter']>['before']) => (f ? shiftedFilter(f.range, f.cols, axis, at, n, axis === 'row' ? limit(c) : MAX_TEXT_ROWS) : null)
     out.filter = { before: state(lay.filter.before), after: state(lay.filter.after) }
     if (JSON.stringify(out.filter.before) === JSON.stringify(out.filter.after)) delete out.filter
   }

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { declaredAs, declaredEncoding, encoderOf, matchItems, readText, writeText } from '../src/core/textfile'
+import { declaredEncoding, encoderOf, matchItems, readText, writeText } from '../src/core/textfile'
 import { Engine } from '../src/core/worker/engine'
 import type { TextFile } from '../src/core/worker/protocol'
 
@@ -509,26 +509,6 @@ describe('every declaration counts, and an edited file says what it is in', () =
     expect(hex(page.bytes)).toBe(hex(bytes([0xef, 0xbb, 0xbf], utf8('<p>café</p>\n✓\n'))))
     expect(save(file, (t) => t + '✓\n').bytes[0]).toBe(0x3c)
   })
-})
-
-test('a page built afresh declares what the file declares, and keeps its encoding', () => {
-  const built = '<!doctype html>\n<html><head><meta charset="utf-8"><title>é</title></head>\n<body>\n<p>é</p>\n</body></html>\n'
-  const save = (file: Uint8Array) => {
-    const { text, form } = readText(file, undefined, undefined, undefined, true)
-    const { bytes, encoding, unfit } = writeText(file, form, declaredAs(built, text))
-    expect(unfit).toBeUndefined()
-    return [encoding, new TextDecoder(encoding, { ignoreBOM: true }).decode(bytes)]
-  }
-  const saying = (label: string) => built.replace('utf-8', label)
-  const bare = built.replace('<meta charset="utf-8">', '')
-  expect(save(bytes('<meta charset="ISO-8859-1"><p>', [0xe8], '</p>'))).toEqual(['windows-1252', saying('ISO-8859-1')])
-  expect(save(bytes('<p>', [0xe8], '</p>'))).toEqual(['windows-1252', bare])
-  expect(save(bytes([0xff, 0xfe], encoderOf('utf-16le')!('<p>è</p>')!))).toEqual(['utf-16le', '\uFEFF' + bare])
-  expect(save(bytes([0xff, 0xfe], encoderOf('utf-16le')!('<meta charset=utf-16><p>è</p>')!))).toEqual(['utf-16le', '\uFEFF' + saying('utf-16')])
-  expect(save(utf8('<meta charset=utf-8><p>è</p>'))).toEqual(['utf-8', built])
-  const xml = '<?xml version="1.0" encoding="windows-1252"?>'
-  expect(save(bytes(xml, '\n<html><p>', [0xe8], '</p></html>'))).toEqual(['windows-1252', xml + '\n' + bare])
-  expect(save(bytes(xml, '<meta charset=windows-1252><p>', [0xe8], '</p>'))).toEqual(['windows-1252', xml + '\n' + saying('windows-1252')])
 })
 
 describe('many differences among lines that repeat', () => {

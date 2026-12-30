@@ -84,19 +84,37 @@ const TYPED_HOST = /^(?:[^\s@:/\\?#]+@)?(?:[\p{L}\p{M}\p{N}_\u200c\u200d·・-]+
 const TYPED_FILE = /^[^/\\?#:]+\.(?:docx?|docm|dot[xm]?|rtf|od[tsp]|ot[tsp]|fod[tsp]|xlsx?|xls[mb]|xlt[xm]?|csv|tsv|pptx?|pptm|pp[st]x|pps|pot[xm]?|pdf|txt|json|xml|html?|jpe?g|png|gif|svg|webp|bmp|tiff?)(?:#.*)?$/i
 
 /**
+ * `v1.2/plan.docx`: the folder before the file ends in a number. No host does but an address of four numbers (a browser
+ * refuses `https://v1.2/`), so it is a file.
+ */
+const NUMBERED = /^(?!\d+\.\d+\.\d+\.\d+(?:[/?#]|$))[^\s@:/\\?#]*\.\d+(?:[/\\?#].*)?$/
+
+/** an address as it stands in a file: no spaces */
+const unspaced = (t: string) => t.replace(/\s/g, '%20')
+
+/** the first folder of a path relative to the document, or undefined */
+const firstFolder = (t: string) => (t[0] === '#' || readUrl(t).scheme ? undefined : /^[^/\\?#]+(?=[/\\])/.exec(t)?.[0])
+
+/**
  * The target a text typed as a link names: a known scheme and a `#name` stay, a mail address and a web address get
  * theirs, anything else is a file, relative to the document. What names a place that is not relative (`C:\…`,
- * `/folder/…`, `\\server\…`) or another scheme comes back as one `safeHref` refuses.
+ * `/folder/…`, `\\server\…`) or another scheme comes back as one `safeHref` refuses. `was`: the target the text was
+ * edited from. One of a file stays one in the same folder, though the folder reads as a host (`files.old/report.xlsx`).
  */
-export function typedHref(text: string): string {
+export function typedHref(text: string, was?: string): string {
   const t = text.trim()
   if (t.startsWith('#')) return t
-  if (TYPED_FILE.test(t)) return t.replace(/\s/g, '%20')
-  if (TYPED_MAIL.test(t)) return 'mailto:' + t
-  if (TYPED_HOST.test(t)) return 'https://' + t
-  if (readUrl(t).scheme) return t
+  const folder = was === undefined ? undefined : firstFolder(was)
+  if (!NUMBERED.test(t) && (folder === undefined || firstFolder(t) !== folder)) {
+    if (TYPED_FILE.test(t)) return unspaced(t)
+    if (TYPED_MAIL.test(t)) return 'mailto:' + unspaced(t)
+    if (TYPED_HOST.test(t)) return 'https://' + unspaced(t)
+  }
+  const { scheme } = readUrl(t)
+  // (a phone number is written with its spaces)
+  if (scheme) return /^(?:https?|ftps?|mailto)$/.test(scheme) ? unspaced(t) : t
   // (a path of Windows is written with slashes in a file)
-  const path = t.replace(/\\/g, '/').replace(/\s/g, '%20')
+  const path = unspaced(t.replace(/\\/g, '/'))
   return path.startsWith('/') ? 'file:' + path : path
 }
 

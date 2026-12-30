@@ -45,7 +45,7 @@ export interface PendingComment {
   quote: string
   /** XLSX / PPTX: the thread's anchor */
   at?: CommentAnchor
-  /** view-specific: the range to mark (DOCX), which sheet it is (XLSX) */
+  /** view-specific: the text to mark (DOCX), the cells it is on (XLSX), which the view keeps where they are */
   range?: unknown
   /** the place already has a thread (XLSX cell): commenting answers it */
   existing?: string
@@ -65,14 +65,14 @@ export interface NewDraft extends PendingComment, Unsent {
   key: number
   /** its place is no longer certain: it cannot be posted until the writer gives it one again (`start`) */
   unplaced?: boolean
-  /** what the view recognises its place by, taken with the place (DOCX: its paragraphs as they read then) */
-  kept?: unknown
-  /** put away: parked, the panel closed, or no box offered for it (comments cannot be written) */
-  away?: boolean
 }
 
 export interface PlacedThread extends CommentThread {
   quote: string
+  /** DOCX: it is not in the body's own text */
+  where?: 'textbox' | 'header' | 'footer' | 'footnote' | 'endnote'
+  /** DOCX: in a part the editor does not mark: it can be edited and resolved, not answered or deleted */
+  fixed?: boolean
 }
 
 /** what a view tells the comments panel */
@@ -82,8 +82,8 @@ export interface CommentHost {
   pending(): PendingComment | null
   /** puts a new thread in place (DOCX marks its text); false when it can't */
   attach?(id: string, p: PendingComment): boolean | Promise<boolean>
-  /** what to recognise a draft's place by once it is put away, asked as the place is taken (DOCX: its paragraphs) */
-  keep?(p: PendingComment): unknown
+  /** the threads being written that have a place, whenever they are others: what the view has to keep the places of */
+  keep?(drafts: NewDraft[]): void
   /** where the places of the threads being written are after a change of the document; null for one that is gone */
   locate?(drafts: NewDraft[]): (PendingComment | null)[]
   /** the threads that have a place in the document, in document order */
@@ -132,6 +132,13 @@ export class CommentsCtl {
   }
   /** told after each comment this user wrote, edited, resolved or deleted: the file is unsaved */
   onWrite: (() => void) | null = null
+  private writes = new Set<() => void>()
+
+  /** told of each comment written here (not those of others); returns how to stop */
+  onOwnWrite(fn: () => void): () => void {
+    this.writes.add(fn)
+    return () => void this.writes.delete(fn)
+  }
   loaded = false
   private subs = new Set<() => void>()
   private offs: (() => void)[] = []
@@ -155,6 +162,9 @@ export class CommentsCtl {
     const client = this.client
     this.offs.push(
       client.on('comment', ({ id, c }) => {
+        // (an open box nothing was typed in has the text as it is now: saved, it must not write the old one back)
+        const box = this.unsent.get(`edit:${id}`)
+        if (box && c && box.text === this.list.get(id)?.text && c.text !== box.text) this.unsent.set(`edit:${id}`, { ...box, text: c.text })
         if (c) this.list.set(id, c)
         else this.list.delete(id)
         if (!c && this.state.active === id) this.set({ active: null })
@@ -208,6 +218,8 @@ export class CommentsCtl {
   setHost(h: CommentHost | null) {
     this.host = h
     this.set({})
+    // (the document may have changed while no view kept their places)
+    if (h) this.changed()
   }
 
   // ---------------------------------------------------------------- reading
@@ -265,7 +277,6 @@ export class CommentsCtl {
     const moved = this.state.draft?.unplaced ? this.state.draft : null
     const draft = kept ?? moved
     const next: NewDraft = draft ? Object.assign(draft, place, { unplaced: false }) : { ...place, key: ++this.seq, text: '', mentions: [], focus: 0 }
-    next.kept = this.host.keep?.(next)
     this.open(next)
     return true
   }
@@ -301,15 +312,9 @@ export class CommentsCtl {
     return told
   }
 
-  /** notes which drafts are put away; one that has just been is checked there and then */
+  /** tells the view which drafts have a place */
   private tend() {
-    this.ask(
-      this.drafts().filter((d) => {
-        const was = d.away
-        d.away = !this.state.open || !this.canComment || this.state.parked.includes(d)
-        return d.away && !was
-      }),
-    )
+    this.host?.keep?.(this.drafts().filter((d) => !d.unplaced))
   }
 
   private drafts(): NewDraft[] {
@@ -392,6 +397,7 @@ export class CommentsCtl {
     try {
       await this.client.call('comments.set', id, c)
       this.onWrite?.()
+      this.writes.forEach((f) => f())
       return true
     } catch (e) {
       this.set({ notice: this.t.comments.saveFailed((e as Error).message) })
@@ -423,6 +429,11 @@ export class CommentsCtl {
     }
   }
 
+  /** the time of a comment made now; a DOCX file has the time of this clock too, which the copies of a room have to write alike */
+  private now(): Pick<DocComment, 'time' | 'zone'> {
+    return { time: nowIso(), ...(this.host?.kind === 'docx' ? { zone: -new Date().getTimezoneOffset() } : {}) }
+  }
+
   /** posts the thread being written */
   async post(text: string, mentions: CommentUser[]): Promise<boolean> {
     const draft = this.state.draft
@@ -433,7 +444,7 @@ export class CommentsCtl {
       return false
     }
     const id = newCommentId(host.kind)
-    const c: DocComment = { id, author: this.author(), time: nowIso(), text: text.trim(), ...(mentions.length ? { mentions } : {}), ...(draft.at ? { at: draft.at } : {}) }
+    const c: DocComment = { id, author: this.author(), ...this.now(), text: text.trim(), ...(mentions.length ? { mentions } : {}), ...(draft.at ? { at: draft.at } : {}) }
     if (!(await this.write(id, c))) return false
     // (the document may have changed while the comment was being written)
     if (draft.unplaced || (host.attach && !(await host.attach(id, draft)))) {
@@ -450,11 +461,18 @@ export class CommentsCtl {
     return true
   }
 
+  /** whether thread `root` is where it cannot be answered or deleted, which is said */
+  private refused(root: string): boolean {
+    if (!this.threads().find((t) => t.root.id === root)?.fixed) return false
+    this.set({ notice: this.t.comments.fixedPlace })
+    return true
+  }
+
   async reply(rootId: string, text: string, mentions: CommentUser[]): Promise<boolean> {
     const root = this.list.get(rootId)
-    if (!this.canComment || !root || !text.trim()) return false
+    if (!this.canComment || !root || !text.trim() || this.refused(rootId)) return false
     const id = newCommentId(this.host?.kind ?? 'docx')
-    const c: DocComment = { id, parent: rootId, author: this.author(), time: nowIso(), text: text.trim(), ...(mentions.length ? { mentions } : {}) }
+    const c: DocComment = { id, parent: rootId, author: this.author(), ...this.now(), text: text.trim(), ...(mentions.length ? { mentions } : {}) }
     // answering a resolved thread opens it again, as in Word
     if (root.done && !(await this.write(rootId, { ...root, done: undefined }))) return false
     if (!(await this.write(id, c))) return false
@@ -480,7 +498,7 @@ export class CommentsCtl {
   /** deletes a comment; deleting a thread's root deletes the thread */
   async remove(id: string): Promise<boolean> {
     const c = this.list.get(id)
-    if (!c) return false
+    if (!c || this.refused(c.parent ?? id)) return false
     // the event needs the thread as it was
     const quote = this.quoteOf(c.parent ?? id)
     if (!(await this.write(id, null))) return false
@@ -518,14 +536,7 @@ export class CommentsCtl {
 const written = (d: NewDraft | null) => (d?.text.trim() ? d : null)
 
 /** whether two places are the same: the same words (DOCX), the same cell or point of a slide */
-function samePlace(a: PendingComment, b: PendingComment): boolean {
-  const key = (p: PendingComment) => {
-    // (XLSX: the sheet's id; DOCX: the range's two ends)
-    const r = p.range as { a?: unknown; f?: unknown } | string | undefined
-    return JSON.stringify([p.at, typeof r === 'object' ? [r.a, r.f] : r])
-  }
-  return key(a) === key(b)
-}
+const samePlace = (a: PendingComment, b: PendingComment) => JSON.stringify([a.at, a.range]) === JSON.stringify([b.at, b.range])
 
 export const CommentsContext = createContext<CommentsCtl | null>(null)
 

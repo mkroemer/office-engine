@@ -1,16 +1,24 @@
 /**
- * A shape that grows to its text (`spAutoFit`), given the size its text takes: the side the text is anchored to stays
- * where it is on the slide, and the groups around the shape go on holding what they hold.
+ * What typing does to a shape that fits its text. A shape that grows to its text (`spAutoFit`) is given the size its
+ * text takes: the side the text is anchored to stays where it is on the slide, and the groups around the shape go on
+ * holding what they hold. Text that shrinks to fit its shape (`normAutofit`) is given the scale it needs.
  */
-import { el, getAttr, isNode, kidOf, kidsOf, local, prefixOf, setAttr, type RChild, type RNode } from '../raw'
+import { el, getAttr, isNode, kidOf, kidsOf, local, prefixOf, setAttr, setOrdered, type RChild, type RNode } from '../raw'
 import { EMU_PER_PX } from '../units'
-import { presetFrame } from './geometry'
+import { heightFor, widthFor } from './textframe'
 import type { SlideEl, SlideModel, TextBody } from './types'
 
-/** the size a text takes in its box, px, its insets included. `w`: of a text whose lines do not wrap */
+/**
+ * The size a text takes (px), its insets included and not the margins of its shape's text rectangle, which go by the
+ * size the shape gets. `w`: of a text whose lines do not wrap. `box`: the sides of the shape's box themselves (an Undo
+ * to the text as the edit began).
+ */
 export interface TextSize {
   w?: number
-  h: number
+  h?: number
+  box?: boolean
+  /** of text that shrinks to fit its shape: the step it needs, as [fontScale, lnSpcReduction] in shares (see `FIT_STEPS`) */
+  shrink?: [number, number]
 }
 
 interface Frame {
@@ -110,21 +118,6 @@ function held(t: TextBody): [number, number] {
 }
 
 /**
- * The side a shape needs for a text that takes `need` px of it: more than that where Office keeps the text inside the
- * outline (an ellipse, a diamond). `inner`: the side of the shape's text rectangle when its own is `v`.
- * Undefined: no size gives the text that room.
- */
-function sideFor(need: number, inner: (v: number) => number): number | undefined {
-  let v = need
-  for (let i = 0; i < 60; i++) {
-    const lack = need - inner(v)
-    if (lack < 0.05) return v
-    v += lack
-  }
-  return undefined
-}
-
-/**
  * Sizes `shape`, the shape with id `sid` of the slide `nodes` (read as `model`), to its text. Nothing is done for a
  * shape that does not grow to its text, for vertical text or columns, and for a size it has. Where Office keeps the text in
  * less than the whole shape (an ellipse), the shape gets the size that gives the text its room. Returns whether it changed.
@@ -135,15 +128,21 @@ export function fitToText(nodes: RChild[], shape: RNode, model: SlideModel, sid:
   if (!drawn || !text || text.autofit !== 'shape' || text.vert || (text.cols && text.cols.n > 1)) return false
   const { box } = drawn
   const good = (v: unknown): v is number => typeof v === 'number' && v > 0 && v < 1e6
-  const rect = (w: number, h: number) => (drawn.path || drawn.paths ? undefined : presetFrame(drawn.geom, w, h, drawn.adj)?.text) ?? { w, h }
-  // (the text was measured in the whole box: where Office has much less for it, more lines, the shape is not made smaller)
-  const whole = rect(box.w, box.h).w >= box.w * 0.9
-  const side = (need: number | undefined, is: number, inner: (v: number) => number) => {
-    const v = good(need) ? sideFor(need, inner) : undefined
-    return v === undefined || Math.abs(v - is) <= 0.5 || (!whole && v < is) ? is : v
-  }
-  const w = text.wrap ? box.w : side(size.w, box.w, (v) => rect(v, box.h).w)
-  const h = side(size.h, box.h, (v) => rect(w, v).h)
+  // (the size comes from the client: what is not a number is none)
+  const need = { w: !text.wrap && good(size.w) ? size.w : undefined, h: good(size.h) ? size.h : undefined }
+  let [w, h] = [box.w, box.h]
+  if (size.box) [w, h] = [need.w ?? box.w, need.h ?? box.h]
+  // the width of lines that do not wrap goes by the height of the box, and the height by the width
+  else
+    for (let i = 0; i < 8; i++) {
+      const nw = need.w === undefined ? box.w : (widthFor(drawn, h, need.w) ?? box.w)
+      const nh = need.h === undefined ? box.h : (heightFor(drawn, nw, need.h) ?? box.h)
+      const done = Math.abs(nw - w) < 0.05 && Math.abs(nh - h) < 0.05
+      ;[w, h] = [nw, nh]
+      if (done) break
+    }
+  if (Math.abs(w - box.w) <= 0.5) w = box.w
+  if (Math.abs(h - box.h) <= 0.5) h = box.h
   if (h === box.h && w === box.w) return false
   const groups = groupsOf(nodes, shape) ?? []
   const pr = kidOf(shape, 'spPr')
@@ -166,7 +165,8 @@ export function fitToText(nodes: RChild[], shape: RNode, model: SlideModel, sid:
   const f = frameOf(xfrm)!
   const was = groups.map(heldBy)
   // on the slide, the middle moves away from the side that stays; said in the place the shape's groups give it
-  const [hx, hy] = held(text)
+  // (of a shape flipped vertically the text is upside down: its sides are the opposite ones)
+  const [hx, hy] = held(text).map((v) => (box.flipV ? 1 - v : v))
   const [dx, dy] = at(turn(((box.rot ?? 0) * Math.PI) / 180), (0.5 - hx) * (w - box.w), (0.5 - hy) * (h - box.h))
   const m = groups.reduce<M2>((k, g) => mul(placing(xfrmOf(g)), k), [EMU_PER_PX ** -1, 0, 0, EMU_PER_PX ** -1])
   const det = m[0] * m[3] - m[1] * m[2]
@@ -177,5 +177,27 @@ export function fitToText(nodes: RChild[], shape: RNode, model: SlideModel, sid:
   put(kidOf(xfrm, 'ext')!, { cx, cy })
   put(kidOf(xfrm, 'off')!, { x: f.x + f.w / 2 + mx - cx / 2, y: f.y + f.h / 2 + my - cy / 2 })
   groups.forEach((g, i) => was[i] && holdAll(g, was[i]))
+  return true
+}
+
+/**
+ * Writes the scale `size.shrink` of text that shrinks to fit its shape (`normAutofit`) into the shape's own body
+ * properties, unless the text is drawn by it already. Returns whether it did.
+ */
+export function shrinkText(shape: RNode, model: SlideModel, sid: number, size: TextSize): boolean {
+  const text = model.els.find((e): e is Extract<SlideEl, { t: 'shape' }> => e.t === 'shape' && e.sid === sid)?.text
+  const [scale, reduce] = Array.isArray(size.shrink) ? size.shrink : []
+  // (the numbers come from the client: what is not a share is none)
+  if (text?.autofit !== 'norm' || !(scale! >= 0.01 && scale! <= 1) || !(reduce! >= 0 && reduce! < 1)) return false
+  if (Math.abs(scale! - (text.fontScale ?? 1)) < 1e-4 && Math.abs(reduce! - (text.lnReduce ?? 0)) < 1e-4) return false
+  const body = kidOf(kidOf(shape, 'txBody'), 'bodyPr')
+  if (!body) return false
+  const A = prefixOf(body.q)
+  const fit = el(`${A}normAutofit`, {
+    ...(scale! < 1 ? { fontScale: String(Math.round(scale! * 100000)) } : {}),
+    ...(reduce! > 0 ? { lnSpcReduction: String(Math.round(reduce! * 100000)) } : {}),
+  })
+  body.c = body.c.filter((c) => !(isNode(c) && /^(noAutofit|normAutofit|spAutoFit)$/.test(local(c.q))))
+  setOrdered(body, fit, 'normAutofit', ['prstTxWarp', 'noAutofit', 'normAutofit', 'spAutoFit', 'scene3d', 'sp3d', 'flatTx', 'extLst'])
   return true
 }
